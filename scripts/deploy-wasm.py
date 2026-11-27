@@ -30,7 +30,8 @@ def main():
     if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
             or url.path not in ('', '/') or url.query or url.fragment):
         parser.error('--url must be an HTTP(S) origin without credentials or a path')
-    if url.scheme != 'https' and url.hostname not in ('127.0.0.1', 'localhost', '::1'):
+    allow_insecure = os.environ.get('FERROPOD_ALLOW_INSECURE_HTTP', '').strip().lower() in ('1', 'true')
+    if url.scheme != 'https' and url.hostname not in ('127.0.0.1', 'localhost', '::1') and not allow_insecure:
         parser.error('HTTPS is required except for local testing')
     if args.file.suffix.lower() not in ('.wasm', '.wat'):
         parser.error('--file must be a .wasm or .wat component')
@@ -74,9 +75,23 @@ def main():
     artifact = api(runtime_path + '/artifacts/ci-' + secrets.token_hex(16) + '.wasm',
                    'PUT', args.file.read_bytes(), 'application/octet-stream')
     payload = {key: base[key] for key in ('assets_bucket', 'assets_prefix', 'spa_fallback', 'bindings', 'crons') if key in base}
-    payload.update(artifact_path=artifact['artifact_path'], target_env=None if args.target == 'ready' else args.target)
-    result = api(runtime_path + '/deployments', 'POST', json.dumps(payload).encode(), 'application/json')
-    print('Deployment ' + result['id'] + ' created (' + args.target + ')')
+    payload.update(
+        artifact_path=artifact['artifact_path'],
+        target_env=None if args.target in ('ready', 'prod') else args.target,
+    )
+    created = api(runtime_path + '/deployments', 'POST', json.dumps(payload).encode(), 'application/json')
+    dep_id = created['id']
+    if args.target == 'prod':
+        promote_payload = json.dumps({
+            'deployment_id': dep_id,
+            'target': 'prod',
+            'verify_health': True,
+        }).encode()
+        promoted = api(runtime_path + '/promote', 'POST', promote_payload, 'application/json')
+        dep_id = promoted.get('id', dep_id)
+        print('Deployment ' + dep_id + ' promoted (prod, health-verified)')
+    else:
+        print('Deployment ' + dep_id + ' created (' + args.target + ')')
 
 
 if __name__ == '__main__':

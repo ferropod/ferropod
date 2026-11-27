@@ -155,8 +155,7 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print tolower($1)}')"
   else
-    warn "sha256sum/shasum not found; skipping checksum verification"
-    return 0
+    die "Neither sha256sum nor shasum found; refusing to install unverified binary"
   fi
   expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
   if [[ "$actual" != "$expected" ]]; then
@@ -171,7 +170,7 @@ generate_master_key() {
   elif [[ -r /dev/urandom ]]; then
     od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
   else
-    date +%s%N | sha256sum | awk '{print $1}'
+    die "Cannot generate cryptographic master key: neither openssl nor /dev/urandom is available"
   fi
 }
 
@@ -213,24 +212,28 @@ setup_systemd_service() {
     fresh_env="true"
     local master_key
     master_key="$(generate_master_key)"
-    cat >"$ENV_FILE" <<EOF
+    [[ "${#master_key}" -ge 32 ]] || die "Failed to generate sufficient master key entropy"
+    (
+      umask 077
+      cat >"$ENV_FILE" <<EOF
 FERROPOD_MASTER_KEY=${master_key}
 FERROPOD_PROFILE=${PROFILE}
 FERROPOD_BIND=${BIND_ADDR}
 FERROPOD_DATA_DIR=${DATA_DIR}
 EOF
-    if [[ -n "$HTTPS_BIND" ]]; then
-      echo "FERROPOD_HTTPS_BIND=${HTTPS_BIND}" >>"$ENV_FILE"
-    fi
-    if [[ -n "$ACME_DOMAINS" ]]; then
-      echo "FERROPOD_ACME_DOMAINS=${ACME_DOMAINS}" >>"$ENV_FILE"
-    fi
-    if [[ -n "$ACME_EMAIL" ]]; then
-      echo "FERROPOD_ACME_EMAIL=${ACME_EMAIL}" >>"$ENV_FILE"
-    fi
-    if [[ "$REDIRECT_HTTPS" == "true" ]]; then
-      echo "FERROPOD_HTTP_REDIRECT_HTTPS=true" >>"$ENV_FILE"
-    fi
+      if [[ -n "$HTTPS_BIND" ]]; then
+        echo "FERROPOD_HTTPS_BIND=${HTTPS_BIND}" >>"$ENV_FILE"
+      fi
+      if [[ -n "$ACME_DOMAINS" ]]; then
+        echo "FERROPOD_ACME_DOMAINS=${ACME_DOMAINS}" >>"$ENV_FILE"
+      fi
+      if [[ -n "$ACME_EMAIL" ]]; then
+        echo "FERROPOD_ACME_EMAIL=${ACME_EMAIL}" >>"$ENV_FILE"
+      fi
+      if [[ "$REDIRECT_HTTPS" == "true" ]]; then
+        echo "FERROPOD_HTTP_REDIRECT_HTTPS=true" >>"$ENV_FILE"
+      fi
+    )
     chmod 600 "$ENV_FILE"
     ok "Generated ${ENV_FILE} with random FERROPOD_MASTER_KEY."
   else
@@ -245,6 +248,12 @@ EOF
     cap_lines=$'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE'
   fi
 
+  local protect_home_line=""
+  case "$DATA_DIR" in
+    /root/*|/home/*) ;;
+    *) protect_home_line="ProtectHome=true" ;;
+  esac
+
   cat >"$SERVICE_FILE" <<EOF
 [Unit]
 Description=ferropod AI-Native Self-Hosted PaaS
@@ -255,6 +264,8 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=${ENV_FILE}
 ExecStart=${BIN_DIR}/ferropod serve
+NoNewPrivileges=true
+${protect_home_line}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
@@ -291,8 +302,20 @@ check_health() {
     env_bind="$(grep '^FERROPOD_BIND=' "$ENV_FILE" | cut -d'=' -f2- || true)"
     [[ -n "$env_bind" ]] && bind_val="$env_bind"
   fi
-  local port="${bind_val##*:}"
-  local url="http://127.0.0.1:${port}/_healthz"
+  local host port check_host
+  if [[ "$bind_val" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="[${BASH_REMATCH[1]}]"
+    port="${BASH_REMATCH[2]}"
+  else
+    host="${bind_val%:*}"
+    port="${bind_val##*:}"
+  fi
+  case "$host" in
+    ""|"0.0.0.0"|"*") check_host="127.0.0.1" ;;
+    "[::]"|"::")      check_host="[::1]" ;;
+    *)                check_host="$host" ;;
+  esac
+  local url="http://${check_host}:${port}/_healthz"
   local i
   for i in 1 2 3 4 5 6 7 8 9 10; do
     if curl -fsS "$url" >/dev/null 2>&1; then
@@ -313,6 +336,9 @@ main() {
 
   need_cmd curl
   need_cmd tar
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    die "Required command not found: sha256sum or shasum"
+  fi
 
   local target tag clean_tag current_ver
   target="$(detect_target)"
@@ -320,10 +346,14 @@ main() {
 
   if [[ -n "$VERSION" ]]; then
     tag="$VERSION"
-    [[ "$tag" == v* ]] || tag="v${tag}"
+    [[ "$tag" == v* || "$tag" == V* ]] || tag="v${tag}"
+    tag="v${tag#[vV]}"
   else
     info "Resolving latest release from github.com/${REPO}..."
     tag="$(resolve_latest_tag)"
+  fi
+  if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ || "$tag" == *".."* ]]; then
+    die "Invalid release tag: ${tag}"
   fi
   clean_tag="${tag#v}"
   current_ver="$(installed_version)"
@@ -350,19 +380,14 @@ main() {
   curl -fsSL -o "${tmp_dir}/${tarball}" "${base_url}/${tarball}" \
     || die "Failed to download ${base_url}/${tarball}"
 
-  if curl -fsSL -o "${tmp_dir}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt" 2>/dev/null; then
-    local expected
-    expected="$(awk -v f="$tarball" '{sub(/^\*/, "", $2); if ($2 == f) { print $1; exit }}' "${tmp_dir}/SHA256SUMS.txt")"
-    if [[ -n "$expected" ]]; then
-      verify_sha256 "${tmp_dir}/${tarball}" "$expected"
-    else
-      warn "Checksum entry for ${tarball} not found in SHA256SUMS.txt"
-    fi
-  else
-    warn "SHA256SUMS.txt not found for ${tag}; skipping checksum verification"
-  fi
+  curl -fsSL -o "${tmp_dir}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt" \
+    || die "Failed to download ${base_url}/SHA256SUMS.txt; refusing to install unverified binary"
+  local expected
+  expected="$(awk -v f="$tarball" '{sub(/^\*/, "", $2); if ($2 == f || $2 ~ ("/" f "$")) { print $1; exit }}' "${tmp_dir}/SHA256SUMS.txt")"
+  [[ -n "$expected" ]] || die "Checksum entry for ${tarball} not found in SHA256SUMS.txt; refusing to install unverified binary"
+  verify_sha256 "${tmp_dir}/${tarball}" "$expected"
 
-  tar -xzf "${tmp_dir}/${tarball}" -C "$tmp_dir"
+  tar --no-same-owner -xzf "${tmp_dir}/${tarball}" -C "$tmp_dir"
   local extracted_bin="${tmp_dir}/${pkg}/ferropod"
   [[ -f "$extracted_bin" ]] || extracted_bin="$(find "$tmp_dir" -maxdepth 3 -type f -name ferropod | head -n 1)"
   [[ -f "$extracted_bin" ]] || die "ferropod binary not found inside ${tarball}"

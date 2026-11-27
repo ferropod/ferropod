@@ -1,12 +1,14 @@
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use http::uri::Authority;
+use rand::RngCore;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use ferropod::config::{Config, LocalApiConfig, Profile, TlsConfig};
@@ -19,6 +21,8 @@ use ferropod::storage::{
     log_store::DailyLogStore, queue_store::TursoQueueStore, user_db::TursoUserDbManager,
 };
 use ferropod::update;
+
+const MIN_MASTER_KEY_BYTES: usize = 16;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -83,12 +87,8 @@ enum Commands {
         wasm_allow_private_outbound: bool,
         #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(
-            long,
-            env = "FERROPOD_MASTER_KEY",
-            default_value = "dev-insecure-master-key-change-me"
-        )]
-        master_key: String,
+        #[arg(long, env = "FERROPOD_MASTER_KEY")]
+        master_key: Option<String>,
     },
     /// Start a local development instance using ./.ferropod-dev and auto-create a dev admin token.
     Dev {
@@ -108,12 +108,8 @@ enum Commands {
         out: PathBuf,
         #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(
-            long,
-            env = "FERROPOD_MASTER_KEY",
-            default_value = "dev-insecure-master-key-change-me"
-        )]
-        master_key: String,
+        #[arg(long, env = "FERROPOD_MASTER_KEY")]
+        master_key: Option<String>,
     },
     /// Print a ready-to-use systemd unit configuration.
     InstallSystemd {
@@ -154,12 +150,8 @@ enum Commands {
     Mcp {
         #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(
-            long,
-            env = "FERROPOD_MASTER_KEY",
-            default_value = "dev-insecure-master-key-change-me"
-        )]
-        master_key: String,
+        #[arg(long, env = "FERROPOD_MASTER_KEY")]
+        master_key: Option<String>,
         #[arg(long, default_value = "admin")]
         scope: String,
     },
@@ -201,12 +193,8 @@ enum SettingsCommands {
     Show {
         #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(
-            long,
-            env = "FERROPOD_MASTER_KEY",
-            default_value = "dev-insecure-master-key-change-me"
-        )]
-        master_key: String,
+        #[arg(long, env = "FERROPOD_MASTER_KEY")]
+        master_key: Option<String>,
     },
     /// Reset persisted platform settings (all or a specific section) back to defaults.
     Reset {
@@ -215,12 +203,8 @@ enum SettingsCommands {
         section: Option<String>,
         #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(
-            long,
-            env = "FERROPOD_MASTER_KEY",
-            default_value = "dev-insecure-master-key-change-me"
-        )]
-        master_key: String,
+        #[arg(long, env = "FERROPOD_MASTER_KEY")]
+        master_key: Option<String>,
     },
 }
 
@@ -236,13 +220,318 @@ enum TokenCommands {
         expires_in_days: Option<i64>,
         #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(
-            long,
-            env = "FERROPOD_MASTER_KEY",
-            default_value = "dev-insecure-master-key-change-me"
-        )]
-        master_key: String,
+        #[arg(long, env = "FERROPOD_MASTER_KEY")]
+        master_key: Option<String>,
     },
+}
+
+fn is_weak_master_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    matches!(
+        trimmed,
+        "dev-insecure-master-key-change-me"
+            | "change-this-strong-master-key"
+            | "CHANGE_ME_TO_A_STRONG_RANDOM_SECRET"
+            | "changeme"
+            | "secret"
+            | "password"
+    ) || trimmed.eq_ignore_ascii_case("dev-insecure-master-key-change-me")
+        || trimmed.eq_ignore_ascii_case("change-this-strong-master-key")
+        || trimmed.eq_ignore_ascii_case("change_me_to_a_strong_random_secret")
+}
+
+fn validate_master_key_material(raw: &str, source_desc: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if is_weak_master_key(trimmed) {
+        anyhow::bail!(
+            "refusing to start with known weak placeholder master key from {source_desc}; provide a strong random key (>= {MIN_MASTER_KEY_BYTES} bytes) or unset FERROPOD_MASTER_KEY to use <data_dir>/master.key"
+        );
+    }
+    if trimmed.len() < MIN_MASTER_KEY_BYTES {
+        anyhow::bail!(
+            "master key from {source_desc} must be at least {MIN_MASTER_KEY_BYTES} bytes long (got {} bytes)",
+            trimmed.len()
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve master key from explicit CLI/env value or `<data_dir>/master.key`.
+/// On a brand-new `data_dir` (no `core.db` and no `.pending_restore`), when `allow_auto_init`
+/// is `true`, generates 32 random bytes (64 hex chars) and writes `<data_dir>/master.key` (`0600`).
+fn resolve_master_key(
+    data_dir: &Path,
+    explicit: Option<String>,
+    allow_auto_init: bool,
+) -> Result<String> {
+    if let Some(raw) = explicit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_master_key_material(raw, "FERROPOD_MASTER_KEY / --master-key");
+    }
+
+    let key_file = data_dir.join("master.key");
+    match std::fs::symlink_metadata(&key_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to read symlinked master key file {}",
+                    key_file.display()
+                );
+            }
+            let content = std::fs::read_to_string(&key_file)?;
+            validate_master_key_material(&content, &key_file.display().to_string())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let core_exists = std::fs::symlink_metadata(data_dir.join("core.db")).is_ok()
+                || std::fs::symlink_metadata(data_dir.join(".pending_restore")).is_ok();
+            if core_exists {
+                anyhow::bail!(
+                    "existing database found in {} without {} and FERROPOD_MASTER_KEY is not set; refusing to guess master key",
+                    data_dir.display(),
+                    key_file.display()
+                );
+            }
+            if !allow_auto_init {
+                anyhow::bail!(
+                    "master key not found at {} and FERROPOD_MASTER_KEY is not set",
+                    key_file.display()
+                );
+            }
+
+            std::fs::create_dir_all(data_dir)?;
+            let mut key_bytes = [0u8; 32];
+            let mut suffix_bytes = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut key_bytes);
+            rand::rngs::OsRng.fill_bytes(&mut suffix_bytes);
+            let generated = hex::encode(key_bytes);
+            let tmp_path = data_dir.join(format!(".master.key.{}.tmp", hex::encode(suffix_bytes)));
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            if let Err(err) = file
+                .write_all(format!("{generated}\n").as_bytes())
+                .and_then(|_| file.sync_all())
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            drop(file);
+
+            if let Err(err) = std::fs::rename(&tmp_path, &key_file) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+
+            warn!(
+                path = %key_file.display(),
+                "FERROPOD_MASTER_KEY is not set; generated a new 256-bit master key at {}. Back up this file or set FERROPOD_MASTER_KEY!",
+                key_file.display()
+            );
+            Ok(generated)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn sanitize_systemd_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_systemd_unit(
+    data_dir: &Path,
+    bind: SocketAddr,
+    https_bind: Option<SocketAddr>,
+    acme_domain: &[String],
+    acme_email: Option<&str>,
+    http_redirect_https: bool,
+    profile: Profile,
+    bin_path: &Path,
+) -> String {
+    let prof_str = match profile {
+        Profile::Auto => "auto",
+        Profile::LowMem => "low-mem",
+        Profile::Standard => "standard",
+    };
+    let clean_bin = sanitize_systemd_field(&bin_path.to_string_lossy());
+    let clean_data = sanitize_systemd_field(&data_dir.to_string_lossy());
+    let mut exec =
+        format!("{clean_bin} serve --profile {prof_str} --bind {bind} --data-dir {clean_data}");
+    if let Some(hb) = https_bind {
+        exec.push_str(&format!(" --https-bind {hb}"));
+    }
+    for d in acme_domain {
+        let clean_d = sanitize_systemd_field(d);
+        if !clean_d.trim().is_empty() {
+            exec.push_str(&format!(" --acme-domain {}", clean_d.trim()));
+        }
+    }
+    if let Some(email) = acme_email {
+        let clean_email = sanitize_systemd_field(email);
+        if !clean_email.trim().is_empty() {
+            exec.push_str(&format!(" --acme-email {}", clean_email.trim()));
+        }
+    }
+    if http_redirect_https {
+        exec.push_str(" --http-redirect-https");
+    }
+    let needs_cap_bind = bind.port() < 1024
+        || https_bind.map(|b| b.port() < 1024).unwrap_or(false)
+        || !acme_domain.is_empty();
+    let cap_line = if needs_cap_bind {
+        "\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE"
+    } else {
+        ""
+    };
+    format!(
+        "[Unit]
+Description=ferropod AI-Native Self-Hosted PaaS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/ferropod/ferropod.env
+ExecStart={exec}
+NoNewPrivileges=true
+ProtectHome=true
+Restart=always
+RestartSec=3
+LimitNOFILE=65535{cap_line}
+
+[Install]
+WantedBy=multi-user.target"
+    )
+}
+
+async fn copy_staged_db_no_symlink(src: &Path, dest: &Path) -> Result<()> {
+    let src_meta = tokio::fs::symlink_metadata(src).await?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        anyhow::bail!(
+            "refusing to restore non-regular or symlinked file {}",
+            src.display()
+        );
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    for suffix in ["-wal", "-log", "-shm"] {
+        let dest_sidecar = PathBuf::from(format!("{}{}", dest.display(), suffix));
+        if tokio::fs::symlink_metadata(&dest_sidecar).await.is_ok() {
+            let _ = tokio::fs::remove_file(&dest_sidecar).await;
+        }
+    }
+    tokio::fs::copy(src, dest).await?;
+    for suffix in ["-wal", "-log", "-shm"] {
+        let src_sidecar = PathBuf::from(format!("{}{}", src.display(), suffix));
+        if let Ok(sc_meta) = tokio::fs::symlink_metadata(&src_sidecar).await {
+            if !sc_meta.file_type().is_symlink() && sc_meta.is_file() {
+                let dest_sidecar = PathBuf::from(format!("{}{}", dest.display(), suffix));
+                tokio::fs::copy(&src_sidecar, &dest_sidecar).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_pending_restore(cfg: &Config) -> Result<()> {
+    let pending = cfg.data_dir.join(".pending_restore");
+    let meta = match tokio::fs::symlink_metadata(&pending).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "refusing to apply symlinked pending restore at {}",
+            pending.display()
+        );
+    }
+
+    let stage_dir = if meta.is_file() {
+        let raw = tokio::fs::read_to_string(&pending).await?;
+        let target = PathBuf::from(raw.trim());
+        let target_meta = tokio::fs::symlink_metadata(&target).await?;
+        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+            anyhow::bail!(
+                "invalid pending restore target directory {}",
+                target.display()
+            );
+        }
+        target
+    } else if meta.is_dir() {
+        pending.clone()
+    } else {
+        return Ok(());
+    };
+
+    for (name, dest) in [
+        ("core.db", cfg.core_db_path()),
+        ("kv.db", cfg.kv_db_path()),
+        ("queue.db", cfg.queue_db_path()),
+        ("search.db", cfg.search_db_path()),
+    ] {
+        let src = stage_dir.join(name);
+        if tokio::fs::symlink_metadata(&src).await.is_ok() {
+            copy_staged_db_no_symlink(&src, &dest).await?;
+        }
+    }
+
+    let src_dbs = stage_dir.join("dbs");
+    if let Ok(dbs_meta) = tokio::fs::symlink_metadata(&src_dbs).await {
+        if dbs_meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to restore symlinked dbs dir {}",
+                src_dbs.display()
+            );
+        }
+        if dbs_meta.is_dir() {
+            let dest_dbs = cfg.user_dbs_dir();
+            tokio::fs::create_dir_all(&dest_dbs).await?;
+            let mut rd = tokio::fs::read_dir(&src_dbs).await?;
+            while let Some(entry) = rd.next_entry().await? {
+                let ft = entry.file_type().await?;
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".db") {
+                    continue;
+                }
+                let mapped = fname
+                    .rsplit_once("__")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&fname);
+                if mapped.is_empty()
+                    || mapped.contains('/')
+                    || mapped.contains('\\')
+                    || mapped.contains("..")
+                {
+                    continue;
+                }
+                copy_staged_db_no_symlink(&entry.path(), &dest_dbs.join(mapped)).await?;
+            }
+        }
+    }
+
+    if meta.is_dir() {
+        tokio::fs::remove_dir_all(&pending).await?;
+    } else {
+        tokio::fs::remove_file(&pending).await?;
+    }
+    info!(
+        "applied pending snapshot restore from {}",
+        stage_dir.display()
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -285,6 +574,7 @@ fn main() -> Result<()> {
 
 async fn init_service(cfg: &Config) -> Result<PlatformService> {
     tokio::fs::create_dir_all(&cfg.data_dir).await?;
+    apply_pending_restore(cfg).await?;
     tokio::fs::create_dir_all(cfg.artifacts_dir()).await?;
 
     let core_store = Arc::new(TursoCoreStore::open(&cfg.core_db_path()).await?);
@@ -343,7 +633,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             data_dir,
             master_key,
         } => {
-            let mut cfg = Config::for_profile(profile, bind, data_dir, master_key);
+            let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
+            let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
             let tls_active = tls_cert.is_some()
                 || tls_key.is_some()
@@ -380,12 +671,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             run_server(cfg, false).await?;
         }
         Commands::Dev { bind, data_dir } => {
-            let mut cfg = Config::for_profile(
-                Profile::Auto,
-                bind,
-                data_dir,
-                "dev-insecure-master-key-change-me".to_string(),
-            );
+            let resolved_key = match resolve_master_key(&data_dir, None, true) {
+                Ok(k) => k,
+                Err(_) => "dev-insecure-master-key-change-me".to_string(),
+            };
+            let mut cfg = Config::for_profile(Profile::Auto, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = true;
             run_server(cfg, true).await?;
         }
@@ -397,11 +687,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                 data_dir,
                 master_key,
             } => {
+                let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
                 let cfg = Config::for_profile(
                     Profile::Standard,
                     "127.0.0.1:8080".parse().unwrap(),
                     data_dir,
-                    master_key,
+                    resolved_key,
                 );
                 let svc = init_service(&cfg).await?;
                 let parsed_scope = TokenScope::parse(&scope)?;
@@ -428,11 +719,12 @@ async fn async_main(cli: Cli) -> Result<()> {
             data_dir,
             master_key,
         } => {
+            let resolved_key = resolve_master_key(&data_dir, master_key, false)?;
             let cfg = Config::for_profile(
                 Profile::Standard,
                 "127.0.0.1:8080".parse().unwrap(),
                 data_dir,
-                master_key,
+                resolved_key,
             );
             let svc = init_service(&cfg).await?;
             let caller = Caller::system("cli");
@@ -452,55 +744,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             profile,
             bin_path,
         } => {
-            let prof_str = match profile {
-                Profile::Auto => "auto",
-                Profile::LowMem => "low-mem",
-                Profile::Standard => "standard",
-            };
-            let mut exec = format!(
-                "{} serve --profile {} --bind {} --data-dir {}",
-                bin_path.display(),
-                prof_str,
+            let unit = render_systemd_unit(
+                &data_dir,
                 bind,
-                data_dir.display()
+                https_bind,
+                &acme_domain,
+                acme_email.as_deref(),
+                http_redirect_https,
+                profile,
+                &bin_path,
             );
-            if let Some(hb) = https_bind {
-                exec.push_str(&format!(" --https-bind {hb}"));
-            }
-            for d in &acme_domain {
-                exec.push_str(&format!(" --acme-domain {d}"));
-            }
-            if let Some(email) = &acme_email {
-                exec.push_str(&format!(" --acme-email {email}"));
-            }
-            if http_redirect_https {
-                exec.push_str(" --http-redirect-https");
-            }
-            let needs_cap_bind = bind.port() < 1024
-                || https_bind.map(|b| b.port() < 1024).unwrap_or(false)
-                || !acme_domain.is_empty();
-            let cap_line = if needs_cap_bind {
-                "\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE"
-            } else {
-                ""
-            };
-            println!(
-                "[Unit]
-Description=ferropod AI-Native Self-Hosted PaaS
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart={exec}
-Environment=FERROPOD_MASTER_KEY=CHANGE_ME_TO_A_STRONG_RANDOM_SECRET
-Restart=always
-RestartSec=3
-LimitNOFILE=65535{cap_line}
-
-[Install]
-WantedBy=multi-user.target"
-            );
+            println!("{unit}");
         }
         Commands::Update {
             check,
@@ -583,11 +837,12 @@ WantedBy=multi-user.target"
                 actor: "cli-mcp".into(),
                 scope: parsed_scope,
             };
+            let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let cfg = Config::for_profile(
                 Profile::Auto,
                 "127.0.0.1:8080".parse().unwrap(),
                 data_dir,
-                master_key,
+                resolved_key,
             );
             let svc = init_service(&cfg).await?;
             let mut reader = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -661,11 +916,12 @@ WantedBy=multi-user.target"
                 data_dir,
                 master_key,
             } => {
+                let resolved_key = resolve_master_key(&data_dir, master_key, false)?;
                 let cfg = Config::for_profile(
                     Profile::Auto,
                     "127.0.0.1:8080".parse().unwrap(),
                     data_dir,
-                    master_key,
+                    resolved_key,
                 );
                 let svc = init_service(&cfg).await?;
                 let caller = Caller::system("cli");
@@ -677,11 +933,12 @@ WantedBy=multi-user.target"
                 data_dir,
                 master_key,
             } => {
+                let resolved_key = resolve_master_key(&data_dir, master_key, false)?;
                 let cfg = Config::for_profile(
                     Profile::Auto,
                     "127.0.0.1:8080".parse().unwrap(),
                     data_dir,
-                    master_key,
+                    resolved_key,
                 );
                 let svc = init_service(&cfg).await?;
                 let caller = Caller::system("cli");
@@ -704,8 +961,8 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
         let (_, raw) = svc
             .create_token(&dev_caller, "dev-admin", TokenScope::Admin, None)
             .await?;
-        info!(token = %raw, "dev mode initialized admin token");
-        println!("DEV ADMIN TOKEN: {raw}");
+        info!("dev mode initialized admin token");
+        eprintln!("DEV ADMIN TOKEN: {raw}");
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -740,4 +997,100 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_key_bootstrap_rejects_weak_and_persists_random_key() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Reject weak placeholders and short keys
+        for bad in [
+            "dev-insecure-master-key-change-me",
+            "change-this-strong-master-key",
+            "CHANGE_ME_TO_A_STRONG_RANDOM_SECRET",
+            "too-short-key",
+        ] {
+            assert!(resolve_master_key(dir.path(), Some(bad.to_string()), true).is_err());
+        }
+
+        // Fresh directory without core.db auto-generates 64-char hex master.key with 0600 mode
+        let generated = resolve_master_key(dir.path(), None, true).unwrap();
+        assert_eq!(generated.len(), 64);
+        let key_path = dir.path().join("master.key");
+        assert!(key_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Subsequent fallback reads persisted master.key even when allow_auto_init is false
+        let loaded = resolve_master_key(dir.path(), Some(String::new()), false).unwrap();
+        assert_eq!(loaded, generated);
+
+        // Existing core.db without master.key refuses to guess
+        let existing_dir = tempfile::tempdir().unwrap();
+        std::fs::write(existing_dir.path().join("core.db"), b"sqlite").unwrap();
+        assert!(resolve_master_key(existing_dir.path(), None, true).is_err());
+    }
+
+    #[test]
+    fn systemd_unit_strips_newlines_and_hardens_service() {
+        let unit = render_systemd_unit(
+            Path::new("/var/lib/ferropod\nEvil=1"),
+            "0.0.0.0:80".parse().unwrap(),
+            None,
+            &["app.example.com\r\nExecStartPost=/bin/sh".to_string()],
+            Some("ops@example.com\nUser=nobody"),
+            true,
+            Profile::LowMem,
+            Path::new("/usr/local/bin/ferropod"),
+        );
+        assert!(unit.contains("EnvironmentFile=-/etc/ferropod/ferropod.env"));
+        assert!(unit.contains("NoNewPrivileges=true"));
+        assert!(unit.contains("ProtectHome=true"));
+        assert!(!unit.contains("CHANGE_ME_TO_A_STRONG_RANDOM_SECRET"));
+        assert!(!unit.contains("\nEvil=1"));
+        assert!(!unit.contains("\nExecStartPost="));
+        assert!(!unit.contains("\nUser=nobody"));
+    }
+
+    #[tokio::test]
+    async fn pending_restore_swaps_staged_dbs_and_strips_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_profile(
+            Profile::LowMem,
+            "127.0.0.1:8080".parse().unwrap(),
+            dir.path().to_path_buf(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        );
+        std::fs::write(cfg.core_db_path(), b"old-core").unwrap();
+        std::fs::write(
+            PathBuf::from(format!("{}-wal", cfg.core_db_path().display())),
+            b"stale-wal",
+        )
+        .unwrap();
+
+        let pending = dir.path().join(".pending_restore");
+        std::fs::create_dir_all(pending.join("dbs")).unwrap();
+        std::fs::write(pending.join("core.db"), b"restored-core").unwrap();
+        std::fs::write(pending.join("dbs/notes__db_123456.db"), b"restored-user-db").unwrap();
+
+        apply_pending_restore(&cfg).await.unwrap();
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read(cfg.core_db_path()).unwrap(), b"restored-core");
+        assert!(
+            !PathBuf::from(format!("{}-wal", cfg.core_db_path().display())).exists(),
+            "stale -wal sidecar must be removed"
+        );
+        assert_eq!(
+            std::fs::read(cfg.user_dbs_dir().join("db_123456.db")).unwrap(),
+            b"restored-user-db"
+        );
+    }
 }

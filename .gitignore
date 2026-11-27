@@ -1,8 +1,9 @@
-/target
+target/
 /data
 /.cargo-tmp
 /.ferropod-dev
 .env
+master.key
 *.db
 *.db-wal
 *.db-shm

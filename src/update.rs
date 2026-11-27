@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use flate2::read::GzDecoder;
+use rand::RngCore;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,6 +16,8 @@ use tokio::sync::watch;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_REPO: &str = "ferropod/ferropod";
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_UPDATE_CHECKSUM_BYTES: u64 = 1024 * 1024;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -179,6 +182,48 @@ pub fn api_base() -> String {
         .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
 }
 
+fn validate_repo_slug(repo: &str) -> Result<&str> {
+    let trimmed = repo.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        bail!("invalid repository slug '{repo}': expected 'owner/repo'");
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains("..")
+            && !s.contains('/')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !valid_part(owner) || !valid_part(name) {
+        bail!("invalid repository slug '{repo}'");
+    }
+    Ok(trimmed)
+}
+
+/// Validate a release tag against `^[vV]?[0-9A-Za-z._-]+$` (rejecting `..` and non-tag characters)
+/// and normalize it with a leading `v`.
+pub fn validate_release_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("..") {
+        bail!("invalid release tag '{raw}'");
+    }
+    let body = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !body.bytes().any(|b| b.is_ascii_alphanumeric())
+    {
+        bail!("invalid release tag '{raw}'");
+    }
+    Ok(format!("v{body}"))
+}
+
 /// Map compile-time OS/architecture to the GitHub Release target triple.
 pub fn current_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -209,12 +254,17 @@ fn is_path_writable(exe: &Path) -> bool {
     let Some(parent) = exe.parent() else {
         return false;
     };
-    let probe = parent.join(format!(".ferropod-write-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
+    let mut rnd = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    let probe = parent.join(format!(".ferropod-write-probe-{}", hex::encode(rnd)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             true
@@ -254,20 +304,6 @@ fn build_http_client() -> Result<reqwest::Client> {
         HeaderValue::from_str(&format!("ferropod/{CURRENT_VERSION}"))
             .unwrap_or_else(|_| HeaderValue::from_static("ferropod")),
     );
-    headers.insert(
-        ACCEPT,
-        HeaderValue::from_static("application/vnd.github+json"),
-    );
-    if let Ok(token) =
-        std::env::var("FERROPOD_GITHUB_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN"))
-    {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() {
-            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {trimmed}")) {
-                headers.insert(AUTHORIZATION, val);
-            }
-        }
-    }
 
     reqwest::Client::builder()
         .default_headers(headers)
@@ -275,6 +311,95 @@ fn build_http_client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(120))
         .build()
         .context("build HTTP client")
+}
+
+pub(crate) fn should_attach_github_token(target_url: &str, configured_api_base: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(target_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if parsed.scheme() == "https" && host.eq_ignore_ascii_case("api.github.com") {
+        return true;
+    }
+    if let Ok(base) = reqwest::Url::parse(configured_api_base) {
+        if let Some(base_host) = base.host_str() {
+            if parsed.scheme() == base.scheme()
+                && host.eq_ignore_ascii_case(base_host)
+                && parsed.port_or_known_default() == base.port_or_known_default()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn github_api_get(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    let mut req = client.get(url).header(
+        ACCEPT,
+        HeaderValue::from_static("application/vnd.github+json"),
+    );
+    if should_attach_github_token(url, &api_base()) {
+        if let Ok(token) =
+            std::env::var("FERROPOD_GITHUB_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN"))
+        {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {trimmed}")) {
+                    req = req.header(AUTHORIZATION, val);
+                }
+            }
+        }
+    }
+    req
+}
+
+async fn download_bytes_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut req = client.get(url);
+    if should_attach_github_token(url, &api_base()) {
+        if let Ok(token) =
+            std::env::var("FERROPOD_GITHUB_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN"))
+        {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {trimmed}")) {
+                    req = req.header(AUTHORIZATION, val);
+                }
+            }
+        }
+    }
+    let mut resp = req
+        .send()
+        .await
+        .with_context(|| format!("download {url}"))?
+        .error_for_status()
+        .with_context(|| format!("download failed for {url}"))?;
+
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            bail!("download from {url} exceeds maximum allowed size ({len} > {max_bytes} bytes)");
+        }
+    }
+
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("read download stream from {url}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > cap {
+            bail!("download from {url} exceeded maximum allowed size ({max_bytes} bytes)");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn to_release_summary(rel: GhRelease, target: &str) -> ReleaseSummary {
@@ -293,7 +418,11 @@ fn to_release_summary(rel: GhRelease, target: &str) -> ReleaseSummary {
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt" || a.name.ends_with(".sha256"));
 
-    let version = rel.tag_name.trim_start_matches('v').to_string();
+    let version = rel
+        .tag_name
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .to_string();
     let name = rel
         .name
         .filter(|s| !s.trim().is_empty())
@@ -318,7 +447,7 @@ fn to_release_summary(rel: GhRelease, target: &str) -> ReleaseSummary {
 /// Returns `true` if `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     let parse = |s: &str| -> Option<((u64, u64, u64), Option<String>)> {
-        let trimmed = s.trim().trim_start_matches('v');
+        let trimmed = s.trim().trim_start_matches('v').trim_start_matches('V');
         let (core, pre) = match trimmed.split_once('-') {
             Some((c, p)) => (c, Some(p.to_string())),
             None => (trimmed, None),
@@ -350,11 +479,11 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 /// Query GitHub Releases for the latest release and compare with the running version.
 pub async fn check_for_update() -> Result<UpdateCheckResult> {
     let info = system_info();
+    let repo = validate_repo_slug(&info.repo)?;
     let client = build_http_client()?;
-    let url = format!("{}/repos/{}/releases/latest", api_base(), info.repo);
+    let url = format!("{}/repos/{repo}/releases/latest", api_base());
 
-    let resp = client
-        .get(&url)
+    let resp = github_api_get(&client, &url)
         .send()
         .await
         .with_context(|| format!("fetch latest release from {url}"))?;
@@ -391,16 +520,12 @@ pub async fn check_for_update() -> Result<UpdateCheckResult> {
 /// List recent published GitHub Releases (excluding drafts).
 pub async fn list_releases(limit: usize) -> Result<Vec<ReleaseSummary>> {
     let info = system_info();
+    let repo = validate_repo_slug(&info.repo)?;
     let client = build_http_client()?;
     let per_page = limit.clamp(1, 30);
-    let url = format!(
-        "{}/repos/{}/releases?per_page={per_page}",
-        api_base(),
-        info.repo
-    );
+    let url = format!("{}/repos/{repo}/releases?per_page={per_page}", api_base());
 
-    let resp = client
-        .get(&url)
+    let resp = github_api_get(&client, &url)
         .send()
         .await
         .with_context(|| format!("fetch releases list from {url}"))?;
@@ -428,26 +553,28 @@ async fn fetch_release_by_tag(
     target: &str,
     tag: Option<&str>,
 ) -> Result<ReleaseSummary> {
+    let clean_repo = validate_repo_slug(repo)?;
     let url = match tag.map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => {
-            let normalized = if t.starts_with('v') {
-                t.to_string()
-            } else {
-                format!("v{t}")
-            };
-            format!("{}/repos/{repo}/releases/tags/{normalized}", api_base())
+            let normalized = validate_release_tag(t)?;
+            format!(
+                "{}/repos/{clean_repo}/releases/tags/{normalized}",
+                api_base()
+            )
         }
-        None => format!("{}/repos/{repo}/releases/latest", api_base()),
+        None => format!("{}/repos/{clean_repo}/releases/latest", api_base()),
     };
 
-    let resp = client
-        .get(&url)
+    let resp = github_api_get(client, &url)
         .send()
         .await
         .with_context(|| format!("fetch release metadata from {url}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("release {} not found in {repo}", tag.unwrap_or("latest"));
+        bail!(
+            "release {} not found in {clean_repo}",
+            tag.unwrap_or("latest")
+        );
     }
     if !resp.status().is_success() {
         let status = resp.status();
@@ -476,26 +603,63 @@ pub fn parse_checksum_for_asset(sums_txt: &str, asset_name: &str) -> Option<Stri
     None
 }
 
-/// Extract the `ferropod` binary bytes from a `.tar.gz` archive.
+/// Extract the `ferropod` binary bytes from a `.tar.gz` archive (bounded to `MAX_UPDATE_ARCHIVE_BYTES`).
 pub fn extract_binary_from_tar_gz(tar_gz_bytes: &[u8]) -> Result<Vec<u8>> {
-    let gz = GzDecoder::new(tar_gz_bytes);
+    extract_binary_from_tar_gz_bounded(tar_gz_bytes, MAX_UPDATE_ARCHIVE_BYTES)
+}
+
+fn extract_binary_from_tar_gz_bounded(tar_gz_bytes: &[u8], max_bytes: u64) -> Result<Vec<u8>> {
+    let gz = GzDecoder::new(tar_gz_bytes).take(max_bytes.saturating_add(1));
     let mut archive = tar::Archive::new(gz);
     for entry in archive.entries().context("iterate tar entries")? {
         let mut entry = entry.context("read tar entry")?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
+        let declared_size = entry.header().size().unwrap_or(0);
+        if declared_size > max_bytes {
+            bail!(
+                "archive entry exceeds maximum allowed size ({declared_size} > {max_bytes} bytes)"
+            );
+        }
         let path = entry.path().context("read tar entry path")?;
         let file_name = path.file_name().and_then(|n| n.to_str());
         if file_name == Some("ferropod") || file_name == Some("ferropod.exe") {
             let mut buf = Vec::new();
-            entry
+            (&mut entry)
+                .take(max_bytes.saturating_add(1))
                 .read_to_end(&mut buf)
                 .context("read ferropod binary from archive")?;
+            if (buf.len() as u64) > max_bytes {
+                bail!("extracted ferropod binary exceeds maximum allowed size ({max_bytes} bytes)");
+            }
             return Ok(buf);
         }
     }
     bail!("archive does not contain a 'ferropod' binary")
+}
+
+fn write_staged_binary_exclusive(parent_dir: &Path, bin_bytes: &[u8]) -> Result<PathBuf> {
+    let mut rnd = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    let tmp_bin = parent_dir.join(format!(".ferropod-update-{}.tmp", hex::encode(rnd)));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    let mut file = opts
+        .open(&tmp_bin)
+        .with_context(|| format!("create staged binary {}", tmp_bin.display()))?;
+    if let Err(e) = file.write_all(bin_bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_bin);
+        return Err(e).with_context(|| format!("write staged binary {}", tmp_bin.display()));
+    }
+    Ok(tmp_bin)
 }
 
 /// Download, verify, and atomically install a ferropod release binary.
@@ -556,55 +720,52 @@ pub async fn apply_update(
         .asset_name
         .clone()
         .unwrap_or_else(|| format!("ferropod-{}-{}.tar.gz", rel.tag, info.target));
-
-    let archive_bytes = client
-        .get(asset_url)
-        .send()
-        .await
-        .with_context(|| format!("download {asset_url}"))?
-        .error_for_status()
-        .with_context(|| format!("download failed for {asset_url}"))?
-        .bytes()
-        .await
-        .context("read downloaded release archive")?;
-
-    let mut checksum_verified = false;
-    if let Some(cs_url) = rel.checksum_url.as_deref() {
-        let cs_resp = client
-            .get(cs_url)
-            .send()
-            .await
-            .with_context(|| format!("download checksums from {cs_url}"))?;
-        if cs_resp.status().is_success() {
-            let sums_txt = cs_resp.text().await.unwrap_or_default();
-            if let Some(expected) = parse_checksum_for_asset(&sums_txt, &asset_name) {
-                let mut hasher = Sha256::new();
-                hasher.update(&archive_bytes);
-                let actual = hex::encode(hasher.finalize());
-                if actual != expected {
-                    bail!("SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}");
-                }
-                checksum_verified = true;
-            }
+    if let Some(sz) = rel.asset_size {
+        if sz > MAX_UPDATE_ARCHIVE_BYTES {
+            bail!(
+                "release asset {asset_name} exceeds maximum allowed size ({sz} > {MAX_UPDATE_ARCHIVE_BYTES} bytes)"
+            );
         }
+    }
+
+    let cs_url = rel.checksum_url.as_deref().ok_or_else(|| {
+        anyhow!(
+            "release {} does not provide SHA256SUMS.txt; refusing to install unverified binary",
+            rel.tag
+        )
+    })?;
+    let sums_bytes = download_bytes_bounded(&client, cs_url, MAX_UPDATE_CHECKSUM_BYTES)
+        .await
+        .with_context(|| format!("download checksums from {cs_url}"))?;
+    let sums_txt = String::from_utf8(sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    let expected = parse_checksum_for_asset(&sums_txt, &asset_name).ok_or_else(|| {
+        anyhow!(
+            "checksum entry for '{asset_name}' missing from SHA256SUMS.txt; refusing to install unverified binary"
+        )
+    })?;
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid SHA-256 digest '{expected}' in SHA256SUMS.txt for {asset_name}");
+    }
+
+    let archive_bytes =
+        download_bytes_bounded(&client, asset_url, MAX_UPDATE_ARCHIVE_BYTES).await?;
+    let mut hasher = Sha256::new();
+    hasher.update(&archive_bytes);
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        bail!("SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}");
     }
 
     let bin_bytes = tokio::task::spawn_blocking(move || extract_binary_from_tar_gz(&archive_bytes))
         .await
         .context("extract task join failed")??;
 
-    let tmp_bin: PathBuf = parent_dir.join(format!(".ferropod-update-{}.tmp", std::process::id()));
-    tokio::fs::write(&tmp_bin, &bin_bytes)
-        .await
-        .with_context(|| format!("write staged binary {}", tmp_bin.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))
-            .await
-            .with_context(|| format!("chmod +x {}", tmp_bin.display()))?;
-    }
+    let parent_owned = parent_dir.to_path_buf();
+    let tmp_bin = tokio::task::spawn_blocking(move || {
+        write_staged_binary_exclusive(&parent_owned, &bin_bytes)
+    })
+    .await
+    .context("stage task join failed")??;
 
     // Smoke-test the extracted binary before replacing the live executable.
     let verify_out = tokio::process::Command::new(&tmp_bin)
@@ -624,8 +785,31 @@ pub async fn apply_update(
         }
     }
 
-    // Best-effort backup of previous binary.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = tokio::fs::symlink_metadata(&tmp_bin).await {
+            if !meta.file_type().is_symlink() {
+                let target_mode = tokio::fs::metadata(&exe_path)
+                    .await
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0o755);
+                let _ = tokio::fs::set_permissions(
+                    &tmp_bin,
+                    std::fs::Permissions::from_mode(target_mode),
+                )
+                .await;
+            }
+        }
+    }
+
+    // Best-effort backup of previous binary (refusing to overwrite a symlink).
     let backup_path = parent_dir.join("ferropod.bak");
+    if let Ok(bak_meta) = tokio::fs::symlink_metadata(&backup_path).await {
+        if bak_meta.file_type().is_symlink() {
+            let _ = tokio::fs::remove_file(&backup_path).await;
+        }
+    }
     let backup_created = tokio::fs::copy(&exe_path, &backup_path).await.is_ok();
 
     // Atomic replacement on the same filesystem.
@@ -640,7 +824,7 @@ pub async fn apply_update(
         target_tag: rel.tag.clone(),
         binary_path: exe_path.display().to_string(),
         backup_path: backup_created.then(|| backup_path.display().to_string()),
-        checksum_verified,
+        checksum_verified: true,
         restarting: will_restart,
         message: if will_restart {
             format!("updated to {}; restarting server...", rel.tag)
@@ -669,6 +853,57 @@ mod tests {
     }
 
     #[test]
+    fn validate_release_tag_blocks_traversal_and_normalizes() {
+        assert_eq!(validate_release_tag("0.2.0").unwrap(), "v0.2.0");
+        assert_eq!(validate_release_tag("v0.2.0-rc.1").unwrap(), "v0.2.0-rc.1");
+        assert_eq!(validate_release_tag("V1.2_beta").unwrap(), "v1.2_beta");
+
+        for bad in [
+            "",
+            "..",
+            "v..",
+            "../etc/passwd",
+            "v0.2.0/../../evil",
+            "v0.2.0?foo=1",
+            "v0.2.0#frag",
+            "v0.2.0 space",
+        ] {
+            assert!(
+                validate_release_tag(bad).is_err(),
+                "expected tag '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn github_token_scope_never_leaks_to_external_hosts() {
+        assert!(should_attach_github_token(
+            "https://api.github.com/repos/ferropod/ferropod/releases/latest",
+            DEFAULT_API_BASE
+        ));
+        assert!(!should_attach_github_token(
+            "http://api.github.com/repos/ferropod/ferropod/releases/latest",
+            DEFAULT_API_BASE
+        ));
+        assert!(!should_attach_github_token(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo.tar.gz",
+            DEFAULT_API_BASE
+        ));
+        assert!(!should_attach_github_token(
+            "https://evil.example.com/ferropod.tar.gz",
+            DEFAULT_API_BASE
+        ));
+        assert!(should_attach_github_token(
+            "http://127.0.0.1:19000/repos/ferropod/ferropod/releases/latest",
+            "http://127.0.0.1:19000"
+        ));
+        assert!(!should_attach_github_token(
+            "http://127.0.0.1:19001/asset.tar.gz",
+            "http://127.0.0.1:19000"
+        ));
+    }
+
+    #[test]
     fn parses_sha256sums_correctly() {
         let sums = "\
 aaaa1111  ferropod-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
@@ -688,7 +923,7 @@ bbbb2222 *ferropod-v0.2.0-aarch64-unknown-linux-gnu.tar.gz
     }
 
     #[test]
-    fn extracts_ferropod_binary_from_tar_gz() {
+    fn extracts_ferropod_binary_from_tar_gz_and_rejects_oversized_archive() {
         let payload = b"#!/bin/sh\necho ferropod 0.2.0\n";
         let mut tar_gz = Vec::new();
         {
@@ -709,5 +944,6 @@ bbbb2222 *ferropod-v0.2.0-aarch64-unknown-linux-gnu.tar.gz
         }
         let extracted = extract_binary_from_tar_gz(&tar_gz).unwrap();
         assert_eq!(extracted, payload);
+        assert!(extract_binary_from_tar_gz_bounded(&tar_gz, 8).is_err());
     }
 }

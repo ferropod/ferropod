@@ -110,8 +110,17 @@ pub struct TlsConfig {
 }
 
 /// Reserved Ferropod gateway path prefixes that `--local-api-prefix` must not shadow.
-pub const RESERVED_LOCAL_API_PREFIXES: &[&str] =
-    &["/_api", "/_blob", "/_panel", "/_internal", "/_healthz"];
+pub const RESERVED_LOCAL_API_PREFIXES: &[&str] = &[
+    "/_api",
+    "/_blob",
+    "/_panel",
+    "/_internal",
+    "/_healthz",
+    "/mcp",
+    "/_mcp",
+    "/_realtime",
+    "/_ai",
+];
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -484,5 +493,36 @@ mod tests {
         assert_eq!(cfg_8g.wasm_max_memory_bytes, 128 * 1024 * 1024);
         assert_eq!(cfg_8g.wasm_cache_max_compiled, 64);
         assert_eq!(cfg_8g.max_open_user_dbs, 128);
+    }
+
+    #[test]
+    fn local_api_prefix_rejects_reserved_routes() {
+        let listeners = ["127.0.0.1:8080".parse().unwrap()];
+        let upstream: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+        for reserved in [
+            "/_api",
+            "/_api/v1",
+            "/_blob",
+            "/_panel",
+            "/_internal",
+            "/_healthz",
+            "/mcp",
+            "/mcp/rpc",
+            "/_mcp",
+            "/_realtime",
+            "/_realtime/ch",
+            "/_ai",
+            "/_ai/v1",
+        ] {
+            assert!(
+                LocalApiConfig::validated("app.example.com", Some(reserved), upstream, &listeners)
+                    .is_err(),
+                "expected reserved prefix {reserved} to be rejected"
+            );
+        }
+        let ok =
+            LocalApiConfig::validated("app.example.com", Some("/api/v1"), upstream, &listeners)
+                .unwrap();
+        assert_eq!(ok.prefix, "/api/v1");
     }
 }

@@ -457,21 +457,166 @@ fn has_executable_sql(chunk: &str) -> bool {
     false
 }
 
+fn encode_path_segment(seg: &str) -> String {
+    if seg == "." {
+        return "%2E".to_string();
+    }
+    if seg == ".." {
+        return "%2E%2E".to_string();
+    }
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn encode_blob_key(key: &str) -> String {
     key.split('/')
-        .map(|seg| {
-            seg.bytes()
-                .map(|b| {
-                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                        (b as char).to_string()
-                    } else {
-                        format!("%{b:02X}")
-                    }
-                })
-                .collect::<String>()
-        })
+        .map(encode_path_segment)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn is_loopback_server_host(url: &reqwest::Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let trimmed = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn validate_server_url_with_policy(raw_url: &str, allow_insecure_http: bool) -> Result<String> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let parsed =
+        reqwest::Url::parse(trimmed).with_context(|| format!("invalid server URL '{raw_url}'"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "server URL must use http:// or https:// (got '{}')",
+            parsed.scheme()
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("server URL must not contain embedded credentials");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("server URL must include a hostname");
+    }
+    if parsed.scheme() == "http" && !is_loopback_server_host(&parsed) && !allow_insecure_http {
+        anyhow::bail!(
+            "refusing to send Bearer token over plaintext HTTP to non-loopback host '{}'; use https:// or set FERROPOD_ALLOW_INSECURE_HTTP=1",
+            parsed.host_str().unwrap_or_default()
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_server_url(raw_url: &str) -> Result<String> {
+    let allow_insecure = std::env::var("FERROPOD_ALLOW_INSECURE_HTTP")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+    validate_server_url_with_policy(raw_url, allow_insecure)
+}
+
+async fn list_existing_assets(
+    client: &Client,
+    server: &str,
+    auth_header: &str,
+    bucket: &str,
+    release_prefix: &str,
+) -> Result<HashMap<String, String>> {
+    const PAGE_LIMIT: usize = 1000;
+    const MAX_PAGES: usize = 10_000;
+
+    let encoded_bucket = encode_path_segment(bucket);
+    let encoded_prefix = encode_path_segment(&format!("{release_prefix}/"));
+    let mut remote_hashes: HashMap<String, String> = HashMap::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..MAX_PAGES {
+        let mut url =
+            format!("{server}/_blob/{encoded_bucket}?prefix={encoded_prefix}&limit={PAGE_LIMIT}");
+        if let Some(ref cur) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&encode_path_segment(cur));
+        }
+        let resp = client
+            .get(&url)
+            .header("Authorization", auth_header)
+            .send()
+            .await?;
+        let body = check_status(resp, "list existing blob objects").await?;
+        let (items_opt, explicit_next_cursor, is_envelope) = if let Some(arr) = body.as_array() {
+            (Some(arr), None, false)
+        } else {
+            let arr = body
+                .get("objects")
+                .or_else(|| body.get("items"))
+                .and_then(|v| v.as_array());
+            let next = body
+                .get("next_cursor")
+                .or_else(|| body.get("cursor"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (arr, next, true)
+        };
+        let Some(arr) = items_opt else {
+            break;
+        };
+
+        let mut last_key: Option<String> = None;
+        let mut newly_seen = 0usize;
+        for obj in arr {
+            if let (Some(k), Some(sha)) = (obj["key"].as_str(), obj["sha256"].as_str()) {
+                last_key = Some(k.to_string());
+                if remote_hashes
+                    .insert(k.to_string(), sha.to_string())
+                    .is_none()
+                {
+                    newly_seen += 1;
+                }
+            }
+        }
+
+        if is_envelope {
+            match explicit_next_cursor {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) && newly_seen > 0 => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        } else if arr.len() < PAGE_LIMIT || newly_seen == 0 {
+            break;
+        } else {
+            match last_key {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    Ok(remote_hashes)
 }
 
 async fn check_status(resp: reqwest::Response, ctx: &str) -> Result<serde_json::Value> {
@@ -499,7 +644,7 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let server = opts.server_url.trim_end_matches('/').to_string();
+    let server = validate_server_url(&opts.server_url)?;
 
     let mut summary = DeploySummary {
         dry_run: opts.dry_run,
@@ -561,13 +706,15 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
     }
 
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
     let auth_header = format!("Bearer {}", opts.token.trim());
 
     // 1. Ensure app exists
+    let encoded_app_name = encode_path_segment(&manifest.app.name);
     let get_proj = client
-        .get(format!("{server}/_api/v1/apps/{}", manifest.app.name))
+        .get(format!("{server}/_api/v1/apps/{encoded_app_name}"))
         .header("Authorization", &auth_header)
         .send()
         .await?;
@@ -592,8 +739,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
         let pid = existing["id"]
             .as_str()
             .ok_or_else(|| anyhow!("missing project id in response"))?;
+        let encoded_pid = encode_path_segment(pid);
         let resp = client
-            .patch(format!("{server}/_api/v1/apps/{pid}"))
+            .patch(format!("{server}/_api/v1/apps/{encoded_pid}"))
             .header("Authorization", &auth_header)
             .json(&serde_json::json!({
                 "group": manifest.app.group,
@@ -612,6 +760,7 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
         .as_str()
         .ok_or_else(|| anyhow!("missing project id"))?
         .to_string();
+    let encoded_project_id = encode_path_segment(&project_id);
     summary.project_id = project_id.clone();
 
     // 2. Ensure KV namespaces, Queues, Buckets, Search Indexes, and User DBs exist
@@ -685,8 +834,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
                     }
                 }
                 if *cur_pub != public_read {
+                    let encoded_bucket = encode_path_segment(b_name);
                     let resp = client
-                        .patch(format!("{server}/_api/v1/buckets/{b_name}"))
+                        .patch(format!("{server}/_api/v1/buckets/{encoded_bucket}"))
                         .header("Authorization", &auth_header)
                         .json(&serde_json::json!({ "public_read": public_read }))
                         .send()
@@ -806,13 +956,14 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
         let db_id = db_ids
             .get(&mig.db)
             .ok_or_else(|| anyhow!("migration db '{}' could not be resolved", mig.db))?;
+        let encoded_db_id = encode_path_segment(db_id);
         let mig_dir = base_dir.join(&mig.dir);
         if !mig_dir.exists() {
             anyhow::bail!("migration directory '{}' does not exist", mig_dir.display());
         }
 
         let resp = client
-            .post(format!("{server}/_api/v1/dbs/{db_id}/execute"))
+            .post(format!("{server}/_api/v1/dbs/{encoded_db_id}/execute"))
             .header("Authorization", &auth_header)
             .json(&serde_json::json!({
                 "statements": [{
@@ -826,7 +977,7 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
 
         let applied_qr = check_status(
             client
-                .post(format!("{server}/_api/v1/dbs/{db_id}/query"))
+                .post(format!("{server}/_api/v1/dbs/{encoded_db_id}/query"))
                 .header("Authorization", &auth_header)
                 .json(&serde_json::json!({
                     "sql": "SELECT version FROM _ferropod_migrations ORDER BY version ASC",
@@ -878,7 +1029,7 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
                 "params": [version, now]
             }));
             let resp = client
-                .post(format!("{server}/_api/v1/dbs/{db_id}/execute"))
+                .post(format!("{server}/_api/v1/dbs/{encoded_db_id}/execute"))
                 .header("Authorization", &auth_header)
                 .json(&serde_json::json!({ "statements": batch }))
                 .send()
@@ -915,24 +1066,15 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
             let release_prefix = compute_release_prefix(assets.prefix.as_deref(), &file_digests);
             assets_prefix_out = Some(release_prefix.clone());
 
-            let existing_resp = client
-                .get(format!(
-                    "{server}/_blob/{}?prefix={}/&limit=1000",
-                    assets.bucket,
-                    encode_blob_key(&release_prefix)
-                ))
-                .header("Authorization", &auth_header)
-                .send()
-                .await?;
-            let existing_list = check_status(existing_resp, "list existing blob objects").await?;
-            let mut remote_hashes: HashMap<String, String> = HashMap::new();
-            if let Some(arr) = existing_list.as_array() {
-                for obj in arr {
-                    if let (Some(k), Some(sha)) = (obj["key"].as_str(), obj["sha256"].as_str()) {
-                        remote_hashes.insert(k.to_string(), sha.to_string());
-                    }
-                }
-            }
+            let remote_hashes = list_existing_assets(
+                &client,
+                &server,
+                &auth_header,
+                &assets.bucket,
+                &release_prefix,
+            )
+            .await?;
+            let encoded_assets_bucket = encode_path_segment(&assets.bucket);
 
             for (rel_key, full_path, data, digest) in prepared {
                 let remote_key = format!("{release_prefix}/{rel_key}");
@@ -946,7 +1088,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
                     .to_string();
                 let encoded_key = encode_blob_key(&remote_key);
                 let resp = client
-                    .put(format!("{server}/_blob/{}/{}", assets.bucket, encoded_key))
+                    .put(format!(
+                        "{server}/_blob/{encoded_assets_bucket}/{encoded_key}"
+                    ))
                     .header("Authorization", &auth_header)
                     .header("Content-Type", mime)
                     .body(data)
@@ -969,9 +1113,10 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
             )
         })?;
         let versioned_name = versioned_artifact_name(&local_artifact, &bytes);
+        let encoded_artifact = encode_path_segment(&versioned_name);
         let resp = client
             .put(format!(
-                "{server}/_api/v1/apps/{project_id}/artifacts/{versioned_name}"
+                "{server}/_api/v1/apps/{encoded_project_id}/artifacts/{encoded_artifact}"
             ))
             .header("Authorization", &auth_header)
             .header("Content-Type", "application/octet-stream")
@@ -985,7 +1130,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
     // 6. Create deployment
     let cron_names: Vec<String> = manifest.crons.iter().map(|c| c.name.clone()).collect();
     let dep_resp = client
-        .post(format!("{server}/_api/v1/apps/{project_id}/deployments"))
+        .post(format!(
+            "{server}/_api/v1/apps/{encoded_project_id}/deployments"
+        ))
         .header("Authorization", &auth_header)
         .json(&serde_json::json!({
             "artifact_path": artifact_path_out,
@@ -1011,7 +1158,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
             raw_val.clone()
         };
         let resp = client
-            .post(format!("{server}/_api/v1/apps/{project_id}/secrets"))
+            .post(format!(
+                "{server}/_api/v1/apps/{encoded_project_id}/secrets"
+            ))
             .header("Authorization", &auth_header)
             .json(&serde_json::json!({
                 "key": k,
@@ -1079,8 +1228,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
         }
         for c in &manifest.crons {
             if let Some(cid) = by_name.get(&c.name) {
+                let encoded_cid = encode_path_segment(cid);
                 let resp = client
-                    .patch(format!("{server}/_api/v1/crons/{cid}"))
+                    .patch(format!("{server}/_api/v1/crons/{encoded_cid}"))
                     .header("Authorization", &auth_header)
                     .json(&serde_json::json!({
                         "schedule": c.schedule,
@@ -1140,8 +1290,9 @@ pub async fn deploy_manifest(opts: DeployOptions) -> Result<DeploySummary> {
             .send()
             .await?;
         if create_resp.status() == StatusCode::CONFLICT {
+            let encoded_provider = encode_path_segment(&p.name);
             let patch_resp = client
-                .patch(format!("{server}/_api/v1/ai/providers/{}", p.name))
+                .patch(format!("{server}/_api/v1/ai/providers/{encoded_provider}"))
                 .header("Authorization", &auth_header)
                 .json(&body)
                 .send()
@@ -1218,5 +1369,25 @@ mod tests {
         assert_eq!(p1, p1_again);
         assert_ne!(p1, p2);
         assert!(p1.starts_with("web/_releases/rel_"));
+    }
+
+    #[test]
+    fn server_url_rejects_remote_plaintext_http_and_encodes_segments() {
+        assert!(validate_server_url_with_policy("https://paas.example.com", false).is_ok());
+        assert!(validate_server_url_with_policy("http://127.0.0.1:8080", false).is_ok());
+        assert!(validate_server_url_with_policy("http://localhost:8080", false).is_ok());
+        assert!(validate_server_url_with_policy("http://[::1]:8080", false).is_ok());
+        assert!(validate_server_url_with_policy("http://paas.example.com", false).is_err());
+        assert!(validate_server_url_with_policy("http://paas.example.com", true).is_ok());
+        assert!(
+            validate_server_url_with_policy("https://user:pass@paas.example.com", false).is_err()
+        );
+
+        assert_eq!(
+            encode_path_segment("my app/v1?x=1#y"),
+            "my%20app%2Fv1%3Fx%3D1%23y"
+        );
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("."), "%2E");
     }
 }
