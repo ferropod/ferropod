@@ -10,7 +10,10 @@ use crate::core::model::{
 use crate::core::traits::RegistryStore;
 use crate::storage::tx::{connect_db, map_turso_err, with_retry};
 
-use super::{opt_blob, opt_blob_param, opt_i64, opt_text, opt_text_param, TursoCoreStore};
+use super::{
+    opt_blob, opt_blob_param, opt_i64, opt_text, opt_text_param,
+    remove_cached_user_db_foreign_keys, set_cached_user_db_foreign_keys, TursoCoreStore,
+};
 
 const SELECT_USER_DB: &str =
     "SELECT id, name, project_id, created_at, resource_group, description, max_rows, max_size_mb, foreign_keys, read_only, query_timeout_ms, rate_limit_rpm FROM user_databases";
@@ -149,6 +152,9 @@ impl RegistryStore for TursoCoreStore {
             }
         })
         .await?;
+        if let Some(data_dir) = self.db_path.parent() {
+            set_cached_user_db_foreign_keys(data_dir, id, foreign_keys);
+        }
         Ok(())
     }
 
@@ -191,6 +197,9 @@ impl RegistryStore for TursoCoreStore {
         if affected == 0 {
             return Err(FerroError::NotFound(format!("user db '{}'", meta.id)));
         }
+        if let Some(data_dir) = self.db_path.parent() {
+            set_cached_user_db_foreign_keys(data_dir, &meta.id, meta.foreign_keys);
+        }
         Ok(())
     }
 
@@ -212,6 +221,9 @@ impl RegistryStore for TursoCoreStore {
             }
         })
         .await?;
+        if let Some(data_dir) = self.db_path.parent() {
+            remove_cached_user_db_foreign_keys(data_dir, id);
+        }
         Ok(())
     }
 

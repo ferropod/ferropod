@@ -16,6 +16,52 @@ use crate::storage::core_store::escape_like;
 use crate::storage::tx::{checkpoint_db, connect_db, map_turso_err, open_turso_db};
 
 const RECENT_CACHE_CAP: usize = 2048;
+const MAX_LOG_FIELD_BYTES: usize = 16 * 1024;
+const RECENT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn truncate_log_str(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+fn sanitize_log_entry(mut entry: LogEntry) -> LogEntry {
+    entry.message = truncate_log_str(entry.message, MAX_LOG_FIELD_BYTES);
+    entry.meta_json = entry
+        .meta_json
+        .map(|m| truncate_log_str(m, MAX_LOG_FIELD_BYTES));
+    entry
+}
+
+fn estimate_log_entry_bytes(e: &LogEntry) -> usize {
+    64usize
+        .saturating_add(e.source.len())
+        .saturating_add(e.level.len())
+        .saturating_add(e.message.len())
+        .saturating_add(e.project_id.as_ref().map_or(0, String::len))
+        .saturating_add(e.request_id.as_ref().map_or(0, String::len))
+        .saturating_add(e.meta_json.as_ref().map_or(0, String::len))
+}
+
+struct RecentLogBuffer {
+    entries: VecDeque<LogEntry>,
+    total_bytes: usize,
+}
+
+impl RecentLogBuffer {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(cap),
+            total_bytes: 0,
+        }
+    }
+}
 
 const LOG_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS logs (
@@ -39,7 +85,7 @@ enum LogCmd {
 }
 
 type DayDbCache = Arc<Mutex<HashMap<NaiveDate, Database>>>;
-type RecentLogCache = Arc<RwLock<VecDeque<LogEntry>>>;
+type RecentLogCache = Arc<RwLock<RecentLogBuffer>>;
 
 /// Non-blocking daily rotating Turso log store with bounded mpsc, hot in-memory ring buffer, and SSE broadcast fan-out.
 #[derive(Clone)]
@@ -75,8 +121,9 @@ impl DailyLogStore {
         let (cmd_tx, cmd_rx) = mpsc::channel::<LogCmd>(channel_capacity.max(128));
         let (broadcast_tx, _) = broadcast::channel::<LogEntry>(512);
         let day_dbs: DayDbCache = Arc::new(Mutex::new(HashMap::new()));
-        let recent_cache: RecentLogCache =
-            Arc::new(RwLock::new(VecDeque::with_capacity(RECENT_CACHE_CAP)));
+        let recent_cache: RecentLogCache = Arc::new(RwLock::new(RecentLogBuffer::with_capacity(
+            RECENT_CACHE_CAP,
+        )));
         let disk_has_more = Arc::new(AtomicBool::new(existing_files));
 
         tokio::spawn(run_log_writer(
@@ -326,7 +373,7 @@ async fn flush_entries(
         return;
     }
 
-    // Populate hot in-memory ring buffer first (newest at front)
+    // Populate hot in-memory ring buffer first (newest at front) with strict entry + byte caps
     if let Ok(mut cache) = recent_cache.write() {
         for entry in buffer.iter() {
             let mut cached = entry.clone();
@@ -334,9 +381,19 @@ async fn flush_entries(
                 cached.id = Some(*next_synthetic_id);
                 *next_synthetic_id += 1;
             }
-            cache.push_front(cached);
-            if cache.len() > RECENT_CACHE_CAP {
-                cache.pop_back();
+            let added = estimate_log_entry_bytes(&cached);
+            cache.entries.push_front(cached);
+            cache.total_bytes = cache.total_bytes.saturating_add(added);
+            while cache.entries.len() > RECENT_CACHE_CAP
+                || cache.total_bytes > RECENT_CACHE_MAX_BYTES
+            {
+                let Some(evicted) = cache.entries.pop_back() else {
+                    cache.total_bytes = 0;
+                    break;
+                };
+                cache.total_bytes = cache
+                    .total_bytes
+                    .saturating_sub(estimate_log_entry_bytes(&evicted));
                 disk_has_more.store(true, Ordering::Relaxed);
             }
         }
@@ -415,6 +472,7 @@ async fn flush_entries(
 #[async_trait]
 impl LogStore for DailyLogStore {
     fn emit(&self, entry: LogEntry) {
+        let entry = sanitize_log_entry(entry);
         let _ = self.broadcast_tx.send(entry.clone());
         match self.cmd_tx.try_send(LogCmd::Entry(entry)) {
             Ok(()) => {}
@@ -468,8 +526,9 @@ impl LogStore for DailyLogStore {
                 .unwrap_or_default();
 
         if let Ok(cache) = self.recent_cache.read() {
-            let mut cached_matches: Vec<LogEntry> = Vec::with_capacity(limit.min(cache.len()));
-            for entry in cache.iter() {
+            let mut cached_matches: Vec<LogEntry> =
+                Vec::with_capacity(limit.min(cache.entries.len()));
+            for entry in cache.entries.iter() {
                 if matches_log_query(entry, &q, &terms_lower) {
                     cached_matches.push(entry.clone());
                     if cached_matches.len() >= limit {
@@ -625,12 +684,17 @@ impl LogStore for DailyLogStore {
         }
         if removed > 0 {
             if let Ok(mut cache) = self.recent_cache.write() {
-                cache.retain(|e| {
+                cache.entries.retain(|e| {
                     Utc.timestamp_millis_opt(e.ts)
                         .single()
                         .map(|dt| dt.date_naive() >= cutoff)
                         .unwrap_or(true)
                 });
+                cache.total_bytes = cache
+                    .entries
+                    .iter()
+                    .map(estimate_log_entry_bytes)
+                    .fold(0usize, usize::saturating_add);
             }
         }
         Ok(removed)

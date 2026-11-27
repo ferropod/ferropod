@@ -18,6 +18,22 @@ use crate::storage::tx::{
     with_retry,
 };
 
+const SEARCH_BASE_DISK_BYTES: i64 = 16_384;
+const MAX_SEARCH_DOC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LIST_DOCS_SCAN: i64 = 10_000;
+const MAX_LIST_DOCS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SEARCH_SCAN_DOCS: i64 = 25_000;
+const MAX_SEARCH_SCAN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FACET_DISTINCT_VALUES: usize = 256;
+
+fn estimate_doc_disk_bytes(doc_json_len: usize, embedding_bytes_len: usize) -> i64 {
+    let raw = doc_json_len
+        .saturating_mul(4)
+        .saturating_add(embedding_bytes_len)
+        .max(512);
+    i64::try_from(raw).unwrap_or(i64::MAX / 2)
+}
+
 const SEARCH_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS search_indexes (
     id TEXT PRIMARY KEY,
@@ -682,14 +698,19 @@ impl SearchStore for TursoSearchStore {
         let conn = connect_db(&self.db)?;
         let mut rows = conn
             .query(
-                "SELECT doc_json FROM search_docs WHERE index_id = ?1 ORDER BY updated_at DESC",
-                [index_id],
+                "SELECT doc_json FROM search_docs WHERE index_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
+                (index_id, MAX_LIST_DOCS_SCAN),
             )
             .await
             .map_err(map_turso_err)?;
         let mut out = Vec::new();
+        let mut total_bytes = 0usize;
         while let Some(row) = rows.next().await.map_err(map_turso_err)? {
             let raw: String = row.get(0).map_err(map_turso_err)?;
+            total_bytes = total_bytes.saturating_add(raw.len());
+            if total_bytes > MAX_LIST_DOCS_BYTES {
+                break;
+            }
             let doc: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|e| FerroError::Internal(anyhow::anyhow!("decode search doc: {e}")))?;
             out.push(doc);
@@ -746,38 +767,15 @@ impl SearchStore for TursoSearchStore {
         let embedding_pair = extract_doc_embedding(&doc)?;
         let doc_json = serde_json::to_string(&doc)
             .map_err(|e| FerroError::Internal(anyhow::anyhow!("encode search doc: {e}")))?;
-        let added_bytes = (doc_json.len() * 4).max(512) as i64;
+        if doc_json.len() > MAX_SEARCH_DOC_BYTES {
+            return Err(FerroError::InvalidArgument(format!(
+                "search document size ({} bytes) exceeds 4 MiB limit",
+                doc_json.len()
+            )));
+        }
         let idx_s = index_id.to_string();
         let doc_id_s = doc_id.clone();
         let json_s = doc_json;
-
-        {
-            let conn = connect_db(&self.db)?;
-            let mut qrows = conn
-                .query(
-                    "SELECT s.max_docs,
-                            (SELECT COUNT(*) FROM search_docs d WHERE d.index_id = s.id),
-                            EXISTS(SELECT 1 FROM search_docs d WHERE d.index_id = s.id AND d.doc_id = ?2)
-                     FROM search_indexes s WHERE s.id = ?1 LIMIT 1",
-                    (idx_s.as_str(), doc_id_s.as_str()),
-                )
-                .await
-                .map_err(map_turso_err)?;
-            if let Some(row) = qrows.next().await.map_err(map_turso_err)? {
-                let max_docs = opt_i64(&row, 0)?
-                    .and_then(|v| usize::try_from(v).ok())
-                    .filter(|v| *v > 0);
-                let cur_count = row.get::<i64>(1).map_err(map_turso_err)?.max(0) as usize;
-                let exists = row.get::<i64>(2).map_err(map_turso_err)? != 0;
-                if let Some(cap) = max_docs {
-                    if !exists && cur_count >= cap {
-                        return Err(FerroError::InvalidArgument(format!(
-                            "search index '{index_id}' reached max_docs quota ({cap})"
-                        )));
-                    }
-                }
-            }
-        }
 
         with_retry(|| {
             let db = self.db.clone();
@@ -787,9 +785,78 @@ impl SearchStore for TursoSearchStore {
             let embedding_pair = embedding_pair.clone();
             async move {
                 let mut conn = db.connect()?;
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Concurrent)
                     .await?;
+
+                let max_docs = {
+                    let mut idx_rows = tx
+                        .query(
+                            "SELECT max_docs FROM search_indexes WHERE id = ?1 LIMIT 1",
+                            [idx_s.as_str()],
+                        )
+                        .await?;
+                    match idx_rows.next().await? {
+                        Some(r) => match r.get_value(0)? {
+                            TursoValue::Integer(v) if v > 0 => usize::try_from(v).ok(),
+                            _ => None,
+                        },
+                        None => None,
+                    }
+                };
+
+                let existing_sizes = {
+                    let mut doc_rows = tx
+                        .query(
+                            "SELECT LENGTH(doc_json), COALESCE(LENGTH(embedding), 0)
+                             FROM search_docs WHERE index_id = ?1 AND doc_id = ?2 LIMIT 1",
+                            (idx_s.as_str(), doc_id_s.as_str()),
+                        )
+                        .await?;
+                    match doc_rows.next().await? {
+                        Some(r) => {
+                            let dlen = r.get::<i64>(0)?.max(0) as usize;
+                            let elen = r.get::<i64>(1)?.max(0) as usize;
+                            Some((dlen, elen))
+                        }
+                        None => None,
+                    }
+                };
+
+                if existing_sizes.is_none() {
+                    if let Some(cap) = max_docs {
+                        let mut cnt_rows = tx
+                            .query(
+                                "SELECT COUNT(*) FROM search_docs WHERE index_id = ?1",
+                                [idx_s.as_str()],
+                            )
+                            .await?;
+                        let cur_count = match cnt_rows.next().await? {
+                            Some(r) => r.get::<i64>(0)?.max(0) as usize,
+                            None => 0,
+                        };
+                        drop(cnt_rows);
+                        if cur_count >= cap {
+                            let _ = tx.rollback().await;
+                            return Ok(Err(FerroError::InvalidArgument(format!(
+                                "search index '{idx_s}' reached max_docs quota ({cap})"
+                            ))));
+                        }
+                    }
+                }
+
+                let old_estimated = existing_sizes
+                    .map(|(dlen, elen)| estimate_doc_disk_bytes(dlen, elen))
+                    .unwrap_or(0);
+                let effective_emb_len = embedding_pair
+                    .as_ref()
+                    .map(|(b, _)| b.len())
+                    .or_else(|| existing_sizes.map(|(_, elen)| elen))
+                    .unwrap_or(0);
+                let new_estimated = estimate_doc_disk_bytes(json_s.len(), effective_emb_len);
+                let delta_bytes = new_estimated.saturating_sub(old_estimated);
+
                 let emb_blob = embedding_pair
                     .as_ref()
                     .map(|(b, _)| TursoValue::Blob(b.clone()))
@@ -819,16 +886,17 @@ impl SearchStore for TursoSearchStore {
                 tx.execute(
                     "UPDATE search_indexes
                      SET segments = MIN(segments + 1, 12),
-                         disk_bytes = disk_bytes + ?1,
-                         updated_at = ?2
-                     WHERE id = ?3",
-                    (added_bytes, now, idx_s.as_str()),
+                         disk_bytes = MAX(disk_bytes + ?1, ?2),
+                         updated_at = ?3
+                     WHERE id = ?4",
+                    (delta_bytes, SEARCH_BASE_DISK_BYTES, now, idx_s.as_str()),
                 )
                 .await?;
-                tx.commit().await
+                tx.commit().await?;
+                Ok(Ok(()))
             }
         })
-        .await?;
+        .await??;
         Ok(doc)
     }
 
@@ -842,9 +910,27 @@ impl SearchStore for TursoSearchStore {
             let doc_s = doc_s.clone();
             async move {
                 let mut conn = db.connect()?;
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Concurrent)
                     .await?;
+                let removed_bytes = {
+                    let mut rows = tx
+                        .query(
+                            "SELECT LENGTH(doc_json), COALESCE(LENGTH(embedding), 0)
+                             FROM search_docs WHERE index_id = ?1 AND doc_id = ?2 LIMIT 1",
+                            (idx_s.as_str(), doc_s.as_str()),
+                        )
+                        .await?;
+                    match rows.next().await? {
+                        Some(r) => {
+                            let dlen = r.get::<i64>(0)?.max(0) as usize;
+                            let elen = r.get::<i64>(1)?.max(0) as usize;
+                            estimate_doc_disk_bytes(dlen, elen)
+                        }
+                        None => 0,
+                    }
+                };
                 let affected = tx
                     .execute(
                         "DELETE FROM search_docs WHERE index_id = ?1 AND doc_id = ?2",
@@ -853,8 +939,11 @@ impl SearchStore for TursoSearchStore {
                     .await?;
                 if affected > 0 {
                     tx.execute(
-                        "UPDATE search_indexes SET updated_at = ?1 WHERE id = ?2",
-                        (now, idx_s.as_str()),
+                        "UPDATE search_indexes
+                         SET disk_bytes = MAX(disk_bytes - ?1, ?2),
+                             updated_at = ?3
+                         WHERE id = ?4",
+                        (removed_bytes, SEARCH_BASE_DISK_BYTES, now, idx_s.as_str()),
                     )
                     .await?;
                 }
@@ -875,8 +964,9 @@ impl SearchStore for TursoSearchStore {
         let conn = connect_db(&self.db)?;
         let mut rows = conn
             .query(
-                "SELECT doc_json, embedding FROM search_docs WHERE index_id = ?1 ORDER BY updated_at DESC, doc_id ASC",
-                [meta.id.as_str()],
+                "SELECT doc_json, embedding FROM search_docs
+                 WHERE index_id = ?1 ORDER BY updated_at DESC, doc_id ASC LIMIT ?2",
+                (meta.id.as_str(), MAX_SEARCH_SCAN_DOCS),
             )
             .await
             .map_err(map_turso_err)?;
@@ -887,15 +977,23 @@ impl SearchStore for TursoSearchStore {
         let mut facets: HashMap<String, HashMap<String, usize>> = HashMap::new();
         let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
         let mut total = 0usize;
+        let mut scanned_bytes = 0usize;
 
         while let Some(row) = rows.next().await.map_err(map_turso_err)? {
             let raw: String = row.get(0).map_err(map_turso_err)?;
+            scanned_bytes = scanned_bytes.saturating_add(raw.len());
+            if scanned_bytes > MAX_SEARCH_SCAN_BYTES {
+                break;
+            }
             let doc: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|e| FerroError::Internal(anyhow::anyhow!("decode search doc: {e}")))?;
             let score = match query_vec {
                 Some(qv) => {
                     let emb_opt = match row.get_value(1).map_err(map_turso_err)? {
-                        TursoValue::Blob(b) => Some(b),
+                        TursoValue::Blob(b) => {
+                            scanned_bytes = scanned_bytes.saturating_add(b.len());
+                            Some(b)
+                        }
                         _ => None,
                     };
                     let vec_score = emb_opt
@@ -934,11 +1032,12 @@ impl SearchStore for TursoSearchStore {
                     _ => None,
                 };
                 if let Some(key) = key {
-                    *facets
-                        .entry(field.name.clone())
-                        .or_default()
-                        .entry(key)
-                        .or_default() += 1;
+                    let bucket = facets.entry(field.name.clone()).or_default();
+                    if let Some(cnt) = bucket.get_mut(&key) {
+                        *cnt += 1;
+                    } else if bucket.len() < MAX_FACET_DISTINCT_VALUES {
+                        bucket.insert(key, 1);
+                    }
                 }
             }
             let matches = input.facets.iter().all(|(key, expected)| {

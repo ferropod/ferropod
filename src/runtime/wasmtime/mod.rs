@@ -96,11 +96,51 @@ pub(super) use scheduled_wit::exports::ferropod::platform::scheduled as wit_sche
 const EPOCH_TICK_MS: u64 = 100;
 const PIPE_CAPACITY_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WAT_SOURCE_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_HOSTCALLS_PER_INVOCATION: u32 = 500;
 const DEFAULT_MAX_OUTBOUND_HTTP_PER_INVOCATION: u32 = 50;
 
+pub(super) struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+    abort_handle: tokio::task::AbortHandle,
+    completed: bool,
+}
+
+impl<T> AbortOnDrop<T> {
+    pub(super) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        let abort_handle = handle.abort_handle();
+        Self {
+            handle: Some(handle),
+            abort_handle,
+            completed: false,
+        }
+    }
+
+    pub(super) async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
+        let handle = self.handle.take().expect("JoinHandle present until join");
+        let res = handle.await;
+        self.completed = true;
+        res
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.abort_handle.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct LoadedComponent {
+    pub(super) component: Component,
+    pub(super) http_pre: Option<Arc<ProxyPre<HostState>>>,
+}
+
 pub(super) struct CachedComponent {
     pub(super) component: Component,
+    pub(super) http_pre: Option<Arc<ProxyPre<HostState>>>,
     pub(super) artifact_key: Option<String>,
     pub(super) last_used: u64,
 }
@@ -216,10 +256,15 @@ impl WasmtimeRuntime {
         }
     }
 
+    fn prelink_http(&self, component: &Component) -> Option<Arc<ProxyPre<HostState>>> {
+        let instance_pre = self.linker.instantiate_pre(component).ok()?;
+        ProxyPre::new(instance_pre).ok().map(Arc::new)
+    }
+
     pub(super) async fn insert_cached(
         &self,
         key: String,
-        component: Component,
+        loaded: LoadedComponent,
         artifact_key: Option<String>,
     ) {
         let tick = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -237,7 +282,8 @@ impl WasmtimeRuntime {
         guard.insert(
             key,
             CachedComponent {
-                component,
+                component: loaded.component,
+                http_pre: loaded.http_pre,
                 artifact_key,
                 last_used: tick,
             },
@@ -285,14 +331,36 @@ impl WasmtimeRuntime {
         Ok((effective_rel, disk_path, cwasm_rel, cwasm_disk))
     }
 
-    async fn get_cached(&self, key: &str) -> Option<Component> {
+    async fn get_cached(&self, key: &str) -> Option<LoadedComponent> {
         let tick = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.cache.lock().await;
         if let Some(entry) = guard.get_mut(key) {
             entry.last_used = tick;
-            return Some(entry.component.clone());
+            return Some(LoadedComponent {
+                component: entry.component.clone(),
+                http_pre: entry.http_pre.clone(),
+            });
         }
         None
+    }
+
+    async fn ensure_regular_artifact_file(path: &Path) -> Result<bool> {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(FerroError::Forbidden(format!(
+                        "refusing to load symlinked artifact '{}'",
+                        path.display()
+                    )));
+                }
+                Ok(meta.is_file())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(FerroError::Internal(anyhow!(
+                "inspect artifact metadata '{}': {e}",
+                path.display()
+            ))),
+        }
     }
 
     async fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -317,6 +385,18 @@ impl WasmtimeRuntime {
     }
 
     fn mmap_deserialize_component(&self, path: &Path) -> Result<Component> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            FerroError::NotFound(format!(
+                "precompiled component '{}' metadata failed: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(FerroError::Forbidden(format!(
+                "refusing to deserialize non-regular or symlinked artifact '{}'",
+                path.display()
+            )));
+        }
         unsafe { Component::deserialize_file(&self.engine, path) }.map_err(|e| {
             FerroError::InvalidArgument(format!(
                 "failed to load precompiled component '{}': {e:#}",
@@ -326,6 +406,12 @@ impl WasmtimeRuntime {
     }
 
     async fn compile_and_write_cwasm(&self, bytes: Bytes, cwasm_dest: &Path) -> Result<Component> {
+        if !bytes.starts_with(b"\0asm") && bytes.len() > MAX_WAT_SOURCE_BYTES {
+            return Err(FerroError::InvalidArgument(format!(
+                "WAT text artifact size ({} bytes) exceeds 1 MiB limit",
+                bytes.len()
+            )));
+        }
         let _permit = self
             .compile_sem
             .acquire()
@@ -353,7 +439,7 @@ impl WasmtimeRuntime {
         project_id: &str,
         rel_path: &str,
         bytes: Bytes,
-    ) -> Result<(String, bool, Component)> {
+    ) -> Result<(String, bool, LoadedComponent)> {
         let clean = Self::sanitize_rel_path(rel_path)?;
         let scoped_rel = if clean.starts_with(&format!("{project_id}/")) {
             clean
@@ -381,17 +467,20 @@ impl WasmtimeRuntime {
             }
         };
 
+        let loaded = LoadedComponent {
+            http_pre: self.prelink_http(&component),
+            component,
+        };
         self.invalidate_artifact_cache(&cwasm_rel).await;
-        self.insert_cached(
-            cwasm_rel.clone(),
-            component.clone(),
-            Some(cwasm_rel.clone()),
-        )
-        .await;
-        Ok((cwasm_rel, precompiled, component))
+        self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel.clone()))
+            .await;
+        Ok((cwasm_rel, precompiled, loaded))
     }
 
-    pub(super) async fn get_or_load_component(&self, deployment: &Deployment) -> Result<Component> {
+    pub(super) async fn get_or_load_component(
+        &self,
+        deployment: &Deployment,
+    ) -> Result<LoadedComponent> {
         let raw_path = deployment.artifact_path.as_deref().ok_or_else(|| {
             FerroError::InvalidArgument(format!(
                 "deployment '{}' has no artifact_path",
@@ -401,23 +490,24 @@ impl WasmtimeRuntime {
         let (clean_rel, disk_path, cwasm_rel, cwasm_disk) =
             self.resolve_project_artifact_paths(&deployment.project_id, raw_path)?;
 
-        if let Some(comp) = self.get_cached(&deployment.id).await {
-            return Ok(comp);
+        if let Some(loaded) = self.get_cached(&deployment.id).await {
+            return Ok(loaded);
         }
 
-        if let Some(comp) = self.get_cached(&cwasm_rel).await {
-            self.insert_cached(deployment.id.clone(), comp.clone(), Some(cwasm_rel))
+        if let Some(loaded) = self.get_cached(&cwasm_rel).await {
+            self.insert_cached(deployment.id.clone(), loaded.clone(), Some(cwasm_rel))
                 .await;
-            return Ok(comp);
+            return Ok(loaded);
         }
 
-        let component = if cwasm_disk.exists()
+        let cwasm_regular = Self::ensure_regular_artifact_file(&cwasm_disk).await?;
+        let component = if cwasm_regular
             && matches!(
                 Engine::detect_precompiled_file(&cwasm_disk),
                 Ok(Some(Precompiled::Component))
             ) {
             self.mmap_deserialize_component(&cwasm_disk)?
-        } else if disk_path.exists() {
+        } else if Self::ensure_regular_artifact_file(&disk_path).await? {
             if matches!(
                 Engine::detect_precompiled_file(&disk_path),
                 Ok(Some(Precompiled::Component))
@@ -436,15 +526,15 @@ impl WasmtimeRuntime {
             )));
         };
 
-        self.insert_cached(
-            cwasm_rel.clone(),
-            component.clone(),
-            Some(cwasm_rel.clone()),
-        )
-        .await;
-        self.insert_cached(deployment.id.clone(), component.clone(), Some(cwasm_rel))
+        let loaded = LoadedComponent {
+            http_pre: self.prelink_http(&component),
+            component,
+        };
+        self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel.clone()))
             .await;
-        Ok(component)
+        self.insert_cached(deployment.id.clone(), loaded.clone(), Some(cwasm_rel))
+            .await;
+        Ok(loaded)
     }
 
     fn default_max_memory_bytes(&self) -> usize {
@@ -493,7 +583,7 @@ impl WasmtimeRuntime {
             .table_elements(self.config.wasm_max_table_elements)
             .instances(16)
             .tables(32)
-            .memories(8)
+            .memories(1)
             .build();
 
         let caller = Caller::project(format!("worker:{}", ctx.project_id), ctx.project_id.clone());
@@ -578,19 +668,25 @@ impl WasmtimeRuntime {
 
     pub(super) async fn invoke_http_component(
         &self,
-        component: &Component,
+        loaded: &LoadedComponent,
         ctx: &RequestCtx,
         req: WorkerHttpRequest,
     ) -> Result<WorkerHttpResponse> {
-        let instance_pre = self
-            .linker
-            .instantiate_pre(component)
-            .map_err(|e| FerroError::Internal(anyhow!("instantiate_pre failed: {e:#}")))?;
-        let proxy_pre = ProxyPre::new(instance_pre).map_err(|e| {
-            FerroError::InvalidArgument(format!(
-                "worker does not export wasi:http/incoming-handler: {e:#}"
-            ))
-        })?;
+        let proxy_pre = match loaded.http_pre.clone() {
+            Some(pre) => pre,
+            None => {
+                let instance_pre = self
+                    .linker
+                    .instantiate_pre(&loaded.component)
+                    .map_err(|e| FerroError::Internal(anyhow!("instantiate_pre failed: {e:#}")))?;
+                let pre = ProxyPre::new(instance_pre).map_err(|e| {
+                    FerroError::InvalidArgument(format!(
+                        "worker does not export wasi:http/incoming-handler: {e:#}"
+                    ))
+                })?;
+                Arc::new(pre)
+            }
+        };
 
         let method = Method::from_bytes(req.method.as_bytes())
             .map_err(|e| FerroError::InvalidArgument(format!("invalid HTTP method: {e}")))?;
@@ -638,14 +734,14 @@ impl WasmtimeRuntime {
             .new_response_outparam(tx)
             .map_err(|e| FerroError::Internal(anyhow!("new_response_outparam: {e:#}")))?;
 
-        let task = tokio::task::spawn(async move {
+        let task = AbortOnDrop::new(tokio::task::spawn(async move {
             let proxy = proxy_pre.instantiate_async(&mut store).await?;
             proxy
                 .wasi_http_incoming_handler()
                 .call_handle(&mut store, incoming, outparam)
                 .await?;
             Ok::<_, wasmtime::Error>(())
-        });
+        }));
 
         let eff_timeout_ms = ctx
             .timeout_ms
@@ -676,6 +772,7 @@ impl WasmtimeRuntime {
             };
 
             let task_res = task
+                .join()
                 .await
                 .map_err(|e| FerroError::Internal(anyhow!("worker task join error: {e}")))?;
             if let Err(e) = task_res {
@@ -759,10 +856,19 @@ mod tests {
             "0.0.0.0",
             "::1",
             "fe80::1",
+            "fec0::1",
             "fc00::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
             "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:2::1",
+            "100::1",
+            "fd00:ec2::254",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(is_prohibited_outbound_ip(ip), "expected {blocked} blocked");
@@ -783,5 +889,17 @@ mod tests {
             Some(blocked_up),
             true,
         ));
+        // Cloud metadata endpoints remain unconditionally blocked even with allow_private_outbound=true
+        for imds in [
+            "169.254.169.254:80",
+            "[::ffff:169.254.169.254]:80",
+            "[64:ff9b::a9fe:a9fe]:80",
+            "[fd00:ec2::254]:80",
+        ] {
+            assert!(
+                is_blocked_socket_addr(imds.parse().unwrap(), None, true),
+                "expected {imds} unconditionally blocked"
+            );
+        }
     }
 }

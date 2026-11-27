@@ -193,9 +193,36 @@ impl ProjectStore for TursoCoreStore {
             let id_s = id_s.clone();
             async move {
                 let mut conn = db.connect()?;
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Concurrent)
                     .await?;
+                tx.execute(
+                    "UPDATE routes SET canary_deployment_id = NULL, canary_weight = 0
+                     WHERE canary_deployment_id IN (SELECT id FROM deployments WHERE project_id = ?1)",
+                    [id_s.as_str()],
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE kv_namespaces SET project_id = NULL WHERE project_id = ?1",
+                    [id_s.as_str()],
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE blob_buckets SET project_id = NULL WHERE project_id = ?1",
+                    [id_s.as_str()],
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE user_databases SET project_id = NULL WHERE project_id = ?1",
+                    [id_s.as_str()],
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE ai_usage SET project_id = NULL WHERE project_id = ?1",
+                    [id_s.as_str()],
+                )
+                .await?;
                 tx.execute(
                     "DELETE FROM production_history WHERE project_id = ?1",
                     [id_s.as_str()],

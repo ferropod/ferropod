@@ -48,6 +48,13 @@ pub fn connect_db(db: &Database) -> Result<Connection> {
     Ok(conn)
 }
 
+fn is_valid_sql_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Legacy databases need newly introduced columns added before serving requests.
 pub(crate) async fn ensure_column(
     conn: &Connection,
@@ -55,6 +62,11 @@ pub(crate) async fn ensure_column(
     col_name: &str,
     col_def: &str,
 ) -> Result<()> {
+    if !is_valid_sql_ident(table) || !is_valid_sql_ident(col_name) {
+        return Err(FerroError::InvalidArgument(format!(
+            "invalid SQL identifier in schema migration: '{table}.{col_name}'"
+        )));
+    }
     let mut columns = conn
         .query(&format!("PRAGMA table_info({table})"), ())
         .await
