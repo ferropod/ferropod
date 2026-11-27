@@ -9,11 +9,47 @@ use crate::storage::search_store::TursoSearchStore;
 use super::PlatformService;
 
 impl PlatformService {
-    async fn resolve_search_index(&self, id_or_name: &str) -> Result<SearchIndexMeta> {
-        self.search
-            .get_index(id_or_name)
+    pub(super) async fn resolve_search_index_for_caller(
+        &self,
+        caller: &Caller,
+        id_or_name: &str,
+    ) -> Result<SearchIndexMeta> {
+        if let Some(exact) = self.search.get_index(id_or_name).await? {
+            if exact.id == id_or_name {
+                return Ok(exact);
+            }
+        }
+        let matches: Vec<SearchIndexMeta> = self
+            .search
+            .list_indexes()
             .await?
-            .ok_or_else(|| FerroError::NotFound(format!("search index '{id_or_name}'")))
+            .into_iter()
+            .filter(|idx| idx.name == id_or_name)
+            .collect();
+        if matches.is_empty() {
+            return Err(FerroError::NotFound(format!("search index '{id_or_name}'")));
+        }
+        match &caller.scope {
+            TokenScope::Project(pid) => {
+                if let Some(owned) = matches
+                    .iter()
+                    .find(|idx| idx.project_id.as_deref() == Some(pid.as_str()))
+                {
+                    Ok(owned.clone())
+                } else {
+                    Ok(matches.into_iter().next().unwrap())
+                }
+            }
+            TokenScope::Admin | TokenScope::Readonly => {
+                if matches.len() == 1 {
+                    Ok(matches.into_iter().next().unwrap())
+                } else {
+                    Err(FerroError::Conflict(format!(
+                        "ambiguous search index name '{id_or_name}' across multiple apps; specify index ID"
+                    )))
+                }
+            }
+        }
     }
 
     fn enforce_search_rate_limit(&self, meta: &SearchIndexMeta, actor: &str) -> Result<()> {
@@ -91,7 +127,9 @@ impl PlatformService {
         id_or_name: &str,
         opts: SearchIndexOpts,
     ) -> Result<SearchIndexMeta> {
-        let mut meta = self.resolve_search_index(id_or_name).await?;
+        let mut meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_write(
             caller,
             meta.project_id.as_deref(),
@@ -145,7 +183,9 @@ impl PlatformService {
     }
 
     pub async fn delete_search_index(&self, caller: &Caller, id_or_name: &str) -> Result<()> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_write(
             caller,
             meta.project_id.as_deref(),
@@ -167,7 +207,9 @@ impl PlatformService {
         caller: &Caller,
         id_or_name: &str,
     ) -> Result<SearchIndexMeta> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_write(
             caller,
             meta.project_id.as_deref(),
@@ -188,7 +230,9 @@ impl PlatformService {
         caller: &Caller,
         id_or_name: &str,
     ) -> Result<Vec<serde_json::Value>> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_read(
             caller,
             meta.project_id.as_deref(),
@@ -206,7 +250,9 @@ impl PlatformService {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_read(
             caller,
             meta.project_id.as_deref(),
@@ -225,7 +271,9 @@ impl PlatformService {
         id_or_name: &str,
         doc: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_write(
             caller,
             meta.project_id.as_deref(),
@@ -242,7 +290,9 @@ impl PlatformService {
         id_or_name: &str,
         doc_id: &str,
     ) -> Result<bool> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_write(
             caller,
             meta.project_id.as_deref(),
@@ -259,7 +309,9 @@ impl PlatformService {
         id_or_name: &str,
         input: SearchQueryInput,
     ) -> Result<SearchQueryResult> {
-        let meta = self.resolve_search_index(id_or_name).await?;
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
         Self::require_resource_read(
             caller,
             meta.project_id.as_deref(),

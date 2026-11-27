@@ -143,7 +143,7 @@ impl PlatformService {
             restrict_panel_to_domain: false,
             base_domain: None,
             public_scheme: None,
-            trust_proxy_headers: true,
+            trust_proxy_headers: false,
             acme_enabled: acme_default,
             acme_email: tls.acme_email.clone(),
             acme_staging: tls.acme_staging,
@@ -959,10 +959,24 @@ impl PlatformService {
         let secret = self.decrypt_alert_webhook_secret().await;
 
         let started = Instant::now();
-        let client = match reqwest::Client::builder()
+        let (validated_url, pinned_dns) = match self.validate_outbound_request_url(url).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return AlertTestResult {
+                    ok: false,
+                    status_code: None,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    error: Some(e.to_string()),
+                };
+            }
+        };
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
-            .build()
-        {
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((ref domain, addr)) = pinned_dns {
+            builder = builder.resolve(domain, addr);
+        }
+        let client = match builder.build() {
             Ok(c) => c,
             Err(e) => {
                 return AlertTestResult {
@@ -975,7 +989,7 @@ impl PlatformService {
         };
 
         let mut req = client
-            .post(url)
+            .post(validated_url)
             .header("content-type", "application/json")
             .header("x-ferropod-event", event);
         if let Some(sec) = secret {

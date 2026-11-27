@@ -50,7 +50,37 @@ impl PlatformService {
         let _guard = self.route_refresh_lock.lock().await;
         let entries = self.projects.load_route_entries().await?;
         let mut map = HashMap::with_capacity(entries.len());
-        for entry in entries {
+        for mut entry in entries {
+            if let Some(ref mut dep) = entry.active_deployment {
+                if let Some(ref bkt) = dep.assets_bucket {
+                    let valid = match self.objects.get_bucket(bkt).await? {
+                        Some(meta) => meta
+                            .project_id
+                            .as_deref()
+                            .map(|owner| owner == entry.project_id)
+                            .unwrap_or(true),
+                        None => false,
+                    };
+                    if !valid {
+                        dep.assets_bucket = None;
+                    }
+                }
+            }
+            if let Some(ref mut dep) = entry.canary_deployment {
+                if let Some(ref bkt) = dep.assets_bucket {
+                    let valid = match self.objects.get_bucket(bkt).await? {
+                        Some(meta) => meta
+                            .project_id
+                            .as_deref()
+                            .map(|owner| owner == entry.project_id)
+                            .unwrap_or(true),
+                        None => false,
+                    };
+                    if !valid {
+                        dep.assets_bucket = None;
+                    }
+                }
+            }
             map.insert(normalize_host(&entry.host), entry);
         }
         let mut guard = self.caches.routes.write().await;
@@ -132,6 +162,7 @@ impl PlatformService {
                     "max_concurrency must be at least 1".into(),
                 ));
             }
+            opts.max_concurrency = Some(mc.clamp(1, 1024));
         }
         if let Some(t) = opts.timeout_ms {
             if t < 50 {
@@ -139,6 +170,7 @@ impl PlatformService {
                     "timeout_ms must be at least 50ms".into(),
                 ));
             }
+            opts.timeout_ms = Some(t.clamp(100, 300_000));
         }
         if let Some(mem) = opts.wasm_max_memory_mb {
             if mem < 1 {
@@ -146,8 +178,10 @@ impl PlatformService {
                     "wasm_max_memory_mb must be at least 1 MiB".into(),
                 ));
             }
+            opts.wasm_max_memory_mb = Some(mem.clamp(1, 2048));
         }
         let proj = self.projects.create_project_with_opts(name, opts).await?;
+        self.set_project_max_concurrency_cache(&proj.id, proj.max_concurrency);
         self.audit(
             Some(&proj.id),
             &caller.actor,
@@ -165,6 +199,10 @@ impl PlatformService {
     ) -> Result<Project> {
         let mut proj = self.get_project_internal(id_or_name).await?;
         Self::require_project_write(caller, &proj.id)?;
+        let eff = self.effective_settings();
+        if opts.allow_private_outbound == Some(true) && !proj.allow_private_outbound {
+            Self::require_admin(caller)?;
+        }
         if let Some(g) = opts.group {
             proj.group = super::normalize_resource_group(Some(&g))?.map(str::to_owned);
         }
@@ -192,19 +230,47 @@ impl PlatformService {
                     "max_concurrency must be at least 1".into(),
                 ));
             }
-            proj.max_concurrency = mc;
+            proj.max_concurrency = mc.clamp(1, 1024);
         }
         if let Some(t) = opts.timeout_ms {
-            proj.timeout_ms = if t == 0 { None } else { Some(t.max(50)) };
+            if t == 0 {
+                proj.timeout_ms = None;
+            } else {
+                let clamped = t.clamp(100, 300_000);
+                if !caller.is_admin()
+                    && clamped > eff.wasm_epoch_timeout_ms
+                    && proj.timeout_ms != Some(clamped)
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise timeout_ms above platform limit".into(),
+                    ));
+                }
+                proj.timeout_ms = Some(clamped);
+            }
         }
         if let Some(mem) = opts.wasm_max_memory_mb {
-            proj.wasm_max_memory_mb = if mem == 0 { None } else { Some(mem) };
+            if mem == 0 {
+                proj.wasm_max_memory_mb = None;
+            } else {
+                let clamped = mem.clamp(1, 2048);
+                if !caller.is_admin()
+                    && clamped > eff.wasm_max_memory_mb
+                    && proj.wasm_max_memory_mb != Some(clamped)
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise wasm_max_memory_mb above platform limit"
+                            .into(),
+                    ));
+                }
+                proj.wasm_max_memory_mb = Some(clamped);
+            }
         }
         if let Some(allow) = opts.allow_private_outbound {
             proj.allow_private_outbound = allow;
         }
         proj.updated_at = Utc::now().timestamp();
         self.projects.update_project(&proj).await?;
+        self.set_project_max_concurrency_cache(&proj.id, proj.max_concurrency);
         self.audit(
             Some(&proj.id),
             &caller.actor,
@@ -240,6 +306,7 @@ impl PlatformService {
         self.secrets.delete_project_secrets(&proj.id).await?;
         self.projects.delete_project(&proj.id).await?;
         self.runtime.delete_project_artifacts(&proj.id).await?;
+        self.remove_project_max_concurrency_cache(&proj.id);
         self.refresh_routes().await?;
         self.notify_tls_reload();
         self.audit(
@@ -329,13 +396,12 @@ impl PlatformService {
             )?;
         }
         for s_ref in input.bindings.search.values() {
+            let proj_caller = Caller::project("deployment", proj.id.clone());
             let meta = self
-                .search
-                .get_index(s_ref)
-                .await?
-                .ok_or_else(|| FerroError::NotFound(format!("search index '{s_ref}'")))?;
+                .resolve_search_index_for_caller(&proj_caller, s_ref)
+                .await?;
             Self::require_resource_write(
-                &Caller::project("deployment", proj.id.clone()),
+                &proj_caller,
                 meta.project_id.as_deref(),
                 &format!("search index '{s_ref}'"),
             )?;
@@ -382,6 +448,9 @@ impl PlatformService {
             .projects
             .create_deployment(dep, input.target_env)
             .await?;
+        if input.target_env == Some(TargetEnv::Prod) {
+            self.health_tracker.mark_promoted(&saved.id);
+        }
         if input.target_env.is_some() {
             self.refresh_routes().await?;
         }
@@ -450,6 +519,70 @@ impl PlatformService {
             .await
     }
 
+    async fn verify_deployment_resources(&self, project_id: &str, dep: &Deployment) -> Result<()> {
+        if let Some(bucket) = dep.assets_bucket.as_deref() {
+            if let Some(meta) = self.objects.get_bucket(bucket).await? {
+                if let Some(owner) = meta.project_id.as_deref() {
+                    if owner != project_id {
+                        return Err(FerroError::Forbidden(format!(
+                            "bucket '{bucket}' belongs to a different app"
+                        )));
+                    }
+                }
+            }
+        }
+        let proj_caller = Caller::project("deployment", project_id.to_string());
+        for bucket in dep.bindings.bucket.values() {
+            if let Some(meta) = self.objects.get_bucket(bucket).await? {
+                Self::require_resource_write(
+                    &proj_caller,
+                    meta.project_id.as_deref(),
+                    &format!("bucket '{bucket}'"),
+                )?;
+            }
+        }
+        for ns in dep.bindings.kv.values() {
+            if let Some(meta) = self.registry.get_kv_namespace(ns).await? {
+                Self::require_resource_write(
+                    &proj_caller,
+                    meta.project_id.as_deref(),
+                    &format!("kv namespace '{ns}'"),
+                )?;
+            }
+        }
+        for db_ref in dep.bindings.db.values() {
+            if let Some(meta) = self.registry.get_user_db(db_ref).await? {
+                Self::require_resource_write(
+                    &proj_caller,
+                    meta.project_id.as_deref(),
+                    &format!("database '{db_ref}'"),
+                )?;
+            }
+        }
+        for q_name in dep.bindings.queue.values() {
+            if let Some(cfg) = self.queue.get_queue(q_name).await? {
+                Self::require_resource_write(
+                    &proj_caller,
+                    cfg.project_id.as_deref(),
+                    &format!("queue '{q_name}'"),
+                )?;
+            }
+        }
+        for s_ref in dep.bindings.search.values() {
+            if let Ok(meta) = self
+                .resolve_search_index_for_caller(&proj_caller, s_ref)
+                .await
+            {
+                Self::require_resource_write(
+                    &proj_caller,
+                    meta.project_id.as_deref(),
+                    &format!("search index '{s_ref}'"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn promote_deployment_with_health(
         &self,
         caller: &Caller,
@@ -478,6 +611,7 @@ impl PlatformService {
                 proj.id
             )));
         }
+        self.verify_deployment_resources(&proj.id, &dep).await?;
 
         if dep.artifact_path.is_some() {
             self.runtime.preload_deployment(&dep).await?;
@@ -619,12 +753,14 @@ impl PlatformService {
                 })?,
         };
 
+        self.verify_deployment_resources(&proj.id, &dep).await?;
         if dep.artifact_path.is_some() {
             self.runtime.preload_deployment(&dep).await?;
         }
         self.projects
             .set_active_deployment(&proj.id, &dep.id)
             .await?;
+        self.health_tracker.mark_promoted(&dep.id);
         self.refresh_routes().await?;
         self.audit(
             Some(&proj.id),
@@ -637,16 +773,23 @@ impl PlatformService {
 
     async fn apply_route_opts(
         &self,
+        caller: &Caller,
         proj: &Project,
         mut route: Route,
         opts: RouteOpts,
     ) -> Result<Route> {
         if let Some(upstream_raw) = opts.proxy_upstream {
-            let trimmed = upstream_raw.trim().trim_end_matches('/').to_string();
-            if trimmed.is_empty() {
+            let raw_trimmed = upstream_raw.trim();
+            if raw_trimmed.is_empty() {
                 route.proxy_upstream = None;
                 route.proxy_prefix = None;
             } else {
+                if raw_trimmed.contains('?') || raw_trimmed.contains('#') {
+                    return Err(FerroError::InvalidArgument(
+                        "proxy_upstream cannot contain query string or fragment".into(),
+                    ));
+                }
+                let trimmed = raw_trimmed.trim_end_matches('/').to_string();
                 if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
                     return Err(FerroError::InvalidArgument(
                         "proxy_upstream must start with http:// or https://".into(),
@@ -658,6 +801,47 @@ impl PlatformService {
                 if parsed.authority().is_none() {
                     return Err(FerroError::InvalidArgument(
                         "proxy_upstream must include a host authority".into(),
+                    ));
+                }
+                if parsed
+                    .path_and_query()
+                    .is_some_and(|pq| pq.query().is_some())
+                {
+                    return Err(FerroError::InvalidArgument(
+                        "proxy_upstream cannot contain a query string".into(),
+                    ));
+                }
+                let req_url: reqwest::Url = trimmed.parse().map_err(|e| {
+                    FerroError::InvalidArgument(format!("invalid proxy_upstream URL: {e}"))
+                })?;
+                if !req_url.username().is_empty()
+                    || req_url.password().is_some()
+                    || req_url.query().is_some()
+                    || req_url.fragment().is_some()
+                {
+                    return Err(FerroError::InvalidArgument(
+                        "proxy_upstream cannot include credentials, query, or fragment".into(),
+                    ));
+                }
+                let host_str = req_url.host_str().ok_or_else(|| {
+                    FerroError::InvalidArgument("proxy_upstream must include a host".into())
+                })?;
+                let bare_host = host_str
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host_str);
+                let host_lower = bare_host.trim_end_matches('.').to_ascii_lowercase();
+                let is_local_name = host_lower == "localhost"
+                    || host_lower.ends_with(".localhost")
+                    || host_lower.ends_with(".internal")
+                    || host_lower.ends_with(".local");
+                let parsed_ip = bare_host.parse::<std::net::IpAddr>().ok();
+                if is_local_name || parsed_ip.is_some_and(super::is_prohibited_outbound_ip) {
+                    Self::require_admin(caller)?;
+                }
+                if parsed_ip.is_some_and(super::is_cloud_metadata_ip) {
+                    return Err(FerroError::InvalidArgument(
+                        "proxy_upstream cannot target cloud metadata endpoints".into(),
                     ));
                 }
                 route.proxy_upstream = Some(trimmed);
@@ -677,14 +861,11 @@ impl PlatformService {
                     ));
                 }
                 let lower = trimmed.to_ascii_lowercase();
+                const EXTRA_RESERVED_PREFIXES: &[&str] = &["/mcp", "/_mcp", "/_realtime", "/_ai"];
                 if crate::config::RESERVED_LOCAL_API_PREFIXES
                     .iter()
+                    .chain(EXTRA_RESERVED_PREFIXES.iter())
                     .any(|r| lower == *r || lower.starts_with(&format!("{r}/")))
-                    || lower == "/_mcp"
-                    || lower == "/_ai"
-                    || lower.starts_with("/_ai/")
-                    || lower == "/_realtime"
-                    || lower.starts_with("/_realtime/")
                 {
                     return Err(FerroError::InvalidArgument(
                         "proxy_prefix cannot shadow reserved FerroPod routes".into(),
@@ -781,13 +962,34 @@ impl PlatformService {
         let proj = self.get_project_internal(project_id_or_name).await?;
         Self::require_project_write(caller, &proj.id)?;
 
+        if matches!(caller.scope, TokenScope::Project(_)) {
+            if let Some(base_domain) = self
+                .effective_settings()
+                .base_domain
+                .as_deref()
+                .map(normalize_host)
+                .map(|b| b.trim_start_matches('.').to_string())
+                .filter(|b| !b.is_empty())
+            {
+                let suffix = format!(".{base_domain}");
+                let is_subdomain = norm_host
+                    .strip_suffix(&suffix)
+                    .is_some_and(|sub| !sub.is_empty());
+                if !is_subdomain {
+                    return Err(FerroError::Forbidden(format!(
+                        "project route host '{norm_host}' must be a subdomain of base_domain '{base_domain}'"
+                    )));
+                }
+            }
+        }
+
         let base = Route {
             host: norm_host,
             project_id: proj.id.clone(),
             target_env,
             ..Default::default()
         };
-        let route = self.apply_route_opts(&proj, base, opts).await?;
+        let route = self.apply_route_opts(caller, &proj, base, opts).await?;
         self.projects
             .upsert_route(route.clone(), caller.project_id())
             .await?;
@@ -832,7 +1034,7 @@ impl PlatformService {
         if let Some(env) = target_env {
             existing.target_env = env;
         }
-        let route = self.apply_route_opts(&proj, existing, opts).await?;
+        let route = self.apply_route_opts(caller, &proj, existing, opts).await?;
         self.projects
             .upsert_route(route.clone(), caller.project_id())
             .await?;
@@ -993,7 +1195,7 @@ impl PlatformService {
         body: Bytes,
     ) -> Result<(String, WorkerHttpResponse)> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_read(caller, &proj.id)?;
+        Self::require_project_write(caller, &proj.id)?;
 
         let dep_id = match target_env.unwrap_or(TargetEnv::Prod) {
             TargetEnv::Prod => proj.active_deployment_id.clone(),
@@ -1043,34 +1245,41 @@ impl PlatformService {
                     Some(pfx) => format!("{pfx}/{rel}"),
                     None => rel,
                 };
-                if let Ok(Some((meta, stream, _, _))) =
-                    self.static_get_object_stream(bucket, &key, None).await
+                match self
+                    .static_get_object_stream_for_project(&proj.id, bucket, &key, None)
+                    .await?
                 {
-                    let body_stream = if method_upper == "HEAD" {
-                        drop(stream);
-                        Box::pin(futures_util::stream::empty())
-                    } else {
-                        let bytes = stream
-                            .try_fold(Vec::new(), |mut acc, chunk| async move {
-                                acc.extend_from_slice(&chunk);
-                                Ok(acc)
-                            })
-                            .await
-                            .map_err(|e| {
-                                FerroError::Internal(anyhow::anyhow!("read static asset: {e}"))
-                            })?;
-                        Box::pin(futures_util::stream::once(async move {
-                            Ok::<_, std::io::Error>(Bytes::from(bytes))
-                        })) as crate::core::model::ByteStream
-                    };
-                    return Ok((
-                        dep.id.clone(),
-                        WorkerHttpResponse {
-                            status: 200,
-                            headers: vec![("content-type".into(), meta.content_type.into_bytes())],
-                            body: body_stream,
-                        },
-                    ));
+                    Some((meta, stream, _, _)) => {
+                        let body_stream = if method_upper == "HEAD" {
+                            drop(stream);
+                            Box::pin(futures_util::stream::empty())
+                        } else {
+                            let bytes = stream
+                                .try_fold(Vec::new(), |mut acc, chunk| async move {
+                                    acc.extend_from_slice(&chunk);
+                                    Ok(acc)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    FerroError::Internal(anyhow::anyhow!("read static asset: {e}"))
+                                })?;
+                            Box::pin(futures_util::stream::once(async move {
+                                Ok::<_, std::io::Error>(Bytes::from(bytes))
+                            })) as crate::core::model::ByteStream
+                        };
+                        return Ok((
+                            dep.id.clone(),
+                            WorkerHttpResponse {
+                                status: 200,
+                                headers: vec![(
+                                    "content-type".into(),
+                                    meta.content_type.into_bytes(),
+                                )],
+                                body: body_stream,
+                            },
+                        ));
+                    }
+                    None => {}
                 }
             }
         }

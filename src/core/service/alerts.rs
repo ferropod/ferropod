@@ -210,10 +210,35 @@ impl PlatformService {
         };
 
         let started = Instant::now();
-        let client = match reqwest::Client::builder()
+        let (validated_url, pinned_dns) =
+            match self.validate_outbound_request_url(&rec.webhook.url).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let _ = self
+                        .registry
+                        .record_alert_webhook_delivery(
+                            &rec.webhook.id,
+                            None,
+                            Some(&err_str),
+                            Utc::now().timestamp_millis(),
+                        )
+                        .await;
+                    return AlertTestResult {
+                        ok: false,
+                        status_code: None,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        error: Some(err_str),
+                    };
+                }
+            };
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
-            .build()
-        {
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((ref domain, addr)) = pinned_dns {
+            builder = builder.resolve(domain, addr);
+        }
+        let client = match builder.build() {
             Ok(c) => c,
             Err(e) => {
                 let err_str = format!("build HTTP client failed: {e}");
@@ -236,7 +261,7 @@ impl PlatformService {
         };
 
         let mut req = client
-            .post(&rec.webhook.url)
+            .post(validated_url)
             .header("content-type", "application/json")
             .header("x-ferropod-event", event);
         if let Some(sec) = secret {
