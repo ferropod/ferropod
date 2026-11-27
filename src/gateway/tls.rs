@@ -269,20 +269,18 @@ fn is_valid_redirect_host(host: &str) -> bool {
         })
 }
 
-async fn is_allowed_redirect_host(svc: &PlatformService, req: &Request<Body>, host: &str) -> bool {
+async fn is_allowed_redirect_host(
+    svc: &PlatformService,
+    peer_is_unproxied_loopback: bool,
+    host: &str,
+) -> bool {
     let norm_host = crate::core::service::normalize_host(host);
     if norm_host.is_empty() {
         return false;
     }
 
-    if crate::core::service::is_loopback_host(host) {
-        let peer_is_loopback = req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .is_some_and(|ci| crate::gateway::guard::canonical_ip(ci.0.ip()).is_loopback());
-        if peer_is_loopback && !crate::gateway::guard::has_external_proxy_headers(req.headers()) {
-            return true;
-        }
+    if crate::core::service::is_loopback_host(host) && peer_is_unproxied_loopback {
+        return true;
     }
 
     let eff = svc.effective_settings();
@@ -333,8 +331,16 @@ async fn redirect_to_https_checked(
     let Some(raw_host) = crate::gateway::extract_request_host(&req) else {
         return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
     };
-    let host = strip_host_port(raw_host);
-    if !is_valid_redirect_host(host) || !is_allowed_redirect_host(svc, &req, host).await {
+    let host = strip_host_port(raw_host).to_string();
+    let peer_is_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|ci| crate::gateway::guard::canonical_ip(ci.0.ip()).is_loopback());
+    let peer_is_unproxied_loopback =
+        peer_is_loopback && !crate::gateway::guard::has_external_proxy_headers(req.headers());
+    if !is_valid_redirect_host(&host)
+        || !is_allowed_redirect_host(svc, peer_is_unproxied_loopback, &host).await
+    {
         return (
             StatusCode::BAD_REQUEST,
             "invalid or unrecognized Host header",

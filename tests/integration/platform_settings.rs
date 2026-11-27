@@ -129,7 +129,7 @@ async fn settings_crud_persistence_validation_and_reset() {
     let (st, _, body) = send_req(&app, Method::GET, "/_api/v1/settings", None, tok, None).await;
     assert_eq!(st, StatusCode::OK);
     let initial: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(initial["effective"]["trust_proxy_headers"], true);
+    assert_eq!(initial["effective"]["trust_proxy_headers"], false);
     assert_eq!(initial["effective"]["has_alert_webhook_secret"], false);
     assert_eq!(initial["runtime"]["profile"], "LowMem");
     assert_eq!(initial["runtime"]["insecure_default_master_key"], false);
@@ -424,13 +424,8 @@ async fn panel_domain_isolation_and_anti_lockout() {
     .await;
     assert_eq!(st_hz, StatusCode::OK);
 
-    // Matching panel_domain (with optional port) and loopback hosts remain accessible
-    for allowed_host in [
-        "panel.example.com",
-        "panel.example.com:8443",
-        "localhost:8080",
-        "127.0.0.1:8080",
-    ] {
+    // Matching panel_domain (with optional port) remains accessible
+    for allowed_host in ["panel.example.com", "panel.example.com:8443"] {
         let (st_api, _, _) = send_req(
             &app,
             Method::GET,
@@ -445,6 +440,49 @@ async fn panel_domain_isolation_and_anti_lockout() {
         let (st_ui, _, _) =
             send_req(&app, Method::GET, "/_panel", Some(allowed_host), None, None).await;
         assert_eq!(st_ui, StatusCode::OK);
+    }
+
+    // Spoofed loopback Host without loopback ConnectInfo (or with X-Forwarded-For) is blocked (H1),
+    // while genuine unproxied loopback ConnectInfo stays accessible for anti-lockout recovery.
+    let loop_ci = axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 54321)));
+    for loop_host in ["localhost:8080", "127.0.0.1:8080"] {
+        let (st_spoof, _, _) = send_req(
+            &app,
+            Method::GET,
+            "/_api/v1/status",
+            Some(loop_host),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_spoof,
+            StatusCode::NOT_FOUND,
+            "spoofed loopback host {loop_host} without ConnectInfo must be rejected"
+        );
+
+        let mut proxied_req = Request::builder()
+            .method(Method::GET)
+            .uri("/_api/v1/status")
+            .header(header::HOST, loop_host)
+            .header(header::AUTHORIZATION, format!("Bearer {}", h.admin_token))
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(Body::empty())
+            .unwrap();
+        proxied_req.extensions_mut().insert(loop_ci);
+        let proxied_resp = app.clone().oneshot(proxied_req).await.unwrap();
+        assert_eq!(proxied_resp.status(), StatusCode::NOT_FOUND);
+
+        let mut direct_req = Request::builder()
+            .method(Method::GET)
+            .uri("/_api/v1/status")
+            .header(header::HOST, loop_host)
+            .header(header::AUTHORIZATION, format!("Bearer {}", h.admin_token))
+            .body(Body::empty())
+            .unwrap();
+        direct_req.extensions_mut().insert(loop_ci);
+        let direct_resp = app.clone().oneshot(direct_req).await.unwrap();
+        assert_eq!(direct_resp.status(), StatusCode::OK);
     }
 }
 
@@ -487,29 +525,29 @@ async fn trust_proxy_headers_hot_toggle_controls_rate_limit_keying() {
     .await;
     assert_eq!(st_rt, StatusCode::OK);
 
-    // 1. Default trust_proxy_headers=true: distinct X-Forwarded-For IPs have separate buckets
+    // 1. Default trust_proxy_headers=false: spoofed X-Forwarded-For shares fallback bucket -> 429
     let (st1, _, _) = send_req_with_xff(&app, "rl.example.test", "198.51.100.1").await;
     let (st2, _, _) = send_req_with_xff(&app, "rl.example.test", "198.51.100.2").await;
-    // Neither has an active artifact/bucket so route falls through to 404 (not 429)
     assert_ne!(st1, StatusCode::TOO_MANY_REQUESTS);
-    assert_ne!(st2, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(st2, StatusCode::TOO_MANY_REQUESTS);
 
-    // 2. Disable trust_proxy_headers at runtime: spoofed X-Forwarded-For shares fallback bucket -> 429
+    // 2. Enable trust_proxy_headers at runtime: distinct X-Forwarded-For IPs have separate buckets
     let (st_patch, _, _) = send_req(
         &app,
         Method::PATCH,
         "/_api/v1/settings",
         None,
         tok,
-        Some(serde_json::json!({ "trust_proxy_headers": false })),
+        Some(serde_json::json!({ "trust_proxy_headers": true })),
     )
     .await;
     assert_eq!(st_patch, StatusCode::OK);
 
     let (st3, _, _) = send_req_with_xff(&app, "rl.example.test", "203.0.113.10").await;
     let (st4, _, _) = send_req_with_xff(&app, "rl.example.test", "203.0.113.11").await;
+    // Neither has an active artifact/bucket so route falls through to 404 (not 429)
     assert_ne!(st3, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(st4, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(st4, StatusCode::TOO_MANY_REQUESTS);
 }
 
 async fn send_req_with_xff(app: &Router, host: &str, xff: &str) -> (StatusCode, HeaderMap, Bytes) {
@@ -590,6 +628,7 @@ async fn custom_auto_rollback_policy_and_signed_webhook_alerts() {
         tok,
         Some(serde_json::json!({
             "instance_name": "prod-sg",
+            "wasm_allow_private_outbound": true,
             "alert_webhook_url": hook_url,
             "alert_webhook_secret": secret,
             "alert_on_cron_failure": true

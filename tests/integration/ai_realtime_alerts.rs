@@ -36,6 +36,7 @@ async fn open_service(data_dir: PathBuf) -> PlatformService {
         "integration-test-master-key-32bytes".to_string(),
     );
     cfg.blob_gc_grace_secs = 0;
+    cfg.wasm_allow_private_outbound = true;
 
     let core = Arc::new(TursoCoreStore::open(&cfg.core_db_path()).await.unwrap());
     let kv = Arc::new(

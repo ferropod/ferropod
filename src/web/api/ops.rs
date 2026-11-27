@@ -677,11 +677,11 @@ pub(super) async fn restore_backup(
         )));
     }
     let target = validate_backup_dir(&svc, &name).await?;
+    let restart = req.map(|r| r.0.restart).unwrap_or(false);
     let restored_files = svc
-        .restore_snapshot(&caller, &target)
+        .restore_snapshot_with_opts(&caller, &target, restart)
         .await
         .map_err(ApiError)?;
-    let restart = req.map(|r| r.0.restart).unwrap_or(false);
     if restart {
         tokio::spawn(async {
             tokio::time::sleep(Duration::from_millis(600)).await;

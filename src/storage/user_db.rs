@@ -578,11 +578,11 @@ impl DbManager for TursoUserDbManager {
     }
 
     async fn checkpoint_all(&self) -> Result<()> {
-        let dbs: Vec<Database> = {
-            let guard = self.cache.lock().await;
-            guard.values().map(|v| v.db.clone()).collect()
+        let evicted: Vec<Database> = {
+            let mut guard = self.cache.lock().await;
+            guard.drain().map(|(_, v)| v.db).collect()
         };
-        for db in dbs {
+        for db in evicted {
             checkpoint_db(&db).await;
         }
         Ok(())

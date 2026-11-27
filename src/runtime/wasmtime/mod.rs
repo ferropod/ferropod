@@ -133,16 +133,16 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 #[derive(Clone)]
-pub(super) struct LoadedComponent {
-    pub(super) component: Component,
-    pub(super) http_pre: Option<Arc<ProxyPre<HostState>>>,
+struct LoadedComponent {
+    component: Component,
+    http_pre: Option<Arc<ProxyPre<HostState>>>,
 }
 
-pub(super) struct CachedComponent {
-    pub(super) component: Component,
-    pub(super) http_pre: Option<Arc<ProxyPre<HostState>>>,
-    pub(super) artifact_key: Option<String>,
-    pub(super) last_used: u64,
+struct CachedComponent {
+    component: Component,
+    http_pre: Option<Arc<ProxyPre<HostState>>>,
+    artifact_key: Option<String>,
+    last_used: u64,
 }
 
 /// Wasmtime component runtime executing Workers (`.wasm`/`.wat`/`.cwasm`) with bounded memory,
@@ -153,7 +153,7 @@ pub struct WasmtimeRuntime {
     pub(super) config: Config,
     svc: OnceLock<PlatformService>,
     compile_sem: Arc<Semaphore>,
-    pub(super) cache: Mutex<HashMap<String, CachedComponent>>,
+    cache: Mutex<HashMap<String, CachedComponent>>,
     seq: AtomicU64,
     stop_epoch: Arc<AtomicBool>,
 }
@@ -261,7 +261,7 @@ impl WasmtimeRuntime {
         ProxyPre::new(instance_pre).ok().map(Arc::new)
     }
 
-    pub(super) async fn insert_cached(
+    async fn insert_cached(
         &self,
         key: String,
         loaded: LoadedComponent,
@@ -434,7 +434,7 @@ impl WasmtimeRuntime {
         self.mmap_deserialize_component(cwasm_dest)
     }
 
-    pub(super) async fn compile_or_store_artifact(
+    async fn compile_or_store_artifact(
         &self,
         project_id: &str,
         rel_path: &str,
@@ -477,10 +477,7 @@ impl WasmtimeRuntime {
         Ok((cwasm_rel, precompiled, loaded))
     }
 
-    pub(super) async fn get_or_load_component(
-        &self,
-        deployment: &Deployment,
-    ) -> Result<LoadedComponent> {
+    async fn get_or_load_component(&self, deployment: &Deployment) -> Result<LoadedComponent> {
         let raw_path = deployment.artifact_path.as_deref().ok_or_else(|| {
             FerroError::InvalidArgument(format!(
                 "deployment '{}' has no artifact_path",
@@ -666,7 +663,7 @@ impl WasmtimeRuntime {
         }
     }
 
-    pub(super) async fn invoke_http_component(
+    async fn invoke_http_component(
         &self,
         loaded: &LoadedComponent,
         ctx: &RequestCtx,

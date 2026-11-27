@@ -14,7 +14,9 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use ferropod::config::{Config, LocalApiConfig, Profile};
-use ferropod::core::model::{BlobAuth, Caller, LogEntry, LogQuery, QueueConfig, TargetEnv, TokenScope};
+use ferropod::core::model::{
+    BlobAuth, Caller, LogEntry, LogQuery, QueueConfig, TargetEnv, TokenScope,
+};
 use ferropod::core::service::CreateDeploymentInput;
 use ferropod::core::traits::LogStore;
 use ferropod::gateway::router::build_router;
@@ -1411,7 +1413,7 @@ async fn local_api_forwarding_security_and_http2_authority() {
     let echo: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(echo["path_query"], "/api/items?next=%2Fdashboard");
-    assert_eq!(echo["host"], "API.EXAMPLE.TEST:8080");
+    assert_eq!(echo["host"], upstream_addr.to_string());
     assert_eq!(echo["authorization"], "Bearer user-secret");
     assert_eq!(echo["cookie"], "sid=abc");
     assert_eq!(echo["x_request_id"], "req-keep-1");
@@ -1419,7 +1421,7 @@ async fn local_api_forwarding_security_and_http2_authority() {
     assert!(echo["x_custom_hop"].is_null());
     assert_eq!(hit_count.load(Ordering::SeqCst), 1);
 
-    // 2. HTTP/2-style request (no Host header, authority on URI) routes & synthesizes Host
+    // 2. HTTP/2-style request (no Host header, authority on URI) routes & rewrites Host to upstream authority
     let h2_resp = app
         .clone()
         .oneshot(
@@ -1434,7 +1436,7 @@ async fn local_api_forwarding_security_and_http2_authority() {
     assert_eq!(h2_resp.status(), StatusCode::OK);
     let h2_echo: serde_json::Value =
         serde_json::from_slice(&h2_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h2_echo["host"], "api.example.test:8443");
+    assert_eq!(h2_echo["host"], upstream_addr.to_string());
     assert_eq!(h2_echo["path_query"], "/api/ping");
     assert_eq!(hit_count.load(Ordering::SeqCst), 2);
 
@@ -1947,7 +1949,7 @@ async fn declarative_cli_init_and_idempotent_deploy_with_migrations() {
 async fn dynamic_route_proxy_basic_auth_rate_limit_canary_health_and_rollback() {
     use axum::routing::get as axum_get;
 
-    let h = setup_harness().await;
+    let h = setup_harness_with(|cfg| cfg.wasm_allow_private_outbound = true).await;
     let app = build_router(h.svc.clone());
     let tok = Some(h.admin_token.as_str());
     let pj = |b: Bytes| -> serde_json::Value { serde_json::from_slice(&b).unwrap() };
@@ -2232,7 +2234,7 @@ async fn dynamic_route_proxy_basic_auth_rate_limit_canary_health_and_rollback() 
 
 #[tokio::test]
 async fn static_site_cache_control_and_streaming_dynamic_proxy() {
-    let h = setup_harness().await;
+    let h = setup_harness_with(|cfg| cfg.wasm_allow_private_outbound = true).await;
     let app = build_router(h.svc.clone());
     let tok = Some(h.admin_token.as_str());
 

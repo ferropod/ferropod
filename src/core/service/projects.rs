@@ -1245,41 +1245,35 @@ impl PlatformService {
                     Some(pfx) => format!("{pfx}/{rel}"),
                     None => rel,
                 };
-                match self
+                if let Some((meta, stream, _, _)) = self
                     .static_get_object_stream_for_project(&proj.id, bucket, &key, None)
                     .await?
                 {
-                    Some((meta, stream, _, _)) => {
-                        let body_stream = if method_upper == "HEAD" {
-                            drop(stream);
-                            Box::pin(futures_util::stream::empty())
-                        } else {
-                            let bytes = stream
-                                .try_fold(Vec::new(), |mut acc, chunk| async move {
-                                    acc.extend_from_slice(&chunk);
-                                    Ok(acc)
-                                })
-                                .await
-                                .map_err(|e| {
-                                    FerroError::Internal(anyhow::anyhow!("read static asset: {e}"))
-                                })?;
-                            Box::pin(futures_util::stream::once(async move {
-                                Ok::<_, std::io::Error>(Bytes::from(bytes))
-                            })) as crate::core::model::ByteStream
-                        };
-                        return Ok((
-                            dep.id.clone(),
-                            WorkerHttpResponse {
-                                status: 200,
-                                headers: vec![(
-                                    "content-type".into(),
-                                    meta.content_type.into_bytes(),
-                                )],
-                                body: body_stream,
-                            },
-                        ));
-                    }
-                    None => {}
+                    let body_stream = if method_upper == "HEAD" {
+                        drop(stream);
+                        Box::pin(futures_util::stream::empty())
+                    } else {
+                        let bytes = stream
+                            .try_fold(Vec::new(), |mut acc, chunk| async move {
+                                acc.extend_from_slice(&chunk);
+                                Ok(acc)
+                            })
+                            .await
+                            .map_err(|e| {
+                                FerroError::Internal(anyhow::anyhow!("read static asset: {e}"))
+                            })?;
+                        Box::pin(futures_util::stream::once(async move {
+                            Ok::<_, std::io::Error>(Bytes::from(bytes))
+                        })) as crate::core::model::ByteStream
+                    };
+                    return Ok((
+                        dep.id.clone(),
+                        WorkerHttpResponse {
+                            status: 200,
+                            headers: vec![("content-type".into(), meta.content_type.into_bytes())],
+                            body: body_stream,
+                        },
+                    ));
                 }
             }
         }

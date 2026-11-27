@@ -9,10 +9,12 @@ use chrono::Utc;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use ferropod::core::model::{BlobAuth, BucketOpts, EnqueueOpts, FerroError, QueueConfig, TokenScope, UserDbOpts};
+use ferropod::core::model::{
+    BlobAuth, BucketOpts, EnqueueOpts, FerroError, QueueConfig, TokenScope, UserDbOpts,
+};
 use ferropod::gateway::router::build_router;
 
-use crate::common::{json_req, setup_harness};
+use crate::common::{json_req, setup_harness, setup_harness_with};
 
 #[tokio::test]
 async fn security_hardening_regression_checks() {
@@ -493,12 +495,24 @@ async fn service_rate_limits_and_db_row_cap_guardrails() {
 
     // 5. Gateway auth brute-force protection: 30 failed 401 attempts trigger 429 on 31st
     for i in 0..30 {
-        let (st_bad, _) =
-            json_req(&app, Method::GET, "/_api/v1/status", Some("fp_invalid"), None).await;
+        let (st_bad, _) = json_req(
+            &app,
+            Method::GET,
+            "/_api/v1/status",
+            Some("fp_invalid"),
+            None,
+        )
+        .await;
         assert_eq!(st_bad, StatusCode::UNAUTHORIZED, "attempt #{i}");
     }
-    let (st_locked, _) =
-        json_req(&app, Method::GET, "/_api/v1/status", Some("fp_invalid"), None).await;
+    let (st_locked, _) = json_req(
+        &app,
+        Method::GET,
+        "/_api/v1/status",
+        Some("fp_invalid"),
+        None,
+    )
+    .await;
     assert_eq!(st_locked, StatusCode::TOO_MANY_REQUESTS);
 
     // 6. execute_user_db_batch rejects batches with > 200 statements
@@ -627,7 +641,14 @@ async fn service_rate_limits_and_db_row_cap_guardrails() {
         Ok::<_, std::io::Error>(Bytes::from_static(b"internal"))
     }));
     h.svc
-        .put_object_stream(&auth, "internal-rl-bkt", "a.txt", stream, "text/plain", None)
+        .put_object_stream(
+            &auth,
+            "internal-rl-bkt",
+            "a.txt",
+            stream,
+            "text/plain",
+            None,
+        )
         .await
         .unwrap();
     h.svc
@@ -663,7 +684,7 @@ async fn service_rate_limits_and_db_row_cap_guardrails() {
 
 #[tokio::test]
 async fn multi_tenant_bulkhead_realtime_db_cache_and_alert_cooldown() {
-    let h = setup_harness().await;
+    let h = setup_harness_with(|cfg| cfg.wasm_allow_private_outbound = true).await;
     let app = build_router(h.svc.clone());
     let tok = Some(h.admin_token.as_str());
 

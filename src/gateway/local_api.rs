@@ -433,17 +433,17 @@ pub(super) async fn forward_dynamic_upstream(
         (addrs, false)
     };
 
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
     let base_path = base_uri.path().trim_end_matches('/');
     let Ok(parsed_method) = reqwest::Method::from_bytes(req.method().as_str().as_bytes()) else {
         return (StatusCode::BAD_REQUEST, "unsupported HTTP method").into_response();
     };
 
     let (parts, body) = req.into_parts();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
     let mut req_headers = parts.headers;
     strip_hop_headers(&mut req_headers);
     for name in [

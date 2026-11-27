@@ -835,11 +835,15 @@ impl PlatformService {
         if let Err(e) = self.create_snapshot(caller, &safety_dir).await {
             warn!(error = %e, "pre-restore safety snapshot failed");
         }
+        // Ensure all cached user DB handles opened during safety snapshot are flushed and closed
+        // before replacing files on disk.
+        let _ = self.db.checkpoint_all().await;
 
         // Purge any in-memory ephemeral KV entries before overwriting kv.db on disk.
-        if tokio::fs::symlink_metadata(backup_dir.join("kv.db"))
-            .await
-            .is_ok_and(|m| m.is_file())
+        if !restart
+            && tokio::fs::symlink_metadata(backup_dir.join("kv.db"))
+                .await
+                .is_ok_and(|m| m.is_file())
         {
             if let Ok(existing_ns) = self.registry.list_kv_namespaces().await {
                 for ns in existing_ns {
@@ -874,9 +878,10 @@ impl PlatformService {
                     )));
                 }
                 if meta.is_file() {
-                    copy_restore_db_file(&src, &dest).await?;
                     if restart {
                         copy_restore_db_file(&src, &pending_dir.join(name)).await?;
+                    } else {
+                        copy_restore_db_file(&src, &dest).await?;
                     }
                     restored.push(name.to_string());
                 }
@@ -884,76 +889,79 @@ impl PlatformService {
         }
 
         if !staged_user_dbs.is_empty() {
-            let dest_dbs = self.config.user_dbs_dir();
-            tokio::fs::create_dir_all(&dest_dbs)
-                .await
-                .map_err(|e| FerroError::Internal(anyhow::anyhow!("create dbs dir: {e}")))?;
             if restart {
-                tokio::fs::create_dir_all(pending_dir.join("dbs"))
-                    .await
-                    .map_err(|e| {
-                        FerroError::Internal(anyhow::anyhow!("create pending dbs dir: {e}"))
-                    })?;
-            }
-            for (src, stripped) in staged_user_dbs {
-                let dest = dest_dbs.join(&stripped);
-                copy_restore_db_file(&src, &dest).await?;
-                if restart {
-                    copy_restore_db_file(&src, &pending_dir.join("dbs").join(&stripped)).await?;
+                let pending_dbs = pending_dir.join("dbs");
+                tokio::fs::create_dir_all(&pending_dbs).await.map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("create pending dbs dir: {e}"))
+                })?;
+                for (src, stripped) in staged_user_dbs {
+                    copy_restore_db_file(&src, &pending_dbs.join(&stripped)).await?;
+                    restored.push(format!("dbs/{stripped}"));
                 }
-                restored.push(format!("dbs/{stripped}"));
+            } else {
+                let dest_dbs = self.config.user_dbs_dir();
+                tokio::fs::create_dir_all(&dest_dbs)
+                    .await
+                    .map_err(|e| FerroError::Internal(anyhow::anyhow!("create dbs dir: {e}")))?;
+                for (src, stripped) in staged_user_dbs {
+                    let dest = dest_dbs.join(&stripped);
+                    copy_restore_db_file(&src, &dest).await?;
+                    restored.push(format!("dbs/{stripped}"));
+                }
             }
         }
 
-        // Refresh and invalidate in-memory caches so in-process reads reflect restored state.
-        let reloaded_overrides = match self.registry.get_platform_setting("runtime").await {
-            Ok(Some(raw)) => serde_json::from_str::<PlatformSettingsOverrides>(&raw)
-                .unwrap_or_else(|_| PlatformSettingsOverrides::default()),
-            _ => PlatformSettingsOverrides::default(),
-        };
-        {
-            let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
-            *guard = reloaded_overrides;
-        }
-        let has_secret = self
-            .registry
-            .get_platform_setting("alert_webhook_secret")
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        self.has_alert_webhook_secret
-            .store(has_secret, Ordering::Relaxed);
+        if !restart {
+            // Refresh and invalidate in-memory caches so in-process reads reflect restored state.
+            let reloaded_overrides = match self.registry.get_platform_setting("runtime").await {
+                Ok(Some(raw)) => serde_json::from_str::<PlatformSettingsOverrides>(&raw)
+                    .unwrap_or_else(|_| PlatformSettingsOverrides::default()),
+                _ => PlatformSettingsOverrides::default(),
+            };
+            {
+                let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
+                *guard = reloaded_overrides;
+            }
+            let has_secret = self
+                .registry
+                .get_platform_setting("alert_webhook_secret")
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            self.has_alert_webhook_secret
+                .store(has_secret, Ordering::Relaxed);
 
-        let _ = self.refresh_project_limits().await;
-        let _ = self.refresh_routes().await;
-        self.limits.app_concurrency.clear();
-        self.limits.db_concurrency.clear();
-        self.limits.search_concurrency.clear();
-        self.limits.queue_concurrency.clear();
-        self.invalidate_db_meta_cache();
-        {
-            let mut row_counts = self
-                .caches
-                .db_row_counts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            row_counts.clear();
+            let _ = self.refresh_project_limits().await;
+            let _ = self.refresh_routes().await;
+            self.limits.app_concurrency.clear();
+            self.limits.db_concurrency.clear();
+            self.limits.search_concurrency.clear();
+            self.limits.queue_concurrency.clear();
+            self.invalidate_db_meta_cache();
+            {
+                let mut row_counts = self
+                    .caches
+                    .db_row_counts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                row_counts.clear();
+            }
+            {
+                let mut bkt_cc = self
+                    .caches
+                    .bucket_cache_control
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                bkt_cc.clear();
+            }
+            {
+                let mut ai_cache = self.caches.ai_cache.write().await;
+                ai_cache.clear();
+            }
+            let _ = self.kv.cleanup_expired_batch(10_000).await;
+            self.notify_tls_reload();
         }
-        {
-            let mut bkt_cc = self
-                .caches
-                .bucket_cache_control
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            bkt_cc.clear();
-        }
-        {
-            let mut ai_cache = self.caches.ai_cache.write().await;
-            ai_cache.clear();
-        }
-        let _ = self.kv.cleanup_expired_batch(10_000).await;
-        self.notify_tls_reload();
 
         self.audit(
             None,
@@ -1075,13 +1083,16 @@ impl PlatformService {
                 "outbound URL must use http:// or https://".into(),
             ));
         }
-        let host_str = parsed
-            .host_str()
-            .ok_or_else(|| FerroError::InvalidArgument("outbound URL missing host".into()))?;
-        let bare_host = host_str
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host_str);
+        let bare_host = {
+            let host_str = parsed
+                .host_str()
+                .ok_or_else(|| FerroError::InvalidArgument("outbound URL missing host".into()))?;
+            host_str
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host_str)
+                .to_string()
+        };
         let port = parsed.port_or_known_default().unwrap_or(80);
         let allow_private = self.effective_wasm_allow_private_outbound();
         let blocked_local_upstream = self.config.local_api.as_ref().map(|c| c.upstream);
@@ -1123,7 +1134,7 @@ impl PlatformService {
 
         let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(
             Duration::from_secs(3),
-            tokio::net::lookup_host((bare_host, port)),
+            tokio::net::lookup_host((bare_host.as_str(), port)),
         )
         .await
         {
@@ -1171,7 +1182,7 @@ impl PlatformService {
             .find(|a| a.is_ipv4())
             .copied()
             .unwrap_or(addrs[0]);
-        Ok((parsed, Some((bare_host.to_string(), pinned))))
+        Ok((parsed, Some((bare_host, pinned))))
     }
 }
 

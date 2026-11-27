@@ -493,6 +493,7 @@ impl PlatformService {
             insert_count = insert_count.saturating_add(ins);
             has_delete_or_ddl |= del_ddl;
         }
+        let mut pending_row_base: Option<usize> = None;
         if let Some(max_r) = meta.max_rows.filter(|r| *r > 0) {
             if insert_count > 0 {
                 let fresh_cached = {
@@ -516,14 +517,7 @@ impl PlatformService {
                             meta.name
                         )));
                     }
-                    let mut cache = self
-                        .caches
-                        .db_row_counts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some((_, cnt)) = cache.get_mut(&meta.id) {
-                        *cnt = cnt.saturating_add(insert_count);
-                    }
+                    pending_row_base = Some(cached_rows);
                 } else {
                     let total_rows = tokio::time::timeout(
                         Duration::from_millis(timeout_ms),
@@ -548,15 +542,7 @@ impl PlatformService {
                             meta.name
                         )));
                     }
-                    let mut cache = self
-                        .caches
-                        .db_row_counts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    cache.insert(
-                        meta.id.clone(),
-                        (Instant::now(), total_rows.saturating_add(insert_count)),
-                    );
+                    pending_row_base = Some(total_rows);
                 }
             }
         }
@@ -573,6 +559,16 @@ impl PlatformService {
         })??;
         if has_delete_or_ddl {
             self.invalidate_db_caches(&meta.id);
+        } else if let Some(base_rows) = pending_row_base {
+            let mut cache = self
+                .caches
+                .db_row_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                meta.id.clone(),
+                (Instant::now(), base_rows.saturating_add(insert_count)),
+            );
         }
         Ok(affected)
     }

@@ -8,14 +8,14 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use ferropod::core::model::{
-    Bindings, BlobAuth, Caller, EnqueueOpts, JobStatus, LogEntry, LogQuery,
-    QueueConfig, SqlValue, TargetEnv, TokenScope,
+    Bindings, BlobAuth, Caller, EnqueueOpts, JobStatus, LogEntry, LogQuery, QueueConfig, SqlValue,
+    TargetEnv, TokenScope,
 };
 use ferropod::core::service::CreateDeploymentInput;
 use ferropod::core::traits::{DbManager, KvStore, LogStore, ObjectStore, QueueStore};
 use ferropod::gateway::router::build_router;
 
-use crate::common::{json_req, setup_harness};
+use crate::common::{json_req, setup_harness, setup_harness_with};
 
 #[tokio::test]
 async fn kv_persistent_ttl_atomic_and_ephemeral() {
@@ -38,7 +38,29 @@ async fn kv_persistent_ttl_atomic_and_ephemeral() {
     assert_eq!(got.value, b"hello");
     assert_eq!(got.metadata.as_deref(), Some("meta1"));
 
-    // Logical TTL expiry (ttl = 0 -> expires_at == now, <= now so immediately expired)
+    // Permanent KV entry (ttl = Some(0) / None -> expires_at == None)
+    h.svc
+        .kv_put(
+            &h.admin,
+            "ns1",
+            "perm_key",
+            Bytes::from("forever"),
+            None,
+            Some(0),
+            false,
+        )
+        .await
+        .unwrap();
+    let perm_got = h
+        .svc
+        .kv_get(&h.admin, "ns1", "perm_key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(perm_got.value, b"forever");
+    assert!(perm_got.expires_at.is_none());
+
+    // Logical TTL expiry (ttl = 1s -> expires after 1.1s)
     h.svc
         .kv_put(
             &h.admin,
@@ -46,11 +68,12 @@ async fn kv_persistent_ttl_atomic_and_ephemeral() {
             "expired_key",
             Bytes::from("old"),
             None,
-            Some(0),
+            Some(1),
             false,
         )
         .await
         .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert!(h
         .svc
         .kv_get(&h.admin, "ns1", "expired_key")
@@ -58,9 +81,15 @@ async fn kv_persistent_ttl_atomic_and_ephemeral() {
         .unwrap()
         .is_none());
 
-    // Batch cleanup deletes expired persistent key
+    // Batch cleanup deletes expired persistent key while preserving permanent key
     let cleaned = h.kv.cleanup_expired_batch(500).await.unwrap();
     assert!(cleaned >= 1);
+    assert!(h
+        .svc
+        .kv_get(&h.admin, "ns1", "perm_key")
+        .await
+        .unwrap()
+        .is_some());
 
     // put_if_absent atomicity
     assert!(h
@@ -656,11 +685,12 @@ async fn atomicity_kv_edge_cases_and_route_concurrency() {
             "cnt",
             Bytes::from("99"),
             None,
-            Some(0),
+            Some(1),
             false,
         )
         .await
         .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(
         h.svc
             .kv_incr(&h.admin, "ns_edge", "cnt", 1, None)
@@ -1659,7 +1689,7 @@ async fn extended_creation_options_mandatory_kv_ttl_and_patch_endpoints() {
 async fn hybrid_vector_search_and_ai_gateway_failover_cache_usage() {
     use axum::routing::post as axum_post;
 
-    let h = setup_harness().await;
+    let h = setup_harness_with(|cfg| cfg.wasm_allow_private_outbound = true).await;
     let app = build_router(h.svc.clone());
     let tok = Some(h.admin_token.as_str());
     let pj = |b: Bytes| -> serde_json::Value { serde_json::from_slice(&b).unwrap() };
@@ -1934,7 +1964,14 @@ async fn delete_non_empty_bucket_removes_objects_and_bucket() {
     .await;
     assert_eq!(st_del, StatusCode::NO_CONTENT);
 
-    let (st_get, _) = json_req(&app, Method::GET, "/_blob/non-empty-del/hello.txt", tok, None).await;
+    let (st_get, _) = json_req(
+        &app,
+        Method::GET,
+        "/_blob/non-empty-del/hello.txt",
+        tok,
+        None,
+    )
+    .await;
     assert_eq!(st_get, StatusCode::NOT_FOUND);
 
     let (st_list, list_bytes) = json_req(&app, Method::GET, "/_api/v1/buckets", tok, None).await;
@@ -1942,7 +1979,12 @@ async fn delete_non_empty_bucket_removes_objects_and_bucket() {
     let buckets: Vec<serde_json::Value> = serde_json::from_slice(&list_bytes).unwrap();
     assert!(!buckets.iter().any(|b| b["name"] == "non-empty-del"));
 
-    assert!(h.blobs.list("non-empty-del", None, 10).await.unwrap().is_empty());
+    assert!(h
+        .blobs
+        .list("non-empty-del", None, 10)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(h.blobs.run_gc_batch(10).await.unwrap(), 2);
 
     let (st_del_again, _) = json_req(
@@ -1998,8 +2040,14 @@ async fn blob_folder_browse_and_prefix_delete() {
     }
 
     // Browse root directory
-    let (st_root, root_bytes) =
-        json_req(&app, Method::GET, "/_api/v1/buckets/folder-bkt/browse", tok, None).await;
+    let (st_root, root_bytes) = json_req(
+        &app,
+        Method::GET,
+        "/_api/v1/buckets/folder-bkt/browse",
+        tok,
+        None,
+    )
+    .await;
     assert_eq!(st_root, StatusCode::OK);
     let root_res: serde_json::Value = serde_json::from_slice(&root_bytes).unwrap();
     assert_eq!(root_res["prefix"], "");
@@ -2085,8 +2133,14 @@ async fn blob_folder_browse_and_prefix_delete() {
     assert_eq!(del_res["deleted"], 3);
 
     // Verify root.txt and assets2/other.txt remain untouched while assets/* are gone
-    let (st_after, after_bytes) =
-        json_req(&app, Method::GET, "/_api/v1/buckets/folder-bkt/browse", tok, None).await;
+    let (st_after, after_bytes) = json_req(
+        &app,
+        Method::GET,
+        "/_api/v1/buckets/folder-bkt/browse",
+        tok,
+        None,
+    )
+    .await;
     assert_eq!(st_after, StatusCode::OK);
     let after_res: serde_json::Value = serde_json::from_slice(&after_bytes).unwrap();
     let after_folders = after_res["folders"].as_array().unwrap();
