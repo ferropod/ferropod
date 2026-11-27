@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, put},
     Json, Router,
@@ -39,6 +39,7 @@ pub struct BlobQuery {
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     pub prefix: Option<String>,
+    pub cursor: Option<String>,
     pub limit: Option<usize>,
     pub token: Option<String>,
 }
@@ -108,7 +109,7 @@ async fn enforce_bucket_rate_limit(
     bucket: &str,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
-) -> std::result::Result<(), Response> {
+) -> std::result::Result<(), Box<Response>> {
     let Ok(Some(meta)) = svc.get_bucket_meta(bucket).await else {
         return Ok(());
     };
@@ -126,18 +127,66 @@ async fn enforce_bucket_rate_limit(
         svc.metrics()
             .rate_limited_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            [
-                ("retry-after", reset_secs.to_string()),
-                ("x-ratelimit-limit", rpm.to_string()),
-                ("x-ratelimit-remaining", "0".to_string()),
-            ],
-            Json(serde_json::json!({ "error": "bucket rate limit exceeded" })),
-        )
-            .into_response());
+        return Err(Box::new(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    ("retry-after", reset_secs.to_string()),
+                    ("x-ratelimit-limit", rpm.to_string()),
+                    ("x-ratelimit-remaining", "0".to_string()),
+                ],
+                Json(serde_json::json!({ "error": "bucket rate limit exceeded" })),
+            )
+                .into_response(),
+        ));
     }
     Ok(())
+}
+
+fn safe_content_type_header(ct: &str) -> HeaderValue {
+    HeaderValue::from_str(ct.trim())
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+fn apply_bucket_headers(
+    mut builder: axum::http::response::Builder,
+    cache_control: Option<&str>,
+    cors_origins: Option<&str>,
+    req_headers: &HeaderMap,
+) -> axum::http::response::Builder {
+    if let Some(cc) = cache_control.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(hv) = HeaderValue::from_str(cc) {
+            builder = builder.header(header::CACHE_CONTROL, hv);
+        }
+    }
+    if let Some(cors) = cors_origins.map(str::trim).filter(|s| !s.is_empty()) {
+        let origins: Vec<&str> = cors
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if origins.contains(&"*") {
+            builder = builder.header(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+        } else if !origins.is_empty() {
+            builder = builder.header(header::VARY, HeaderValue::from_static("Origin"));
+            if let Some(req_origin) = req_headers
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if origins.iter().any(|o| o.eq_ignore_ascii_case(req_origin)) {
+                    if let Ok(hv) = HeaderValue::from_str(req_origin) {
+                        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+                    }
+                }
+            }
+        }
+    }
+    builder
 }
 
 pub fn router() -> Router<PlatformService> {
@@ -146,8 +195,37 @@ pub fn router() -> Router<PlatformService> {
         put(put_object)
             .get(get_object)
             .head(head_object)
-            .delete(delete_object),
+            .delete(delete_object)
+            .options(options_object),
     )
+}
+
+async fn options_object(
+    State(svc): State<PlatformService>,
+    Path((bucket, _key)): Path<(String, String)>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
+    headers: HeaderMap,
+) -> std::result::Result<Response, ApiError> {
+    if let Err(resp) = enforce_bucket_rate_limit(&svc, &bucket, &headers, peer_ip).await {
+        return Ok(*resp);
+    }
+    let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
+    if let Ok(Some(b_meta)) = svc.get_bucket_meta(&bucket).await {
+        if b_meta.cors_origins.is_some() {
+            builder = apply_bucket_headers(builder, None, b_meta.cors_origins.as_deref(), &headers)
+                .header(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, HEAD, PUT, DELETE, OPTIONS"),
+                )
+                .header(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("Authorization, Content-Type, Range, If-None-Match"),
+                );
+        }
+    }
+    Ok(builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response()))
 }
 
 async fn put_object(
@@ -159,7 +237,7 @@ async fn put_object(
     body: Body,
 ) -> std::result::Result<Response, ApiError> {
     if let Err(resp) = enforce_bucket_rate_limit(&svc, &bucket, &headers, peer_ip).await {
-        return Ok(resp);
+        return Ok(*resp);
     }
     let auth = resolve_blob_auth(&svc, &headers, &q).await?;
 
@@ -194,7 +272,7 @@ async fn get_object(
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
     if let Err(resp) = enforce_bucket_rate_limit(&svc, &bucket, &headers, peer_ip).await {
-        return Ok(resp);
+        return Ok(*resp);
     }
     let auth = resolve_blob_auth(&svc, &headers, &q).await?;
     let auth_ref = auth.as_ref();
@@ -211,13 +289,24 @@ async fn get_object(
         .and_then(|v| v.to_str().ok())
     {
         if etag_matches(inm, &etag) {
-            return Ok(Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, etag)
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .header(header::CONTENT_SECURITY_POLICY, BLOB_CSP_HEADER)
-                .body(Body::empty())
-                .unwrap());
+                .header(header::CONTENT_SECURITY_POLICY, BLOB_CSP_HEADER);
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                builder = builder.header(header::ETAG, hv);
+            }
+            if let Ok(Some(b_meta)) = svc.get_bucket_meta(&bucket).await {
+                builder = apply_bucket_headers(
+                    builder,
+                    b_meta.cache_control.as_deref(),
+                    b_meta.cors_origins.as_deref(),
+                    &headers,
+                );
+            }
+            return Ok(builder.body(Body::empty()).unwrap_or_else(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "invalid blob response").into_response()
+            }));
         }
     }
 
@@ -229,7 +318,13 @@ async fn get_object(
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{}", head_meta.size))
                     .body(Body::empty())
-                    .unwrap());
+                    .unwrap_or_else(|_| {
+                        (
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            "unsatisfiable byte range",
+                        )
+                            .into_response()
+                    }));
             }
         },
         None => None,
@@ -247,12 +342,17 @@ async fn get_object(
         } else {
             StatusCode::OK
         })
-        .header(header::CONTENT_TYPE, meta.content_type)
+        .header(
+            header::CONTENT_TYPE,
+            safe_content_type_header(&meta.content_type),
+        )
         .header(header::CONTENT_LENGTH, len.to_string())
-        .header(header::ETAG, etag)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_SECURITY_POLICY, BLOB_CSP_HEADER);
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        builder = builder.header(header::ETAG, hv);
+    }
 
     if let Some((start, end)) = span {
         builder = builder.header(
@@ -262,15 +362,17 @@ async fn get_object(
     }
 
     if let Ok(Some(b_meta)) = svc.get_bucket_meta(&bucket).await {
-        if let Some(cc) = b_meta.cache_control.as_deref() {
-            builder = builder.header(header::CACHE_CONTROL, cc);
-        }
-        if let Some(cors) = b_meta.cors_origins.as_deref() {
-            builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors);
-        }
+        builder = apply_bucket_headers(
+            builder,
+            b_meta.cache_control.as_deref(),
+            b_meta.cors_origins.as_deref(),
+            &headers,
+        );
     }
 
-    Ok(builder.body(Body::from_stream(stream)).unwrap())
+    Ok(builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "invalid blob response").into_response()
+    }))
 }
 
 async fn head_object(
@@ -281,7 +383,7 @@ async fn head_object(
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
     if let Err(resp) = enforce_bucket_rate_limit(&svc, &bucket, &headers, peer_ip).await {
-        return Ok(resp);
+        return Ok(*resp);
     }
     let auth = resolve_blob_auth(&svc, &headers, &q).await?;
     let meta = svc
@@ -292,23 +394,30 @@ async fn head_object(
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, meta.content_type)
+        .header(
+            header::CONTENT_TYPE,
+            safe_content_type_header(&meta.content_type),
+        )
         .header(header::CONTENT_LENGTH, meta.size.to_string())
-        .header(header::ETAG, format!("\"{}\"", meta.sha256))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_SECURITY_POLICY, BLOB_CSP_HEADER);
-
-    if let Ok(Some(b_meta)) = svc.get_bucket_meta(&bucket).await {
-        if let Some(cc) = b_meta.cache_control.as_deref() {
-            builder = builder.header(header::CACHE_CONTROL, cc);
-        }
-        if let Some(cors) = b_meta.cors_origins.as_deref() {
-            builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors);
-        }
+    if let Ok(hv) = HeaderValue::from_str(&format!("\"{}\"", meta.sha256)) {
+        builder = builder.header(header::ETAG, hv);
     }
 
-    Ok(builder.body(Body::empty()).unwrap())
+    if let Ok(Some(b_meta)) = svc.get_bucket_meta(&bucket).await {
+        builder = apply_bucket_headers(
+            builder,
+            b_meta.cache_control.as_deref(),
+            b_meta.cors_origins.as_deref(),
+            &headers,
+        );
+    }
+
+    Ok(builder.body(Body::empty()).unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "invalid blob response").into_response()
+    }))
 }
 
 async fn delete_object(
@@ -319,7 +428,7 @@ async fn delete_object(
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
     if let Err(resp) = enforce_bucket_rate_limit(&svc, &bucket, &headers, peer_ip).await {
-        return Ok(resp);
+        return Ok(*resp);
     }
     let auth = resolve_blob_auth(&svc, &headers, &q).await?;
     let deleted = svc
@@ -342,23 +451,30 @@ async fn list_objects(
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
     if let Err(resp) = enforce_bucket_rate_limit(&svc, &bucket, &headers, peer_ip).await {
-        return Ok(resp);
+        return Ok(*resp);
     }
     let auth = if extract_bearer_token(&headers, q.token.as_deref()).is_some() {
         OwnedBlobAuth::Caller(authenticate_caller(&svc, &headers, q.token.as_deref()).await?)
     } else {
         OwnedBlobAuth::Anonymous
     };
-    let items = svc
-        .list_objects(
+    let (items, next_cursor) = svc
+        .list_objects_page(
             &auth.as_ref(),
             &bucket,
             q.prefix.as_deref(),
+            q.cursor.as_deref(),
             q.limit.unwrap_or(200),
         )
         .await
         .map_err(ApiError)?;
-    Ok(Json(items).into_response())
+    let mut resp = Json(items).into_response();
+    if let Some(cur) = next_cursor {
+        if let Ok(hv) = HeaderValue::from_str(&cur) {
+            resp.headers_mut().insert("x-next-cursor", hv);
+        }
+    }
+    Ok(resp)
 }
 
 pub fn parse_byte_range(header_val: &str, total_size: u64) -> Option<ByteRange> {

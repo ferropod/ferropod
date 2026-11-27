@@ -14,24 +14,32 @@ type HmacSha256 = Hmac<Sha256>;
 /// Cryptographic utilities for secret envelope encryption, token hashing, and Blob HMAC presigning.
 #[derive(Clone)]
 pub struct Crypto {
-    key_bytes: [u8; 32],
+    aes_key_bytes: [u8; 32],
+    hmac_key_bytes: [u8; 32],
+}
+
+fn derive_subkey(domain_prefix: &[u8], master_key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain_prefix);
+    hasher.update(master_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&digest);
+    key_bytes
 }
 
 impl Crypto {
-    /// Derive a 32-byte key from `master_key` using SHA-256.
+    /// Derive distinct domain-separated 32-byte keys from `master_key` for AES-256-GCM and Blob HMAC.
     pub fn from_master_key(master_key: &str) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"ferropod:master-key:v1:");
-        hasher.update(master_key.as_bytes());
-        let digest = hasher.finalize();
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&digest);
-        Self { key_bytes }
+        Self {
+            aes_key_bytes: derive_subkey(b"ferropod:aes-gcm:v1:", master_key),
+            hmac_key_bytes: derive_subkey(b"ferropod:blob-hmac:v1:", master_key),
+        }
     }
 
     /// Encrypt a secret value using AES-256-GCM with a random 96-bit nonce.
     pub fn encrypt_secret(&self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-        let cipher = Aes256Gcm::new_from_slice(&self.key_bytes)
+        let cipher = Aes256Gcm::new_from_slice(&self.aes_key_bytes)
             .map_err(|e| FerroError::Internal(anyhow!("aes key init failed: {e}")))?;
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -49,7 +57,7 @@ impl Crypto {
                 "invalid aes-gcm nonce length"
             )));
         }
-        let cipher = Aes256Gcm::new_from_slice(&self.key_bytes)
+        let cipher = Aes256Gcm::new_from_slice(&self.aes_key_bytes)
             .map_err(|e| FerroError::Internal(anyhow!("aes key init failed: {e}")))?;
         let nonce = Nonce::from_slice(nonce_bytes);
         cipher
@@ -73,8 +81,8 @@ impl Crypto {
 
     /// Sign a presigned Blob URL operation (`get` or `put`).
     pub fn sign_blob_op(&self, op: &str, bucket: &str, key: &str, expires_at: i64) -> String {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.key_bytes).expect("HMAC accepts 32-byte key");
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.hmac_key_bytes)
+            .expect("HMAC accepts 32-byte key");
         mac.update(format!("{op}:{bucket}:{key}:{expires_at}").as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
@@ -103,8 +111,8 @@ impl Crypto {
         let sig_bytes = hex::decode(sig_hex)
             .context("invalid presign signature encoding")
             .map_err(|e| FerroError::Unauthorized(e.to_string()))?;
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.key_bytes).expect("HMAC accepts 32-byte key");
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.hmac_key_bytes)
+            .expect("HMAC accepts 32-byte key");
         mac.update(format!("{op}:{bucket}:{key}:{expires_at}").as_bytes());
         mac.verify_slice(&sig_bytes)
             .map_err(|_| FerroError::Unauthorized("invalid presign signature".into()))
@@ -125,6 +133,7 @@ mod tests {
 
         let other = Crypto::from_master_key("wrong-key");
         assert!(other.decrypt_secret(&nonce, &ct).is_err());
+        assert_ne!(crypto.aes_key_bytes, crypto.hmac_key_bytes);
     }
 
     #[test]

@@ -15,7 +15,9 @@ use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 
-use crate::core::model::{AutoBackupConfig, FerroError, LogQuery, PlatformSettingsPatch};
+use crate::core::model::{
+    AutoBackupConfig, FerroError, LogQuery, PlatformSettingsPatch, TokenScope,
+};
 use crate::core::service::PlatformService;
 use crate::gateway::guard::{authenticate_caller, ApiError};
 use crate::update;
@@ -43,7 +45,6 @@ pub(super) struct StatusResp {
     alert_webhooks: usize,
 }
 
-
 pub(super) async fn list_resource_groups(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -70,7 +71,6 @@ pub(super) async fn list_resource_groups(
         .collect();
     Ok(Json(groups))
 }
-
 
 pub(super) async fn api_openapi() -> impl IntoResponse {
     Json(crate::web::openapi::openapi_document())
@@ -625,6 +625,7 @@ pub(super) async fn download_backup(
         {
             let encoder = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
             let mut builder = tar::Builder::new(encoder);
+            builder.follow_symlinks(false);
             builder.append_dir_all(&archive_root, &target)?;
             let encoder = builder.into_inner()?;
             encoder.finish()?;
@@ -719,7 +720,6 @@ pub(super) async fn update_backup_schedule(
     Ok(Json(saved))
 }
 
-
 pub(super) async fn logs_query(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -768,8 +768,18 @@ pub(super) async fn system_info(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = authenticate_caller(&svc, &headers, None).await?;
-    Ok(Json(update::system_info()))
+    let caller = authenticate_caller(&svc, &headers, None).await?;
+    if matches!(caller.scope, TokenScope::Project(_)) {
+        return Err(ApiError(FerroError::Forbidden(
+            "admin or readonly scope required".into(),
+        )));
+    }
+    let mut info = update::system_info();
+    if !caller.scope.allows_admin() {
+        info.binary_path.clear();
+        info.can_self_update = false;
+    }
+    Ok(Json(info))
 }
 
 pub(super) async fn system_update_check(
@@ -910,4 +920,3 @@ pub(super) async fn settings_test_alert(
     let res = svc.test_alert_webhook(&caller).await.map_err(ApiError)?;
     Ok(Json(res))
 }
-

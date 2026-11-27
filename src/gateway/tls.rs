@@ -174,7 +174,7 @@ fn build_dynamic_http_router_with_default(
                 .http_redirect_https
                 .unwrap_or(default_redirect);
             if redirect_enabled && req.uri().path() != "/_healthz" {
-                return redirect_to_https(req, https_port);
+                return redirect_to_https_checked(&svc, req, https_port).await;
             }
             next.run(req).await
         },
@@ -269,6 +269,81 @@ fn is_valid_redirect_host(host: &str) -> bool {
         })
 }
 
+async fn is_allowed_redirect_host(svc: &PlatformService, req: &Request<Body>, host: &str) -> bool {
+    let norm_host = crate::core::service::normalize_host(host);
+    if norm_host.is_empty() {
+        return false;
+    }
+
+    if crate::core::service::is_loopback_host(host) {
+        let peer_is_loopback = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .is_some_and(|ci| crate::gateway::guard::canonical_ip(ci.0.ip()).is_loopback());
+        if peer_is_loopback && !crate::gateway::guard::has_external_proxy_headers(req.headers()) {
+            return true;
+        }
+    }
+
+    let eff = svc.effective_settings();
+    if eff
+        .panel_domain
+        .as_deref()
+        .is_some_and(|p| crate::core::service::normalize_host(p) == norm_host)
+    {
+        return true;
+    }
+    if eff
+        .extra_tls_domains
+        .iter()
+        .any(|d| crate::core::service::normalize_host(d) == norm_host)
+    {
+        return true;
+    }
+    if let Some(base) = eff
+        .base_domain
+        .as_deref()
+        .map(crate::core::service::normalize_host)
+        .filter(|b| !b.is_empty())
+    {
+        if norm_host == base
+            || norm_host
+                .strip_suffix(&format!(".{base}"))
+                .is_some_and(|sub| !sub.is_empty())
+        {
+            return true;
+        }
+    }
+    if svc
+        .effective_tls_domains()
+        .await
+        .iter()
+        .any(|d| d == &norm_host)
+    {
+        return true;
+    }
+    svc.lookup_route(host).await.is_some()
+}
+
+async fn redirect_to_https_checked(
+    svc: &PlatformService,
+    req: Request<Body>,
+    https_port: u16,
+) -> Response {
+    let Some(raw_host) = crate::gateway::extract_request_host(&req) else {
+        return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
+    };
+    let host = strip_host_port(raw_host);
+    if !is_valid_redirect_host(host) || !is_allowed_redirect_host(svc, &req, host).await {
+        return (
+            StatusCode::BAD_REQUEST,
+            "invalid or unrecognized Host header",
+        )
+            .into_response();
+    }
+    redirect_to_https(req, https_port)
+}
+
 fn redirect_to_https(req: Request<Body>, https_port: u16) -> Response {
     let Some(raw_host) = crate::gateway::extract_request_host(&req) else {
         return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
@@ -342,12 +417,27 @@ where
                 .await
                 .with_context(|| format!("failed to bind HTTP address {}", cfg.bind_addr))?;
             info!(bind = %cfg.bind_addr, profile = ?cfg.profile, "ferropod listening (HTTP)");
-            axum::serve(
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let drain_deadline = async move {
+                shutdown.await;
+                let _ = shutdown_tx.send(());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            };
+            let serve_fut = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(shutdown)
-            .await?;
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            tokio::select! {
+                res = serve_fut => {
+                    res?;
+                }
+                _ = drain_deadline => {
+                    warn!("HTTP graceful shutdown timed out after 10s; closing remaining connections");
+                }
+            }
             Ok(())
         }
         ResolvedTls::Manual {

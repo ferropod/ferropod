@@ -25,6 +25,7 @@ use crate::core::service::{
 const RATE_LIMITER_SHARDS: usize = 16;
 const MAX_KEYS_PER_SHARD: usize = 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+pub const AUTH_FAIL_RPM: u32 = 30;
 
 #[derive(Debug, Clone, Copy)]
 struct WindowSlot {
@@ -125,33 +126,75 @@ impl SlidingWindowRateLimiter {
     }
 }
 
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+fn parse_valid_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed.parse::<IpAddr>().ok().map(canonical_ip)
+}
+
+/// Returns `true` if any proxy forwarding header is present on the request.
+pub(crate) fn has_external_proxy_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("forwarded")
+}
+
 /// Extract client IP from proxy headers (when trusted) or TCP peer address.
+/// Walks `X-Forwarded-For` right-to-left (`rsplit(',')`) and validates `IpAddr` syntax.
 pub fn client_ip_from_headers(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     trust_proxy: bool,
 ) -> String {
     if trust_proxy {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return first.to_string();
+        let xff_headers: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+        for val in xff_headers.into_iter().rev() {
+            if let Ok(xff) = val.to_str() {
+                if xff.len() <= 2048 {
+                    for entry in xff.rsplit(',') {
+                        if let Some(ip) = parse_valid_ip(entry) {
+                            return ip.to_string();
+                        }
+                    }
+                }
             }
         }
         if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            let t = real_ip.trim();
-            if !t.is_empty() {
-                return t.to_string();
+            if let Some(ip) = parse_valid_ip(real_ip) {
+                return ip.to_string();
             }
         }
     }
     peer_ip
-        .map(|ip| ip.to_string())
+        .map(|ip| canonical_ip(ip).to_string())
         .unwrap_or_else(|| "anon".to_string())
+}
+
+pub fn is_auth_locked_out(svc: &PlatformService, client_ip: &str) -> Option<u64> {
+    let key = format!("auth_fail:{client_ip}");
+    let (limited, retry_after) = svc.rate_limiter().is_limited(&key, AUTH_FAIL_RPM);
+    if limited {
+        Some(retry_after)
+    } else {
+        None
+    }
+}
+
+pub fn record_auth_failure(svc: &PlatformService, client_ip: &str) {
+    let key = format!("auth_fail:{client_ip}");
+    svc.rate_limiter().check_and_record(&key, AUTH_FAIL_RPM);
 }
 
 #[derive(Debug, Serialize)]
@@ -208,6 +251,8 @@ pub fn verify_basic_auth(
     expected_hash: &str,
 ) -> bool {
     use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
     let Some(raw_auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -229,18 +274,26 @@ pub fn verify_basic_auth(
     let Some((user, pass)) = cred.split_once(':') else {
         return false;
     };
-    if user != expected_user {
-        return false;
-    }
+
+    // Always compute password hash and fixed-length username digests to prevent username timing leaks.
     let actual_hash = hash_basic_auth(user, pass);
-    if actual_hash.len() != expected_hash.len() {
-        return false;
-    }
+    let user_digest = Sha256::digest(user.as_bytes());
+    let expected_user_digest = Sha256::digest(expected_user.as_bytes());
     let mut diff = 0u8;
-    for (a, b) in actual_hash.bytes().zip(expected_hash.bytes()) {
+    for (&a, &b) in user_digest.iter().zip(expected_user_digest.iter()) {
         diff |= a ^ b;
     }
-    diff == 0
+
+    let dummy_hash = [0u8; 64];
+    let (cmp_slice, len_mismatch) = if expected_hash.len() == actual_hash.len() {
+        (expected_hash.as_bytes(), 0u8)
+    } else {
+        (&dummy_hash[..], 1u8)
+    };
+    for (&a, &b) in actual_hash.as_bytes().iter().zip(cmp_slice.iter()) {
+        diff |= a ^ b;
+    }
+    (diff | len_mismatch) == 0
 }
 
 /// Extract bearer token from `Authorization` header (or optional `?token=` query param).
@@ -280,7 +333,7 @@ pub async fn authenticate_caller(
 }
 
 /// Restrict control-plane/admin routes (`/_panel`, `/_api/v1`, `/_mcp`) to the configured `panel_domain`
-/// (plus loopback hosts for local CLI/recovery access) when `restrict_panel_to_domain` is enabled.
+/// (plus direct unproxied loopback sockets for local CLI/recovery access) when `restrict_panel_to_domain` is enabled.
 pub async fn panel_domain_guard_middleware(
     State(svc): State<PlatformService>,
     req: Request,
@@ -292,12 +345,37 @@ pub async fn panel_domain_guard_middleware(
     let Some(raw_host) = crate::gateway::extract_request_host(&req) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    if crate::core::service::is_loopback_host(raw_host)
-        || crate::core::service::normalize_host(raw_host) == allowed_domain
+    if crate::core::service::normalize_host(raw_host) == allowed_domain {
+        return next.run(req).await;
+    }
+    let peer_is_loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ci| canonical_ip(ci.0.ip()).is_loopback());
+    if peer_is_loopback
+        && !has_external_proxy_headers(req.headers())
+        && crate::core::service::is_loopback_host(raw_host)
     {
         return next.run(req).await;
     }
     (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+fn request_has_blob_credentials(req: &Request) -> bool {
+    if req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    req.uri().query().is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            matches!(k, "token" | "sig") && !v.trim().is_empty()
+        })
+    })
 }
 
 struct ActiveRequestGuard(Arc<GatewayMetrics>);
@@ -341,8 +419,7 @@ pub async fn access_log_middleware(
         || path.starts_with("/_panel/")
         || path.starts_with("/_api/v1/")
         || path == "/_mcp"
-        || path == "/mcp"
-        || path.starts_with("/_internal/");
+        || path == "/mcp";
 
     let permit = if is_control_plane {
         svc.try_acquire_admin_permit()
@@ -368,7 +445,6 @@ pub async fn access_log_middleware(
         req.headers_mut().insert("x-request-id", hv);
     }
 
-    const AUTH_FAIL_RPM: u32 = 30;
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -376,7 +452,7 @@ pub async fn access_log_middleware(
     let client_ip =
         client_ip_from_headers(req.headers(), peer_ip, svc.effective_trust_proxy_headers());
 
-    if path != "/_healthz" && !path.starts_with("/_internal/") {
+    if path != "/_healthz" {
         let ingress_key = format!("ingress:{client_ip}");
         let (allowed, _, retry_after) = svc
             .rate_limiter()
@@ -388,14 +464,14 @@ pub async fn access_log_middleware(
     }
 
     let is_api_or_mcp = path.starts_with("/_api/v1/") || path == "/_mcp" || path == "/mcp";
-    let is_auth_precheck_path =
-        is_api_or_mcp || path.starts_with("/_ai/") || path.starts_with("/_realtime/");
-    let is_auth_record_path = is_auth_precheck_path || path.starts_with("/_blob/");
-    let auth_fail_key = format!("auth_fail:{client_ip}");
+    let is_blob_path = path == "/_blob" || path.starts_with("/_blob/");
+    let is_auth_precheck_path = is_api_or_mcp
+        || path.starts_with("/_ai/")
+        || path.starts_with("/_realtime/")
+        || is_blob_path;
 
     if is_auth_precheck_path {
-        let (limited, retry_after) = svc.rate_limiter().is_limited(&auth_fail_key, AUTH_FAIL_RPM);
-        if limited {
+        if let Some(retry_after) = is_auth_locked_out(&svc, &client_ip) {
             metrics.rate_limited_total.fetch_add(1, Ordering::Relaxed);
             return rate_limited_response(
                 Some(retry_after),
@@ -415,23 +491,28 @@ pub async fn access_log_middleware(
         }
     }
 
+    let should_record_auth_fail = if is_blob_path {
+        request_has_blob_credentials(&req)
+    } else {
+        is_auth_precheck_path
+    };
+
     let started = Instant::now();
     let mut res = next.run(req).await;
     drop(permit);
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let status = res.status().as_u16();
-    if status == 401 && is_auth_record_path {
-        svc.rate_limiter()
-            .check_and_record(&auth_fail_key, AUTH_FAIL_RPM);
+    if status == 401 && should_record_auth_fail {
+        record_auth_failure(&svc, &client_ip);
     }
     metrics.record_http(status, elapsed_ms);
     if let Ok(hv) = HeaderValue::from_str(&req_id) {
         res.headers_mut().insert("x-request-id", hv);
     }
 
-    // Skip logging internal loopback TLS checks and healthy /_healthz probes to avoid log churn
-    let skip_log = path == "/_internal/tls/allow" || (path == "/_healthz" && status < 400);
+    // Skip logging healthy /_healthz probes to avoid log churn
+    let skip_log = path == "/_healthz" && status < 400;
     if !skip_log {
         let level = if status >= 500 {
             "error"
@@ -473,7 +554,10 @@ mod tests {
         let rl = SlidingWindowRateLimiter::default();
 
         // max_per_min == 0 disables rate limiting.
-        assert_eq!(rl.check_and_record("route:unlimited:1.2.3.4", 0), (true, 0, 0));
+        assert_eq!(
+            rl.check_and_record("route:unlimited:1.2.3.4", 0),
+            (true, 0, 0)
+        );
 
         // Allows up to max_per_min for key A and rejects the next request.
         assert_eq!(rl.check_and_record("route:a:1.1.1.1", 3), (true, 2, 60));
@@ -491,5 +575,53 @@ mod tests {
             assert!(ok);
             assert_eq!(rem, 1);
         }
+    }
+
+    #[test]
+    fn client_ip_walks_xff_right_to_left_and_validates_ip() {
+        use super::client_ip_from_headers;
+        use axum::http::{HeaderMap, HeaderValue};
+        use std::net::IpAddr;
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("spoofed, 198.51.100.10, 203.0.113.42"),
+        );
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        assert_eq!(
+            client_ip_from_headers(&hdrs, Some(peer), true),
+            "203.0.113.42"
+        );
+        assert_eq!(client_ip_from_headers(&hdrs, Some(peer), false), "10.0.0.1");
+
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        bad_hdrs.insert("x-real-ip", HeaderValue::from_static("::ffff:192.0.2.99"));
+        assert_eq!(
+            client_ip_from_headers(&bad_hdrs, Some(peer), true),
+            "192.0.2.99"
+        );
+    }
+
+    #[test]
+    fn basic_auth_constant_time_verification() {
+        use super::{hash_basic_auth, verify_basic_auth};
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use base64::Engine as _;
+
+        let expected_hash = hash_basic_auth("alice", "s3cr3t");
+        let mut ok_hdrs = HeaderMap::new();
+        ok_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("alice:s3cr3t")
+            ))
+            .unwrap(),
+        );
+        assert!(verify_basic_auth(&ok_hdrs, "alice", &expected_hash));
+        assert!(!verify_basic_auth(&ok_hdrs, "bob", &expected_hash));
+        assert!(!verify_basic_auth(&ok_hdrs, "alice", "malformed"));
     }
 }

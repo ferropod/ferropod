@@ -2,10 +2,11 @@ use std::collections::HashMap;
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -325,7 +326,7 @@ async fn ensure_stack_bindings(
                     group: None,
                     name: q_name.clone(),
                     project_id: Some(project_id.to_string()),
-                    consumer_project_id: None,
+                    consumer_project_id: Some(project_id.to_string()),
                     description: None,
                     max_concurrency: 4,
                     rate_limit_per_sec: None,
@@ -1046,12 +1047,32 @@ pub async fn handle_rpc(svc: &PlatformService, caller: &Caller, body: Value) -> 
     Some(resp)
 }
 
+/// Pre-authentication middleware for `/_mcp` and `/mcp` rejecting unauthenticated requests
+/// with `401 Unauthorized` before `Json<Value>` buffers or parses the request body.
+pub async fn mcp_auth_middleware(
+    State(svc): State<PlatformService>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    match authenticate_caller(&svc, req.headers(), None).await {
+        Ok(caller) => {
+            req.extensions_mut().insert(caller);
+            next.run(req).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 pub async fn mcp_http_handler(
     State(svc): State<PlatformService>,
+    pre_caller: Option<Extension<Caller>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
+    let caller = match pre_caller {
+        Some(Extension(c)) => c,
+        None => authenticate_caller(&svc, &headers, None).await?,
+    };
     match handle_rpc(&svc, &caller, body).await {
         Some(resp) => Ok((StatusCode::OK, Json(resp)).into_response()),
         None => Ok((StatusCode::ACCEPTED, Body::empty()).into_response()),

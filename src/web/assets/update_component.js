@@ -265,6 +265,11 @@ class FpSystemUpdates extends HTMLElement {
     return window.FerroI18n ? window.FerroI18n.formatBytes(n) : String(n || 0);
   }
 
+  safeReleaseUrl(u) {
+    const s = String(u || '').trim();
+    return /^https?:\/\//i.test(s) ? s : '#';
+  }
+
   isAdmin() {
     return this._scope === 'admin';
   }
@@ -510,7 +515,7 @@ class FpSystemUpdates extends HTMLElement {
             ${esc(busy ? this.t('updates.updating') : this.t('updates.updateNow', { version: rel.tag }))}
           </button>`;
       } else {
-        actionHtml = `<a class="btn btn-primary btn-sm" href="${esc(rel.html_url)}" target="_blank" rel="noopener">${esc(this.t('updates.viewRelease'))}</a>`;
+        actionHtml = `<a class="btn btn-primary btn-sm" href="${esc(this.safeReleaseUrl(rel.html_url))}" target="_blank" rel="noopener">${esc(this.t('updates.viewRelease'))}</a>`;
       }
 
       return `
@@ -525,7 +530,7 @@ class FpSystemUpdates extends HTMLElement {
             ${!info.can_self_update && !isDocker ? `<div class="muted text-xs" style="margin-top:6px;">${esc(this.t('updates.notWritableHint'))}</div>` : ''}
           </div>
           <div class="row">
-            <a class="btn btn-sm" href="${esc(rel.html_url)}" target="_blank" rel="noopener">${esc(this.t('updates.releaseNotes'))}</a>
+            <a class="btn btn-sm" href="${esc(this.safeReleaseUrl(rel.html_url))}" target="_blank" rel="noopener">${esc(this.t('updates.releaseNotes'))}</a>
             ${actionHtml}
           </div>
         </div>`;
@@ -537,7 +542,7 @@ class FpSystemUpdates extends HTMLElement {
           <span class="badge badge-success">${esc(this.t('updates.upToDate'))}</span>
           <span class="text-xs muted">${esc(this.t('updates.latestLabel'))}: <strong class="mono">${esc(rel.tag)}</strong></span>
         </div>
-        <a class="btn btn-sm" href="${esc(rel.html_url)}" target="_blank" rel="noopener">${esc(this.t('updates.openGithub'))}</a>
+        <a class="btn btn-sm" href="${esc(this.safeReleaseUrl(rel.html_url))}" target="_blank" rel="noopener">${esc(this.t('updates.openGithub'))}</a>
       </div>`;
   }
 
@@ -607,7 +612,7 @@ class FpSystemUpdates extends HTMLElement {
               </div>
               <div class="row gap-xs">
                 ${rel.body ? `<button type="button" class="btn btn-ghost btn-sm" data-toggle-notes="${esc(rel.tag)}">${esc(expanded ? this.t('updates.hideNotes') : this.t('updates.showNotes'))}</button>` : ''}
-                <a class="btn btn-ghost btn-sm" href="${esc(rel.html_url)}" target="_blank" rel="noopener">GitHub</a>
+                <a class="btn btn-ghost btn-sm" href="${esc(this.safeReleaseUrl(rel.html_url))}" target="_blank" rel="noopener">GitHub</a>
                 ${canInstall ? `
                   <button type="button" class="btn btn-sm ${isCurrent ? '' : 'btn-primary'}" data-apply="${esc(rel.tag)}" data-force="${isCurrent ? '1' : '0'}" ${busy ? 'disabled' : ''}>
                     ${esc(isCurrent ? this.t('updates.reinstall') : this.t('updates.installVersion'))}
