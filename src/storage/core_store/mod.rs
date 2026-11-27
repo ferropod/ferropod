@@ -3,7 +3,9 @@ pub mod projects;
 pub mod registry;
 pub mod security;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock as StdRwLock};
 
 use turso::{Database, Value as TursoValue};
 
@@ -12,6 +14,42 @@ use crate::storage::tx::{
     checkpoint_db, connect_db, ensure_column, ensure_resource_group_column, map_turso_err,
     open_turso_db,
 };
+
+static USER_DB_FOREIGN_KEYS: OnceLock<StdRwLock<HashMap<(PathBuf, String), bool>>> =
+    OnceLock::new();
+
+fn canonical_data_dir(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn set_cached_user_db_foreign_keys(data_dir: &Path, db_id: &str, enabled: bool) {
+    let lock = USER_DB_FOREIGN_KEYS.get_or_init(|| StdRwLock::new(HashMap::new()));
+    if let Ok(mut guard) = lock.write() {
+        guard.insert((canonical_data_dir(data_dir), db_id.to_string()), enabled);
+    }
+}
+
+pub(crate) fn remove_cached_user_db_foreign_keys(data_dir: &Path, db_id: &str) {
+    if let Some(lock) = USER_DB_FOREIGN_KEYS.get() {
+        if let Ok(mut guard) = lock.write() {
+            guard.remove(&(canonical_data_dir(data_dir), db_id.to_string()));
+        }
+    }
+}
+
+pub(crate) fn get_cached_user_db_foreign_keys(data_dir: &Path, db_id: &str) -> bool {
+    let Some(lock) = USER_DB_FOREIGN_KEYS.get() else {
+        return false;
+    };
+    if let Ok(guard) = lock.read() {
+        guard
+            .get(&(canonical_data_dir(data_dir), db_id.to_string()))
+            .copied()
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
 
 const CORE_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -308,6 +346,18 @@ impl TursoCoreStore {
             ),
         ] {
             ensure_column(&conn, table, col, def).await?;
+        }
+        if let Some(data_dir) = path.parent() {
+            if let Ok(mut rows) = conn
+                .query("SELECT id, foreign_keys FROM user_databases", ())
+                .await
+            {
+                while let Ok(Some(row)) = rows.next().await {
+                    if let (Ok(id), Ok(fk)) = (row.get::<String>(0), opt_i64(&row, 1)) {
+                        set_cached_user_db_foreign_keys(data_dir, &id, fk.unwrap_or(0) != 0);
+                    }
+                }
+            }
         }
         Ok(Self {
             db,

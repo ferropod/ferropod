@@ -15,6 +15,20 @@ use crate::core::service::PlatformService;
 use super::outbound::FerroHttpHooks;
 use super::{wit_ai, wit_bucket, wit_db, wit_env, wit_kv, wit_log, wit_queue, wit_search};
 
+const MAX_LOG_FIELD_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
 pub(super) struct HostState {
     pub(super) wasi: WasiCtx,
     pub(super) http: WasiHttpCtx,
@@ -108,10 +122,21 @@ impl HostState {
         self.hostcalls_used += 1;
         Ok(())
     }
+
+    fn effective_max_memory_bytes(&self) -> usize {
+        self.ctx
+            .wasm_max_memory_mb
+            .filter(|mb| *mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or_else(|| self.svc.effective_wasm_max_memory_bytes())
+    }
 }
 
 impl wit_log::Host for HostState {
     async fn emit(&mut self, level: wit_log::Level, message: String, meta_json: Option<String>) {
+        if self.consume_hostcall("log.emit").is_err() {
+            return;
+        }
         let lvl = match level {
             wit_log::Level::Trace => "trace",
             wit_log::Level::Debug => "debug",
@@ -119,6 +144,8 @@ impl wit_log::Host for HostState {
             wit_log::Level::Warn => "warn",
             wit_log::Level::Error => "error",
         };
+        let message = truncate_utf8(message, MAX_LOG_FIELD_BYTES);
+        let meta_json = meta_json.map(|m| truncate_utf8(m, MAX_LOG_FIELD_BYTES));
         self.svc.emit_log(LogEntry {
             id: None,
             ts: Utc::now().timestamp_millis(),
@@ -402,11 +429,12 @@ impl wit_bucket::Host for HostState {
         else {
             return Ok(None);
         };
-        let max_bytes = self.svc.config().wasm_max_memory_bytes;
-        if usize::try_from(meta.size).unwrap_or(usize::MAX) > max_bytes {
+        let max_bytes = self.effective_max_memory_bytes();
+        let declared_size = usize::try_from(meta.size).unwrap_or(usize::MAX);
+        if declared_size > max_bytes {
             return Err("bucket object exceeds worker memory limit".into());
         }
-        let mut buf = Vec::with_capacity(meta.size as usize);
+        let mut buf = Vec::with_capacity(declared_size.min(max_bytes).min(16 * 1024 * 1024));
         while let Some(chunk) = stream.try_next().await.map_err(|e| e.to_string())? {
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err("bucket object exceeds worker memory limit".into());
@@ -432,11 +460,12 @@ impl wit_bucket::Host for HostState {
         else {
             return Ok(None);
         };
-        let max_bytes = self.svc.config().wasm_max_memory_bytes;
-        if usize::try_from(meta.size).unwrap_or(usize::MAX) > max_bytes {
+        let max_bytes = self.effective_max_memory_bytes();
+        let declared_size = usize::try_from(meta.size).unwrap_or(usize::MAX);
+        if declared_size > max_bytes {
             return Err("bucket object exceeds worker memory limit".into());
         }
-        let mut buf = Vec::with_capacity(meta.size as usize);
+        let mut buf = Vec::with_capacity(declared_size.min(max_bytes).min(16 * 1024 * 1024));
         while let Some(chunk) = stream.try_next().await.map_err(|e| e.to_string())? {
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err("bucket object exceeds worker memory limit".into());
@@ -549,6 +578,9 @@ impl wit_env::Host for HostState {
     }
 
     async fn secret(&mut self, key: String) -> Option<String> {
+        if self.consume_hostcall("env.secret").is_err() {
+            return None;
+        }
         self.svc
             .get_secret(&self.caller, &self.ctx.project_id, &key)
             .await

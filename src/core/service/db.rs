@@ -16,11 +16,157 @@ fn valid_sql_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn starts_with_sql_keyword(sql: &str, kw: &str) -> bool {
-    let trimmed = sql.trim_start();
-    trimmed
-        .get(..kw.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kw))
+fn analyze_write_sql(sql: &str) -> (usize, bool) {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut after_dot = false;
+    let mut top_tokens: Vec<(String, bool)> = Vec::new();
+    let mut insert_count = 0usize;
+    let mut has_delete_or_ddl = false;
+
+    let flush_stmt = |tokens: &mut Vec<(String, bool)>, inserts: &mut usize, del_ddl: &mut bool| {
+        if let Some((first, first_lparen)) = tokens.first() {
+            match first.as_str() {
+                "INSERT" => *inserts += 1,
+                "REPLACE" if !*first_lparen => *inserts += 1,
+                "DELETE" | "DROP" | "TRUNCATE" | "ALTER" => *del_ddl = true,
+                "WITH" => {
+                    for (kw, lparen) in tokens.iter().skip(1) {
+                        if kw == "INSERT" || (kw == "REPLACE" && !*lparen) {
+                            *inserts += 1;
+                            break;
+                        }
+                        if kw == "DELETE" {
+                            *del_ddl = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        tokens.clear();
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            after_dot = false;
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            while i < len && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            after_dot = false;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+            after_dot = false;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            after_dot = false;
+            i += 1;
+            continue;
+        }
+        if b == b';' && paren_depth == 0 {
+            flush_stmt(&mut top_tokens, &mut insert_count, &mut has_delete_or_ddl);
+            after_dot = false;
+            i += 1;
+            continue;
+        }
+        if b == b'.' {
+            after_dot = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            if paren_depth == 0 && !after_dot {
+                let word = std::str::from_utf8(&bytes[start..i])
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let mut k = i;
+                let mut followed_by_lparen = false;
+                while k < len {
+                    let c = bytes[k];
+                    if c.is_ascii_whitespace() {
+                        k += 1;
+                    } else if c == b'-' && k + 1 < len && bytes[k + 1] == b'-' {
+                        k += 2;
+                        while k < len && bytes[k] != b'\n' {
+                            k += 1;
+                        }
+                    } else if c == b'/' && k + 1 < len && bytes[k + 1] == b'*' {
+                        k += 2;
+                        while k + 1 < len && !(bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                            k += 1;
+                        }
+                        k = (k + 2).min(len);
+                    } else {
+                        followed_by_lparen = c == b'(';
+                        break;
+                    }
+                }
+                top_tokens.push((word, followed_by_lparen));
+            }
+            after_dot = false;
+            continue;
+        }
+        after_dot = false;
+        i += 1;
+    }
+
+    flush_stmt(&mut top_tokens, &mut insert_count, &mut has_delete_or_ddl);
+    (insert_count, has_delete_or_ddl)
 }
 
 impl PlatformService {
@@ -323,14 +469,16 @@ impl PlatformService {
             .filter(|m| *m > 0)
             .unwrap_or(super::DEFAULT_DB_MAX_SIZE_MB);
         if max_mb > 0 {
-            let db_path = self.config.user_dbs_dir().join(format!("{}.db", meta.id));
-            let wal_path = self
-                .config
-                .user_dbs_dir()
-                .join(format!("{}.db-wal", meta.id));
+            let db_dir = self.config.user_dbs_dir();
+            let db_path = db_dir.join(format!("{}.db", meta.id));
+            let wal_path = db_dir.join(format!("{}.db-wal", meta.id));
+            let log_path = db_dir.join(format!("{}.db-log", meta.id));
             let main_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
             let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-            if main_len.saturating_add(wal_len) > (max_mb as u64).saturating_mul(1024 * 1024) {
+            let log_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            if main_len.saturating_add(wal_len).saturating_add(log_len)
+                > (max_mb as u64).saturating_mul(1024 * 1024)
+            {
                 return Err(FerroError::InvalidArgument(format!(
                     "database '{}' exceeded max_size_mb quota ({max_mb} MiB)",
                     meta.name
@@ -338,15 +486,13 @@ impl PlatformService {
             }
         }
         let timeout_ms = meta.query_timeout_ms.filter(|t| *t > 0).unwrap_or(15_000);
-        let insert_count = stmts
-            .iter()
-            .filter(|(s, _)| starts_with_sql_keyword(s, "INSERT"))
-            .count();
-        let has_delete_or_ddl = stmts.iter().any(|(s, _)| {
-            starts_with_sql_keyword(s, "DELETE")
-                || starts_with_sql_keyword(s, "DROP")
-                || starts_with_sql_keyword(s, "TRUNCATE")
-        });
+        let mut insert_count = 0usize;
+        let mut has_delete_or_ddl = false;
+        for (s, _) in &stmts {
+            let (ins, del_ddl) = analyze_write_sql(s);
+            insert_count = insert_count.saturating_add(ins);
+            has_delete_or_ddl |= del_ddl;
+        }
         if let Some(max_r) = meta.max_rows.filter(|r| *r > 0) {
             if insert_count > 0 {
                 let fresh_cached = {
@@ -364,7 +510,7 @@ impl PlatformService {
                     })
                 };
                 if let Some(cached_rows) = fresh_cached {
-                    if cached_rows >= max_r {
+                    if cached_rows.saturating_add(insert_count) > max_r {
                         return Err(FerroError::InvalidArgument(format!(
                             "database '{}' exceeded max_rows quota ({max_r})",
                             meta.name
@@ -390,7 +536,7 @@ impl PlatformService {
                             meta.name
                         ))
                     })??;
-                    if total_rows >= max_r {
+                    if total_rows.saturating_add(insert_count) > max_r {
                         let mut cache = self
                             .caches
                             .db_row_counts

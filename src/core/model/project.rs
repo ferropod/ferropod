@@ -275,6 +275,10 @@ impl Caller {
         }
     }
 
+    pub fn is_admin(&self) -> bool {
+        self.scope.allows_admin()
+    }
+
     pub fn project_id(&self) -> Option<&str> {
         match &self.scope {
             TokenScope::Project(pid) => Some(pid.as_str()),

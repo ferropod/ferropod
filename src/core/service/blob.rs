@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use futures_util::StreamExt;
 
 use crate::core::model::{
     BlobAuth, BlobBrowseResult, BlobFolderEntry, BucketMeta, BucketOpts, ByteRange, ByteStream,
@@ -8,6 +10,30 @@ use crate::core::model::{
 };
 
 use super::PlatformService;
+
+fn validate_bucket_header_opt(raw: Option<String>, field: &str) -> Result<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    http::header::HeaderValue::from_str(trimmed).map_err(|_| {
+        FerroError::InvalidArgument(format!("invalid HTTP header value for '{field}'"))
+    })?;
+    if field == "cors_origins" {
+        for item in trimmed.split(',') {
+            let origin = item.trim();
+            if origin.is_empty() || http::header::HeaderValue::from_str(origin).is_err() {
+                return Err(FerroError::InvalidArgument(
+                    "invalid origin in cors_origins".into(),
+                ));
+            }
+        }
+    }
+    Ok(Some(trimmed.to_string()))
+}
 
 fn normalize_folder_prefix(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches('/');
@@ -219,8 +245,11 @@ impl PlatformService {
             .await?;
         opts.project_id = resolved_pid.clone();
         opts.rate_limit_rpm = opts.rate_limit_rpm.filter(|v| *v > 0);
+        opts.cache_control = validate_bucket_header_opt(opts.cache_control, "cache_control")?;
+        opts.cors_origins = validate_bucket_header_opt(opts.cors_origins, "cors_origins")?;
 
         let meta = self.objects.create_bucket_with_opts(name, opts).await?;
+        let _ = self.refresh_routes().await;
         self.audit(
             resolved_pid.as_deref(),
             &caller.actor,
@@ -271,20 +300,10 @@ impl PlatformService {
             };
         }
         if let Some(cc) = opts.cache_control {
-            let trimmed = cc.trim();
-            meta.cache_control = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
+            meta.cache_control = validate_bucket_header_opt(Some(cc), "cache_control")?;
         }
         if let Some(cors) = opts.cors_origins {
-            let trimmed = cors.trim();
-            meta.cors_origins = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
+            meta.cors_origins = validate_bucket_header_opt(Some(cors), "cors_origins")?;
         }
         if let Some(rpm) = opts.rate_limit_rpm {
             meta.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
@@ -346,6 +365,7 @@ impl PlatformService {
         )?;
         self.objects.delete_bucket(name).await?;
         self.invalidate_bucket_cache_control(name);
+        let _ = self.refresh_routes().await;
         self.audit(
             meta.project_id.as_deref(),
             &caller.actor,
@@ -408,29 +428,104 @@ impl PlatformService {
                 )));
             }
         }
-        let obj = self
-            .objects
-            .put_stream(bucket, key, stream, content_type, custom_meta)
-            .await?;
-        if let Some(max_mb) = b_meta.max_object_size_mb.filter(|m| *m > 0) {
-            if obj.size > (max_mb as u64).saturating_mul(1024 * 1024) {
-                let _ = self.objects.delete(bucket, key).await;
-                return Err(FerroError::InvalidArgument(format!(
-                    "object size ({} bytes) exceeds bucket max_object_size_mb ({max_mb} MiB)",
-                    obj.size
-                )));
-            }
-        }
-        if let Some(quota_mb) = b_meta.quota_mb.filter(|q| *q > 0) {
-            let total = self.objects.total_bucket_bytes(bucket).await?;
-            if total > (quota_mb as u64).saturating_mul(1024 * 1024) {
-                let _ = self.objects.delete(bucket, key).await;
+        let max_obj_limit = b_meta
+            .max_object_size_mb
+            .filter(|m| *m > 0)
+            .map(|m| (m, (m as u64).saturating_mul(1024 * 1024)));
+        let quota_limit = if let Some(quota_mb) = b_meta.quota_mb.filter(|q| *q > 0) {
+            let quota_bytes = (quota_mb as u64).saturating_mul(1024 * 1024);
+            let current_total = self.objects.total_bucket_bytes(bucket).await?;
+            let existing_size = self
+                .objects
+                .head(bucket, key)
+                .await?
+                .map(|m| m.size)
+                .unwrap_or(0);
+            let other_bytes = current_total.saturating_sub(existing_size);
+            if other_bytes > quota_bytes {
                 return Err(FerroError::InvalidArgument(format!(
                     "bucket '{bucket}' exceeded storage quota ({quota_mb} MiB)"
                 )));
             }
+            Some((quota_mb, quota_bytes - other_bytes))
+        } else {
+            None
+        };
+
+        let exceeded_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let reason_for_stream = exceeded_reason.clone();
+        let bucket_label = bucket.to_string();
+        let guarded_stream: ByteStream = Box::pin(futures_util::stream::unfold(
+            (stream, 0u64, false),
+            move |(mut inner, cumulative, aborted)| {
+                let reason_slot = reason_for_stream.clone();
+                let bucket_label = bucket_label.clone();
+                async move {
+                    if aborted {
+                        return None;
+                    }
+                    match inner.next().await {
+                        Some(Ok(chunk)) => {
+                            let next_total = cumulative.saturating_add(chunk.len() as u64);
+                            if let Some((max_mb, max_bytes)) = max_obj_limit {
+                                if next_total > max_bytes {
+                                    let msg = format!(
+                                        "object size ({next_total} bytes) exceeds bucket max_object_size_mb ({max_mb} MiB)"
+                                    );
+                                    *reason_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(msg.clone());
+                                    return Some((
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidInput,
+                                            msg,
+                                        )),
+                                        (inner, next_total, true),
+                                    ));
+                                }
+                            }
+                            if let Some((quota_mb, max_rem)) = quota_limit {
+                                if next_total > max_rem {
+                                    let msg = format!(
+                                        "bucket '{bucket_label}' exceeded storage quota ({quota_mb} MiB)"
+                                    );
+                                    *reason_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(msg.clone());
+                                    return Some((
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidInput,
+                                            msg,
+                                        )),
+                                        (inner, next_total, true),
+                                    ));
+                                }
+                            }
+                            Some((Ok(chunk), (inner, next_total, false)))
+                        }
+                        Some(Err(e)) => Some((Err(e), (inner, cumulative, true))),
+                        None => None,
+                    }
+                }
+            },
+        ));
+
+        match self
+            .objects
+            .put_stream(bucket, key, guarded_stream, content_type, custom_meta)
+            .await
+        {
+            Ok(obj) => Ok(obj),
+            Err(err) => {
+                if let Some(reason) = exceeded_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    Err(FerroError::InvalidArgument(reason))
+                } else {
+                    Err(err)
+                }
+            }
         }
-        Ok(obj)
     }
 
     pub async fn head_object(
@@ -546,16 +641,15 @@ impl PlatformService {
                     if let Some(slash) = rel.find('/') {
                         let folder_name = &rel[..slash];
                         let folder_prefix = format!("{norm_prefix}{folder_name}/");
-                        let entry =
-                            folders_map
-                                .entry(folder_prefix.clone())
-                                .or_insert_with(|| BlobFolderEntry {
-                                    prefix: folder_prefix,
-                                    name: folder_name.to_string(),
-                                    object_count: 0,
-                                    total_size: 0,
-                                    updated_at: obj.updated_at,
-                                });
+                        let entry = folders_map.entry(folder_prefix.clone()).or_insert_with(|| {
+                            BlobFolderEntry {
+                                prefix: folder_prefix,
+                                name: folder_name.to_string(),
+                                object_count: 0,
+                                total_size: 0,
+                                updated_at: obj.updated_at,
+                            }
+                        });
                         entry.object_count += 1;
                         entry.total_size = entry.total_size.saturating_add(obj.size);
                         if obj.updated_at > entry.updated_at {
@@ -686,8 +780,45 @@ impl PlatformService {
         cc
     }
 
-    /// Internal static-site asset HEAD bypasses bucket auth because the deployment explicitly bound `assets_bucket`.
+    async fn verify_static_bucket_access(
+        &self,
+        bucket: &str,
+        expected_project_id: Option<&str>,
+    ) -> Result<Option<BucketMeta>> {
+        let Some(meta) = self.objects.get_bucket(bucket).await? else {
+            return Ok(None);
+        };
+        if let Some(owner) = meta.project_id.as_deref() {
+            if let Some(expected) = expected_project_id {
+                if owner != expected {
+                    return Err(FerroError::Forbidden(format!(
+                        "bucket '{bucket}' belongs to a different app"
+                    )));
+                }
+            } else {
+                let owner_deps = self.projects.list_deployments(owner).await?;
+                let bound_by_owner = owner_deps
+                    .iter()
+                    .any(|d| d.assets_bucket.as_deref() == Some(bucket));
+                if !bound_by_owner {
+                    return Err(FerroError::Forbidden(format!(
+                        "bucket '{bucket}' belongs to project '{owner}' and is not bound as static assets"
+                    )));
+                }
+            }
+        }
+        Ok(Some(meta))
+    }
+
+    /// Internal static-site asset HEAD verifying bucket ownership against cross-tenant hijack.
     pub async fn static_head_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectMeta>> {
+        if self
+            .verify_static_bucket_access(bucket, None)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         self.objects.head(bucket, key).await
     }
 
@@ -700,13 +831,37 @@ impl PlatformService {
         self.objects.open_stream_for_meta(meta, range).await
     }
 
-    /// Internal static-site asset GET bypasses bucket auth because the deployment explicitly bound `assets_bucket`.
+    /// Internal static-site asset GET verifying bucket ownership against cross-tenant hijack.
     pub async fn static_get_object_stream(
         &self,
         bucket: &str,
         key: &str,
         range: Option<ByteRange>,
     ) -> Result<Option<(ObjectMeta, ByteStream, u64, Option<(u64, u64)>)>> {
+        if self
+            .verify_static_bucket_access(bucket, None)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.objects.get_stream(bucket, key, range).await
+    }
+
+    pub(crate) async fn static_get_object_stream_for_project(
+        &self,
+        project_id: &str,
+        bucket: &str,
+        key: &str,
+        range: Option<ByteRange>,
+    ) -> Result<Option<(ObjectMeta, ByteStream, u64, Option<(u64, u64)>)>> {
+        if self
+            .verify_static_bucket_access(bucket, Some(project_id))
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         self.objects.get_stream(bucket, key, range).await
     }
 }

@@ -10,10 +10,32 @@ use turso::{transaction::TransactionBehavior, Database, Value as TursoValue};
 
 use crate::core::model::{FerroError, QueryResult, Result, SqlValue};
 use crate::core::traits::{DbManager, RowVisitor};
+use crate::storage::core_store::get_cached_user_db_foreign_keys;
 use crate::storage::tx::{
     checkpoint_db, connect_db, copy_db_with_sidecars, map_turso_err, open_turso_db,
     sql_value_to_turso, turso_value_to_json, with_retry,
 };
+
+const MAX_QUERY_RESULT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VISIT_ROWS_BYTES: usize = 64 * 1024 * 1024;
+
+fn estimate_turso_value_bytes(v: &TursoValue) -> usize {
+    match v {
+        TursoValue::Null => 8,
+        TursoValue::Integer(_) | TursoValue::Real(_) => 16,
+        TursoValue::Text(s) => 24usize.saturating_add(s.len()),
+        TursoValue::Blob(b) => 24usize.saturating_add(b.len().saturating_mul(2)),
+    }
+}
+
+async fn apply_foreign_keys_pragma(conn: &turso::Connection, enabled: bool) {
+    let sql = if enabled {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    };
+    let _ = conn.execute(sql, ()).await;
+}
 
 struct CachedUserDb {
     db: Database,
@@ -347,6 +369,13 @@ fn contains_ddl_or_pragma(stmts: &[(String, Vec<SqlValue>)]) -> bool {
 }
 
 impl TursoUserDbManager {
+    fn foreign_keys_enabled(&self, db_id: &str) -> bool {
+        self.dbs_dir
+            .parent()
+            .map(|data_dir| get_cached_user_db_foreign_keys(data_dir, db_id))
+            .unwrap_or(false)
+    }
+
     async fn query_inner(
         &self,
         db_id: &str,
@@ -358,12 +387,17 @@ impl TursoUserDbManager {
         let (db, ddl_lock) = self.get_or_open(db_id).await?;
         let _read_guard = ddl_lock.read().await;
         let conn = connect_db(&db)?;
+        apply_foreign_keys_pragma(&conn, self.foreign_keys_enabled(db_id)).await;
         let turso_params: Vec<TursoValue> = params.iter().map(sql_value_to_turso).collect();
         let mut rows = conn.query(sql, turso_params).await.map_err(map_turso_err)?;
         let columns = rows.column_names();
         let col_count = columns.len();
         let row_cap = max_rows.filter(|r| *r > 0);
 
+        let mut total_bytes: usize = columns
+            .iter()
+            .map(|c| c.len().saturating_add(16))
+            .fold(0usize, usize::saturating_add);
         let mut out_rows = Vec::new();
         while let Some(row) = rows.next().await.map_err(map_turso_err)? {
             if let Some(cap) = row_cap {
@@ -374,6 +408,12 @@ impl TursoUserDbManager {
             let mut vals = Vec::with_capacity(col_count);
             for i in 0..col_count {
                 let v = row.get_value(i).map_err(map_turso_err)?;
+                total_bytes = total_bytes.saturating_add(estimate_turso_value_bytes(&v));
+                if total_bytes > MAX_QUERY_RESULT_BYTES {
+                    return Err(FerroError::InvalidArgument(
+                        "query result exceeded 16 MiB memory limit".into(),
+                    ));
+                }
                 vals.push(turso_value_to_json(v));
             }
             out_rows.push(vals);
@@ -403,12 +443,11 @@ impl DbManager for TursoUserDbManager {
         let sidecars = [
             path.clone(),
             PathBuf::from(format!("{}-wal", path.display())),
+            PathBuf::from(format!("{}-log", path.display())),
             PathBuf::from(format!("{}-shm", path.display())),
         ];
         for p in sidecars {
-            if p.exists() {
-                let _ = tokio::fs::remove_file(&p).await;
-            }
+            let _ = tokio::fs::remove_file(&p).await;
         }
         Ok(())
     }
@@ -432,14 +471,21 @@ impl DbManager for TursoUserDbManager {
         let (db, ddl_lock) = self.get_or_open(db_id).await?;
         let _read_guard = ddl_lock.read().await;
         let conn = connect_db(&db)?;
+        apply_foreign_keys_pragma(&conn, self.foreign_keys_enabled(db_id)).await;
         let mut rows = conn.query(sql, ()).await.map_err(map_turso_err)?;
         let columns = rows.column_names();
+        let mut scanned_bytes = 0usize;
         while let Some(row) = rows.next().await.map_err(map_turso_err)? {
             let mut values = Vec::with_capacity(columns.len());
             for i in 0..columns.len() {
-                values.push(turso_value_to_json(
-                    row.get_value(i).map_err(map_turso_err)?,
-                ));
+                let v = row.get_value(i).map_err(map_turso_err)?;
+                scanned_bytes = scanned_bytes.saturating_add(estimate_turso_value_bytes(&v));
+                if scanned_bytes > MAX_VISIT_ROWS_BYTES {
+                    return Err(FerroError::InvalidArgument(
+                        "table scan exceeded 64 MiB memory limit".into(),
+                    ));
+                }
+                values.push(turso_value_to_json(v));
             }
             visitor(&columns, values);
         }
@@ -454,10 +500,12 @@ impl DbManager for TursoUserDbManager {
             validate_user_db_write_sql(sql)?;
         }
         let (db, ddl_lock) = self.get_or_open(db_id).await?;
+        let fk_enabled = self.foreign_keys_enabled(db_id);
         let is_ddl = contains_ddl_or_pragma(&stmts);
         if is_ddl {
             let _write_guard = ddl_lock.write().await;
             let mut conn = connect_db(&db)?;
+            apply_foreign_keys_pragma(&conn, fk_enabled).await;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .await
@@ -482,6 +530,8 @@ impl DbManager for TursoUserDbManager {
                 let stmts = stmts.clone();
                 async move {
                     let mut conn = db.connect()?;
+                    let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
+                    apply_foreign_keys_pragma(&conn, fk_enabled).await;
                     let tx = conn
                         .transaction_with_behavior(TransactionBehavior::Concurrent)
                         .await?;

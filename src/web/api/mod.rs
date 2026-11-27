@@ -1,10 +1,15 @@
 use axum::{
+    extract::{FromRequestParts, Query, Request, State},
+    http::Method,
+    middleware::Next,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Router,
 };
 use serde::Deserialize;
 
 use crate::core::service::PlatformService;
+use crate::gateway::guard::authenticate_caller;
 
 mod ai_realtime;
 mod blobs;
@@ -22,6 +27,75 @@ pub use ai_realtime::{
 #[derive(Debug, Deserialize)]
 pub struct AuthQuery {
     pub(super) token: Option<String>,
+}
+
+/// Pre-authentication middleware for `/_api/v1` that rejects unauthenticated requests
+/// with `401 Unauthorized` BEFORE `Bytes` (up to 64 MiB) or `Json<T>` body extractors run.
+pub async fn api_auth_middleware(
+    State(svc): State<PlatformService>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let rel_path = path.strip_prefix("/_api/v1").unwrap_or(path);
+
+    if req.method() == Method::GET && (rel_path == "/openapi.json" || rel_path == "/llms.txt") {
+        return next.run(req).await;
+    }
+
+    let allows_query_token = req.method() == Method::GET
+        && (rel_path == "/logs/stream"
+            || rel_path
+                .strip_prefix("/backups/")
+                .and_then(|s| s.strip_suffix("/download"))
+                .is_some_and(|name| !name.is_empty() && !name.contains('/')));
+
+    let (mut parts, body) = req.into_parts();
+    let query_token = if allows_query_token {
+        Query::<AuthQuery>::from_request_parts(&mut parts, &svc)
+            .await
+            .ok()
+            .and_then(|Query(q)| q.token)
+    } else {
+        None
+    };
+
+    match authenticate_caller(&svc, &parts.headers, query_token.as_deref()).await {
+        Ok(caller) => {
+            parts.extensions.insert(caller);
+            next.run(Request::from_parts(parts, body)).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Pre-authentication middleware for `/_ai/*` and `/_realtime/*` routes.
+pub async fn ai_realtime_auth_middleware(
+    State(svc): State<PlatformService>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let allows_query_token =
+        req.method() == Method::GET && path.starts_with("/_realtime/") && path.ends_with("/sse");
+
+    let (mut parts, body) = req.into_parts();
+    let query_token = if allows_query_token {
+        Query::<AuthQuery>::from_request_parts(&mut parts, &svc)
+            .await
+            .ok()
+            .and_then(|Query(q)| q.token)
+    } else {
+        None
+    };
+
+    match authenticate_caller(&svc, &parts.headers, query_token.as_deref()).await {
+        Ok(caller) => {
+            parts.extensions.insert(caller);
+            next.run(Request::from_parts(parts, body)).await
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 pub fn router() -> Router<PlatformService> {
@@ -51,8 +125,14 @@ pub fn router() -> Router<PlatformService> {
             "/alerts/webhooks/{id}",
             patch(ai_realtime::alert_webhooks_update).delete(ai_realtime::alert_webhooks_delete),
         )
-        .route("/alerts/webhooks/{id}/test", post(ai_realtime::alert_webhooks_test))
-        .route("/realtime/channels", get(ai_realtime::realtime_list_channels))
+        .route(
+            "/alerts/webhooks/{id}/test",
+            post(ai_realtime::alert_webhooks_test),
+        )
+        .route(
+            "/realtime/channels",
+            get(ai_realtime::realtime_list_channels),
+        )
         .route("/backups", get(ops::list_backups).post(ops::create_backup))
         .route(
             "/backups/schedule",
@@ -61,46 +141,82 @@ pub fn router() -> Router<PlatformService> {
         .route("/backups/{name}", delete(ops::delete_backup))
         .route("/backups/{name}/download", get(ops::download_backup))
         .route("/backups/{name}/restore", post(ops::restore_backup))
-        .route("/crons", get(projects::cron_list).post(projects::cron_create))
-        .route("/crons/{id}", patch(projects::cron_update).delete(projects::cron_delete))
+        .route(
+            "/crons",
+            get(projects::cron_list).post(projects::cron_create),
+        )
+        .route(
+            "/crons/{id}",
+            patch(projects::cron_update).delete(projects::cron_delete),
+        )
         .route("/crons/{id}/run", post(projects::cron_run))
         .merge(projects::runtime_routes("/apps"))
         .merge(projects::runtime_routes("/runtimes"))
         .merge(projects::runtime_routes("/projects"))
-        .route("/routes", get(projects::list_routes).post(projects::upsert_route))
-        .route("/routes/{host}", patch(projects::update_route).delete(projects::delete_route))
-        .route("/tokens", get(projects::list_tokens).post(projects::create_token))
+        .route(
+            "/routes",
+            get(projects::list_routes).post(projects::upsert_route),
+        )
+        .route(
+            "/routes/{host}",
+            patch(projects::update_route).delete(projects::delete_route),
+        )
+        .route(
+            "/tokens",
+            get(projects::list_tokens).post(projects::create_token),
+        )
         .route("/tokens/{id}", delete(projects::revoke_token))
-        .route("/kv", get(kv::kv_list_namespaces).post(kv::kv_create_namespace))
+        .route(
+            "/kv",
+            get(kv::kv_list_namespaces).post(kv::kv_create_namespace),
+        )
         .route(
             "/kv/{ns}",
             get(kv::kv_list)
                 .patch(kv::kv_update_namespace)
                 .delete(kv::kv_delete_namespace),
         )
-        .route("/kv/{ns}/{key}", get(kv::kv_get).put(kv::kv_put).delete(kv::kv_delete))
+        .route(
+            "/kv/{ns}/{key}",
+            get(kv::kv_get).put(kv::kv_put).delete(kv::kv_delete),
+        )
         .route("/kv/{ns}/{key}/incr", post(kv::kv_incr))
-        .route("/queues", get(queues::queue_list).post(queues::queue_create))
-        .route("/queues/{name}", patch(queues::queue_update).delete(queues::queue_delete))
+        .route(
+            "/queues",
+            get(queues::queue_list).post(queues::queue_create),
+        )
+        .route(
+            "/queues/{name}",
+            patch(queues::queue_update).delete(queues::queue_delete),
+        )
         .route("/queues/{name}/enqueue", post(queues::queue_enqueue))
         .route("/queues/{name}/stats", get(queues::queue_stats))
         .route("/queues/{name}/inspect", get(queues::queue_inspect))
         .route("/queues/{name}/dlq/replay", post(queues::queue_dlq_replay))
         .route("/queues/{name}/purge", post(queues::queue_purge))
-        .route("/buckets", get(blobs::bucket_list).post(blobs::bucket_create))
+        .route(
+            "/buckets",
+            get(blobs::bucket_list).post(blobs::bucket_create),
+        )
         .route(
             "/buckets/{name}",
             patch(blobs::bucket_update).delete(blobs::bucket_delete),
         )
         .route("/buckets/{name}/presign", post(blobs::bucket_presign))
         .route("/buckets/{name}/browse", get(blobs::bucket_browse))
-        .route("/buckets/{name}/prefix", delete(blobs::bucket_delete_prefix))
+        .route(
+            "/buckets/{name}/prefix",
+            delete(blobs::bucket_delete_prefix),
+        )
         .route("/dbs", get(dbs::db_list).post(dbs::db_create))
         .route("/dbs/{id}", patch(dbs::db_update).delete(dbs::db_delete))
         .route("/dbs/{id}/schema", get(dbs::db_schema))
         .route("/dbs/{id}/query", post(dbs::db_query))
         .route("/dbs/{id}/execute", post(dbs::db_execute))
-        .route("/dbs/{id}/fts", get(dbs::db_fts_list).post(dbs::db_fts_create))
+        .route(
+            "/dbs/{id}/fts",
+            get(dbs::db_fts_list).post(dbs::db_fts_create),
+        )
         .route("/dbs/{id}/fts/{name}", delete(dbs::db_fts_drop))
         .route("/dbs/{id}/fts/{name}/query", post(dbs::db_fts_query))
         .route(
@@ -116,7 +232,10 @@ pub fn router() -> Router<PlatformService> {
             "/search/{id}/docs",
             get(search::search_list_docs).post(search::search_upsert_doc),
         )
-        .route("/search/{id}/docs/{doc_id}", delete(search::search_delete_doc))
+        .route(
+            "/search/{id}/docs/{doc_id}",
+            delete(search::search_delete_doc),
+        )
         .route("/search/{id}/query", post(search::search_query_index))
         .route("/logs", get(ops::logs_query))
         .route("/logs/stream", get(ops::logs_stream))
@@ -131,4 +250,3 @@ pub fn router() -> Router<PlatformService> {
         .route("/ai/usage", get(ai_realtime::ai_usage_summary))
         .route("/ai/cache/clear", post(ai_realtime::ai_clear_cache))
 }
-

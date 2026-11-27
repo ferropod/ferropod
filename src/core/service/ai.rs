@@ -35,8 +35,13 @@ fn validate_base_url(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn cache_key_for(provider: &str, subpath: &str, body: &Value) -> String {
+const MAX_AI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+
+fn cache_key_for(project_scope: &str, provider: &str, subpath: &str, body: &Value) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(project_scope.as_bytes());
+    hasher.update(b":");
     hasher.update(provider.as_bytes());
     hasher.update(b":");
     hasher.update(subpath.as_bytes());
@@ -254,12 +259,18 @@ impl PlatformService {
         if !caller.scope.allows_read() {
             return Err(FerroError::Forbidden("insufficient scope".into()));
         }
+        let is_admin = caller.is_admin();
         Ok(self
             .registry
             .list_ai_providers()
             .await?
             .into_iter()
-            .map(|r| r.provider)
+            .map(|mut r| {
+                if !is_admin {
+                    r.provider.base_url.clear();
+                }
+                r.provider
+            })
             .collect())
     }
 
@@ -384,12 +395,12 @@ impl PlatformService {
             .ok_or_else(|| FerroError::NotFound("no enabled AI provider configured".into()))
     }
 
-    fn build_provider_request(
+    async fn build_provider_request(
         &self,
         rec: &AiProviderRecord,
         subpath: &str,
         body: &Value,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<reqwest::RequestBuilder> {
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
             if !obj.contains_key("model") {
@@ -398,15 +409,36 @@ impl PlatformService {
                 }
             }
         }
+        let clean_subpath = subpath.trim_start_matches('/');
+        if clean_subpath.contains('?')
+            || clean_subpath.contains('#')
+            || clean_subpath.split('/').any(|s| s == ".." || s == ".")
+        {
+            return Err(FerroError::InvalidArgument(
+                "invalid AI provider subpath".into(),
+            ));
+        }
         let target_url = format!(
             "{}/{}",
             rec.provider.base_url.trim_end_matches('/'),
-            subpath.trim_start_matches('/')
+            clean_subpath
         );
+        let (validated_url, pinned_dns) = self.validate_outbound_request_url(&target_url).await?;
         let timeout_secs = rec.provider.timeout_secs.clamp(5, 600);
-        let mut req = self
-            .ai_http_client
-            .post(&target_url)
+        let client = if let Some((ref domain, addr)) = pinned_dns {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve(domain, addr)
+                .build()
+                .map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("failed to build pinned AI client: {e}"))
+                })?
+        } else {
+            self.ai_http_client.clone()
+        };
+        let mut req = client
+            .post(validated_url)
             .timeout(Duration::from_secs(timeout_secs))
             .json(&payload);
         if let (Some(nonce), Some(ct)) = (&rec.api_key_nonce, &rec.api_key_ciphertext) {
@@ -416,7 +448,7 @@ impl PlatformService {
                 }
             }
         }
-        req
+        Ok(req)
     }
 
     async fn invoke_single_ai_provider(
@@ -424,14 +456,35 @@ impl PlatformService {
         rec: &AiProviderRecord,
         subpath: &str,
         body: &Value,
-    ) -> std::result::Result<(u16, Value), String> {
-        let resp = self
+    ) -> Result<(u16, Value)> {
+        let mut resp = self
             .build_provider_request(rec, subpath, body)
+            .await?
             .send()
             .await
-            .map_err(|e| format!("upstream connect failed: {e}"))?;
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("upstream connect failed: {e}")))?;
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_AI_RESPONSE_BYTES as u64 {
+                return Err(FerroError::Internal(anyhow::anyhow!(
+                    "upstream AI response Content-Length ({cl} bytes) exceeds 16 MiB limit"
+                )));
+            }
+        }
         let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or_else(
+        let mut raw_body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("read upstream body failed: {e}")))?
+        {
+            if raw_body.len().saturating_add(chunk.len()) > MAX_AI_RESPONSE_BYTES {
+                return Err(FerroError::Internal(anyhow::anyhow!(
+                    "upstream AI response exceeded 16 MiB limit"
+                )));
+            }
+            raw_body.extend_from_slice(&chunk);
+        }
+        let val: Value = serde_json::from_slice(&raw_body).unwrap_or_else(
             |e| serde_json::json!({ "error": format!("invalid upstream json: {e}") }),
         );
         Ok((status, val))
@@ -442,11 +495,12 @@ impl PlatformService {
         rec: &AiProviderRecord,
         subpath: &str,
         body: &Value,
-    ) -> std::result::Result<reqwest::Response, String> {
+    ) -> Result<reqwest::Response> {
         self.build_provider_request(rec, subpath, body)
+            .await?
             .send()
             .await
-            .map_err(|e| format!("upstream connect failed: {e}"))
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("upstream connect failed: {e}")))
     }
 
     async fn enforce_ai_limits(&self, primary: &AiProviderRecord) -> Result<()> {
@@ -541,7 +595,8 @@ impl PlatformService {
         }
 
         let cache_enabled = primary.provider.cache_ttl_secs > 0;
-        let ckey = cache_key_for(&primary.provider.name, subpath, &body);
+        let project_scope = caller.project_id().unwrap_or("global");
+        let ckey = cache_key_for(project_scope, &primary.provider.name, subpath, &body);
         let now_ms = Utc::now().timestamp_millis();
 
         if cache_enabled {
@@ -590,6 +645,7 @@ impl PlatformService {
                 if let Some(ref fb_name) = primary.provider.fallback_provider {
                     if let Ok(Some(fb_rec)) = self.registry.get_ai_provider(fb_name).await {
                         if fb_rec.provider.enabled {
+                            self.enforce_ai_limits(&fb_rec).await?;
                             match self
                                 .invoke_single_ai_provider(&fb_rec, subpath, &body)
                                 .await
@@ -598,6 +654,12 @@ impl PlatformService {
                                     active = fb_rec;
                                     (st2, val2)
                                 }
+                                Err(FerroError::Forbidden(msg)) => {
+                                    return Err(FerroError::Forbidden(msg));
+                                }
+                                Err(FerroError::InvalidArgument(msg)) => {
+                                    return Err(FerroError::InvalidArgument(msg));
+                                }
                                 Err(e2) => {
                                     return Err(FerroError::Internal(anyhow::anyhow!(
                                         "primary and fallback AI providers failed: {e2}"
@@ -605,22 +667,13 @@ impl PlatformService {
                                 }
                             }
                         } else {
-                            match primary_fail {
-                                Ok(pair) => pair,
-                                Err(msg) => return Err(FerroError::Internal(anyhow::anyhow!(msg))),
-                            }
+                            primary_fail?
                         }
                     } else {
-                        match primary_fail {
-                            Ok(pair) => pair,
-                            Err(msg) => return Err(FerroError::Internal(anyhow::anyhow!(msg))),
-                        }
+                        primary_fail?
                     }
                 } else {
-                    match primary_fail {
-                        Ok(pair) => pair,
-                        Err(msg) => return Err(FerroError::Internal(anyhow::anyhow!(msg))),
-                    }
+                    primary_fail?
                 }
             }
         };
@@ -711,6 +764,7 @@ impl PlatformService {
                 if let Some(ref fb_name) = primary.provider.fallback_provider {
                     if let Ok(Some(fb_rec)) = self.registry.get_ai_provider(fb_name).await {
                         if fb_rec.provider.enabled {
+                            self.enforce_ai_limits(&fb_rec).await?;
                             match self
                                 .send_streaming_ai_provider(&fb_rec, subpath, &body)
                                 .await
@@ -719,6 +773,12 @@ impl PlatformService {
                                     active = fb_rec;
                                     resp2
                                 }
+                                Err(FerroError::Forbidden(msg)) => {
+                                    return Err(FerroError::Forbidden(msg));
+                                }
+                                Err(FerroError::InvalidArgument(msg)) => {
+                                    return Err(FerroError::InvalidArgument(msg));
+                                }
                                 Err(e2) => {
                                     return Err(FerroError::Internal(anyhow::anyhow!(
                                         "primary and fallback AI providers failed: {e2}"
@@ -726,22 +786,13 @@ impl PlatformService {
                                 }
                             }
                         } else {
-                            match primary_fail {
-                                Ok(resp) => resp,
-                                Err(msg) => return Err(FerroError::Internal(anyhow::anyhow!(msg))),
-                            }
+                            primary_fail?
                         }
                     } else {
-                        match primary_fail {
-                            Ok(resp) => resp,
-                            Err(msg) => return Err(FerroError::Internal(anyhow::anyhow!(msg))),
-                        }
+                        primary_fail?
                     }
                 } else {
-                    match primary_fail {
-                        Ok(resp) => resp,
-                        Err(msg) => return Err(FerroError::Internal(anyhow::anyhow!(msg))),
-                    }
+                    primary_fail?
                 }
             }
         };
@@ -769,6 +820,7 @@ impl PlatformService {
         tokio::spawn(async move {
             let _permit = _ai_permit;
             let mut sse_buf = String::new();
+            let mut discard_until_newline = false;
             let mut prompt_tokens = 0u64;
             let mut completion_tokens = 0u64;
             let mut total_tokens = 0u64;
@@ -777,17 +829,49 @@ impl PlatformService {
             loop {
                 match resp.chunk().await {
                     Ok(Some(chunk)) => {
-                        if let Ok(text) = std::str::from_utf8(&chunk) {
-                            sse_buf.push_str(text);
-                            while let Some(pos) = sse_buf.find('\n') {
-                                let line: String = sse_buf.drain(..=pos).collect();
-                                extract_sse_usage(
-                                    &line,
-                                    &mut prompt_tokens,
-                                    &mut completion_tokens,
-                                    &mut total_tokens,
-                                    &mut model_seen,
-                                );
+                        if let Ok(mut text) = std::str::from_utf8(&chunk) {
+                            if discard_until_newline {
+                                match text.find('\n') {
+                                    Some(pos) => {
+                                        discard_until_newline = false;
+                                        text = &text[pos + 1..];
+                                    }
+                                    None => {
+                                        text = "";
+                                    }
+                                }
+                            }
+                            while !text.is_empty() {
+                                match text.find('\n') {
+                                    Some(pos) => {
+                                        let seg = &text[..=pos];
+                                        if sse_buf.len().saturating_add(seg.len())
+                                            <= MAX_SSE_LINE_BYTES
+                                        {
+                                            sse_buf.push_str(seg);
+                                            extract_sse_usage(
+                                                &sse_buf,
+                                                &mut prompt_tokens,
+                                                &mut completion_tokens,
+                                                &mut total_tokens,
+                                                &mut model_seen,
+                                            );
+                                        }
+                                        sse_buf.clear();
+                                        text = &text[pos + 1..];
+                                    }
+                                    None => {
+                                        if sse_buf.len().saturating_add(text.len())
+                                            <= MAX_SSE_LINE_BYTES
+                                        {
+                                            sse_buf.push_str(text);
+                                        } else {
+                                            sse_buf.clear();
+                                            discard_until_newline = true;
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                         }
                         if tx.send(Ok(chunk)).await.is_err() {
@@ -795,7 +879,10 @@ impl PlatformService {
                         }
                     }
                     Ok(None) => {
-                        if !sse_buf.is_empty() {
+                        if !discard_until_newline
+                            && !sse_buf.is_empty()
+                            && sse_buf.len() <= MAX_SSE_LINE_BYTES
+                        {
                             extract_sse_usage(
                                 &sse_buf,
                                 &mut prompt_tokens,

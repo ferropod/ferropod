@@ -90,7 +90,16 @@ fn row_to_queue(row: &turso::Row) -> Result<QueueConfig> {
 const MAX_JOB_DELAY_SECS: u64 = 365 * 86_400;
 const DEFAULT_EPHEMERAL_MAX_PENDING_JOBS: i64 = 10_000;
 const DEFAULT_PERSISTENT_MAX_PENDING_JOBS: i64 = 100_000;
+const MAX_EPHEMERAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const MEM_JOB_ID_START: i64 = 1_000_000_000;
+
+fn estimate_mem_job_bytes(job: &Job) -> usize {
+    128usize
+        .saturating_add(job.queue.len())
+        .saturating_add(job.payload.len())
+        .saturating_add(job.dedup_key.as_ref().map_or(0, String::len))
+        .saturating_add(job.last_error.as_ref().map_or(0, String::len))
+}
 
 #[derive(Default)]
 struct MemQueueState {
@@ -98,12 +107,24 @@ struct MemQueueState {
     configs: HashMap<String, (bool, Option<i64>, i32)>,
     next_id: i64,
     jobs: BTreeMap<i64, Job>,
+    total_bytes: usize,
+}
+
+impl MemQueueState {
+    fn recompute_total_bytes(&mut self) {
+        self.total_bytes = self
+            .jobs
+            .values()
+            .map(estimate_mem_job_bytes)
+            .fold(0usize, usize::saturating_add);
+    }
 }
 
 struct IngestItem {
     queue: String,
     payload: Vec<u8>,
     opts: EnqueueOpts,
+    default_max_attempts: i32,
     created_ms: i64,
     reply: oneshot::Sender<Result<i64>>,
 }
@@ -141,6 +162,7 @@ impl TursoQueueStore {
             configs: HashMap::new(),
             next_id: MEM_JOB_ID_START,
             jobs: BTreeMap::new(),
+            total_bytes: 0,
         };
         if let Ok(mut rows) = conn.query(SELECT_QUEUE, ()).await {
             while let Ok(Some(row)) = rows.next().await {
@@ -172,6 +194,10 @@ impl TursoQueueStore {
 
     pub async fn checkpoint(&self) {
         checkpoint_db(&self.db).await;
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 
     fn is_ephemeral_queue(&self, queue: &str) -> bool {
@@ -239,7 +265,11 @@ async fn insert_batch_with_retry(db: &Database, batch: &[IngestItem]) -> Result<
                 let delay_secs = item.opts.delay_secs.unwrap_or(0).min(MAX_JOB_DELAY_SECS) as i64;
                 let run_at = item.created_ms.saturating_add(delay_secs * 1_000);
                 let priority = item.opts.priority.unwrap_or(0) as i64;
-                let max_attempts = item.opts.max_attempts.unwrap_or(5) as i64;
+                let max_attempts = item
+                    .opts
+                    .max_attempts
+                    .unwrap_or(item.default_max_attempts)
+                    .max(1) as i64;
                 let dedup = item.opts.dedup_key.clone();
 
                 let res = tx
@@ -449,41 +479,45 @@ impl QueueStore for TursoQueueStore {
                         return Ok(existing.id);
                     }
                 }
-                let active_count = guard
-                    .jobs
-                    .values()
-                    .filter(|j| j.queue == queue && j.status != JobStatus::Dead)
-                    .count();
-                if active_count >= cap {
+                // Count all retained jobs for this ephemeral queue (including Dead/DLQ jobs)
+                // and cap aggregate RAM usage across all ephemeral queues at 32 MiB.
+                let total_in_queue = guard.jobs.values().filter(|j| j.queue == queue).count();
+                if total_in_queue >= cap {
                     return Err(FerroError::RateLimited(format!(
                         "ephemeral queue '{queue}' reached max_pending_jobs limit ({cap})"
                     )));
                 }
                 let id = guard.next_id;
-                guard.next_id += 1;
-                guard.jobs.insert(
+                let job = Job {
                     id,
-                    Job {
-                        id,
-                        queue: queue.to_string(),
-                        payload: payload.to_vec(),
-                        status: JobStatus::Pending,
-                        priority,
-                        run_at,
-                        lease_until: 0,
-                        attempts: 0,
-                        max_attempts,
-                        dedup_key: opts.dedup_key,
-                        last_error: None,
-                        created_at: now_ms,
-                    },
-                );
+                    queue: queue.to_string(),
+                    payload: payload.to_vec(),
+                    status: JobStatus::Pending,
+                    priority,
+                    run_at,
+                    lease_until: 0,
+                    attempts: 0,
+                    max_attempts,
+                    dedup_key: opts.dedup_key,
+                    last_error: None,
+                    created_at: now_ms,
+                };
+                let job_bytes = estimate_mem_job_bytes(&job);
+                if guard.total_bytes.saturating_add(job_bytes) > MAX_EPHEMERAL_QUEUE_BYTES {
+                    return Err(FerroError::RateLimited(
+                        "ephemeral queue memory budget (32 MiB) exceeded".into(),
+                    ));
+                }
+                guard.next_id += 1;
+                guard.total_bytes = guard.total_bytes.saturating_add(job_bytes);
+                guard.jobs.insert(id, job);
                 id
             };
             self.notify.notify_waiters();
             return Ok(id);
         }
 
+        let def_max_attempts = cfg_entry.map(|(_, _, d)| d).unwrap_or(5);
         if let Some((false, max_pend, _)) = cfg_entry {
             let cap = max_pend
                 .filter(|v| *v > 0)
@@ -501,6 +535,7 @@ impl QueueStore for TursoQueueStore {
             queue: queue.to_string(),
             payload: payload.to_vec(),
             opts,
+            default_max_attempts: def_max_attempts,
             created_ms: Utc::now().timestamp_millis(),
             reply: tx,
         };
@@ -612,7 +647,11 @@ impl QueueStore for TursoQueueStore {
         let mut db_ids = Vec::new();
         if let Ok(mut guard) = self.mem.lock() {
             for &id in job_ids {
-                if guard.jobs.remove(&id).is_none() && id < MEM_JOB_ID_START {
+                if let Some(removed) = guard.jobs.remove(&id) {
+                    guard.total_bytes = guard
+                        .total_bytes
+                        .saturating_sub(estimate_mem_job_bytes(&removed));
+                } else if id < MEM_JOB_ID_START {
                     db_ids.push(id);
                 }
             }
@@ -650,16 +689,24 @@ impl QueueStore for TursoQueueStore {
         let next_run_at = now_ms.saturating_add(bounded_secs * 1_000);
         if let Ok(mut guard) = self.mem.lock() {
             if let Some(job) = guard.jobs.get_mut(&job_id) {
+                let prev_err_len = job.last_error.as_ref().map_or(0, String::len);
+                let bounded_err: String = err.chars().take(4096).collect();
+                let new_err_len = bounded_err.len();
                 job.lease_until = 0;
-                job.last_error = Some(err.to_string());
-                if job.attempts >= job.max_attempts {
+                job.last_error = Some(bounded_err);
+                let next_st = if job.attempts >= job.max_attempts {
                     job.status = JobStatus::Dead;
-                    return Ok(Some(JobStatus::Dead));
+                    JobStatus::Dead
                 } else {
                     job.status = JobStatus::Pending;
                     job.run_at = next_run_at;
-                    return Ok(Some(JobStatus::Pending));
-                }
+                    JobStatus::Pending
+                };
+                guard.total_bytes = guard
+                    .total_bytes
+                    .saturating_sub(prev_err_len)
+                    .saturating_add(new_err_len);
+                return Ok(Some(next_st));
             }
             if job_id >= MEM_JOB_ID_START {
                 return Ok(None);
@@ -713,9 +760,16 @@ impl QueueStore for TursoQueueStore {
     async fn mark_dead(&self, job_id: i64, err: &str) -> Result<()> {
         if let Ok(mut guard) = self.mem.lock() {
             if let Some(job) = guard.jobs.get_mut(&job_id) {
+                let prev_err_len = job.last_error.as_ref().map_or(0, String::len);
+                let bounded_err: String = err.chars().take(4096).collect();
+                let new_err_len = bounded_err.len();
                 job.status = JobStatus::Dead;
                 job.lease_until = 0;
-                job.last_error = Some(err.to_string());
+                job.last_error = Some(bounded_err);
+                guard.total_bytes = guard
+                    .total_bytes
+                    .saturating_sub(prev_err_len)
+                    .saturating_add(new_err_len);
                 return Ok(());
             }
             if job_id >= MEM_JOB_ID_START {
@@ -755,6 +809,9 @@ impl QueueStore for TursoQueueStore {
                     }
                     mem_reaped += 1;
                 }
+            }
+            if mem_reaped > 0 {
+                guard.recompute_total_bytes();
             }
         }
         let db_reaped = with_retry(|| {
@@ -920,7 +977,11 @@ impl QueueStore for TursoQueueStore {
                 .collect();
             mem_purged = ids.len() as u64;
             for id in ids {
-                guard.jobs.remove(&id);
+                if let Some(removed) = guard.jobs.remove(&id) {
+                    guard.total_bytes = guard
+                        .total_bytes
+                        .saturating_sub(estimate_mem_job_bytes(&removed));
+                }
             }
         }
         if self.is_ephemeral_queue(queue) {
@@ -943,6 +1004,7 @@ impl QueueStore for TursoQueueStore {
         if let Ok(mut guard) = self.mem.lock() {
             guard.configs.remove(name);
             guard.jobs.retain(|_, j| j.queue != name);
+            guard.recompute_total_bytes();
         }
         let q = name.to_string();
         with_retry(|| {
@@ -977,6 +1039,9 @@ impl QueueStore for TursoQueueStore {
                     || (j.status == JobStatus::Dead && j.created_at < dlq_cutoff))
             });
             mem_deleted = (before - guard.jobs.len()) as u64;
+            if mem_deleted > 0 {
+                guard.recompute_total_bytes();
+            }
         }
         let db_deleted = with_retry(|| {
             let db = self.db.clone();

@@ -7,6 +7,16 @@ use crate::core::model::{
 
 use super::PlatformService;
 
+fn resolve_effective_kv_ttl(ttl_secs: Option<u64>, meta: Option<&KvNamespaceMeta>) -> Option<u64> {
+    match ttl_secs {
+        Some(0) => None,
+        Some(t) => Some(t),
+        None => meta
+            .map(|m| m.default_ttl_secs)
+            .filter(|t| *t > 0 && *t != DEFAULT_KV_TTL_SECS),
+    }
+}
+
 impl PlatformService {
     async fn resolve_kv_namespace_for_read(
         &self,
@@ -72,16 +82,10 @@ impl PlatformService {
                 "kv namespace name cannot be empty".into(),
             ));
         }
-        if opts.default_ttl_secs == Some(0) {
-            return Err(FerroError::InvalidArgument(
-                "kv namespace default_ttl_secs must be greater than 0 (KV entries must have an expiration time)".into(),
-            ));
-        }
         let resolved_pid = self
             .resolve_resource_owner(caller, opts.project_id.as_deref(), "kv namespaces")
             .await?;
         opts.project_id = resolved_pid.clone();
-        opts.default_ttl_secs = Some(opts.default_ttl_secs.unwrap_or(DEFAULT_KV_TTL_SECS).max(1));
 
         let meta = self
             .registry
@@ -117,11 +121,6 @@ impl PlatformService {
             &format!("kv namespace '{name}'"),
         )?;
         if let Some(ttl) = opts.default_ttl_secs {
-            if ttl == 0 {
-                return Err(FerroError::InvalidArgument(
-                    "kv namespace default_ttl_secs must be greater than 0 (KV entries must have an expiration time)".into(),
-                ));
-            }
             meta.default_ttl_secs = ttl;
         }
         if let Some(g) = opts.group {
@@ -257,11 +256,7 @@ impl PlatformService {
         self.enforce_kv_rate_limit(meta.as_ref(), ns, &caller.actor)?;
         self.check_kv_quotas(ns, key, val.len(), meta.as_ref())
             .await?;
-        let ns_default_ttl = meta
-            .as_ref()
-            .map(|m| m.default_ttl_secs.max(1))
-            .unwrap_or(DEFAULT_KV_TTL_SECS);
-        let effective_ttl = Some(ttl_secs.unwrap_or(ns_default_ttl));
+        let effective_ttl = resolve_effective_kv_ttl(ttl_secs, meta.as_ref());
         let effective_ephemeral = ephemeral || meta.as_ref().is_some_and(|m| m.default_ephemeral);
         self.kv
             .put(ns, key, val, metadata, effective_ttl, effective_ephemeral)
@@ -281,11 +276,7 @@ impl PlatformService {
         self.enforce_kv_rate_limit(meta.as_ref(), ns, &caller.actor)?;
         self.check_kv_quotas(ns, key, val.len(), meta.as_ref())
             .await?;
-        let ns_default_ttl = meta
-            .as_ref()
-            .map(|m| m.default_ttl_secs.max(1))
-            .unwrap_or(DEFAULT_KV_TTL_SECS);
-        let effective_ttl = Some(ttl_secs.unwrap_or(ns_default_ttl));
+        let effective_ttl = resolve_effective_kv_ttl(ttl_secs, meta.as_ref());
         self.kv
             .put_if_absent(ns, key, val, metadata, effective_ttl)
             .await
@@ -302,23 +293,14 @@ impl PlatformService {
         let meta = self.resolve_kv_namespace_for_write(caller, ns).await?;
         self.enforce_kv_rate_limit(meta.as_ref(), ns, &caller.actor)?;
         self.check_kv_quotas(ns, key, 8, meta.as_ref()).await?;
-        let ns_default_ttl = meta
-            .as_ref()
-            .map(|m| m.default_ttl_secs.max(1))
-            .unwrap_or(DEFAULT_KV_TTL_SECS);
         let effective_ttl = match ttl_secs {
+            Some(0) => None,
             Some(t) => Some(t),
             None => {
-                if self
-                    .kv
-                    .get(ns, key)
-                    .await?
-                    .and_then(|v| v.expires_at)
-                    .is_some()
-                {
+                if self.kv.get(ns, key).await?.is_some() {
                     None
                 } else {
-                    Some(ns_default_ttl)
+                    resolve_effective_kv_ttl(None, meta.as_ref())
                 }
             }
         };

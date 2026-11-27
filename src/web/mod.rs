@@ -70,6 +70,24 @@ fn asset_etags() -> &'static HashMap<&'static str, String> {
     })
 }
 
+const PANEL_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'";
+
+fn attach_panel_security_headers(headers: &mut HeaderMap) {
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(PANEL_CSP),
+    );
+}
+
 fn serve_embedded(
     headers: &HeaderMap,
     key: &'static str,
@@ -92,6 +110,7 @@ fn serve_embedded(
             }
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            attach_panel_security_headers(resp.headers_mut());
             return resp;
         }
     }
@@ -109,6 +128,7 @@ fn serve_embedded(
     if let Ok(val) = HeaderValue::from_str(etag) {
         resp.headers_mut().insert(header::ETAG, val);
     }
+    attach_panel_security_headers(resp.headers_mut());
     resp
 }
 

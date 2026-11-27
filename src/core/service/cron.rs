@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 use futures_util::stream::{self, StreamExt};
 use uuid::Uuid;
 
@@ -156,17 +156,113 @@ fn match_cron_field(
     false
 }
 
-/// Evaluate whether a cron expression matches the given UTC Unix timestamp (in seconds).
-/// Supports standard 5-field expressions (`*`, `*/n`, `a-b`, `a,b`) plus `@hourly`, `@daily`,
-/// `@midnight`, `@weekly`, `@monthly`, and `@every <N>(s|m|h)`.
-pub fn cron_matches_timestamp(schedule: &str, ts_secs: i64) -> bool {
+pub fn parse_cron_timezone(raw: &str) -> Result<FixedOffset> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FerroError::InvalidArgument(
+            "cron timezone cannot be empty".into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let alias_secs: Option<i32> = match lower.as_str() {
+        "utc" | "z" | "gmt" | "etc/utc" | "etc/gmt" | "utc+0" | "utc-0" | "europe/london"
+        | "europe/dublin" | "europe/lisbon" => Some(0),
+        "europe/berlin" | "europe/paris" | "europe/madrid" | "europe/rome" | "europe/amsterdam"
+        | "europe/zurich" | "europe/warsaw" | "europe/stockholm" | "africa/lagos" => Some(3600),
+        "europe/athens"
+        | "europe/helsinki"
+        | "europe/kyiv"
+        | "europe/bucharest"
+        | "africa/cairo"
+        | "africa/johannesburg"
+        | "asia/jerusalem" => Some(2 * 3600),
+        "europe/moscow" | "europe/istanbul" | "asia/riyadh" | "africa/nairobi" => Some(3 * 3600),
+        "asia/tehran" => Some(3 * 3600 + 1800),
+        "asia/dubai" => Some(4 * 3600),
+        "asia/karachi" | "asia/tashkent" => Some(5 * 3600),
+        "asia/kolkata" | "asia/calcutta" | "asia/colombo" => Some(5 * 3600 + 1800),
+        "asia/kathmandu" => Some(5 * 3600 + 2700),
+        "asia/dhaka" | "asia/almaty" => Some(6 * 3600),
+        "asia/bangkok" | "asia/jakarta" | "asia/ho_chi_minh" => Some(7 * 3600),
+        "asia/shanghai" | "asia/chongqing" | "asia/hong_kong" | "asia/taipei"
+        | "asia/singapore" | "asia/kuala_lumpur" | "asia/manila" | "australia/perth" | "prc" => {
+            Some(8 * 3600)
+        }
+        "asia/tokyo" | "asia/seoul" | "rok" | "japan" => Some(9 * 3600),
+        "australia/adelaide" | "australia/darwin" => Some(9 * 3600 + 1800),
+        "australia/sydney" | "australia/melbourne" | "australia/brisbane" | "pacific/guam" => {
+            Some(10 * 3600)
+        }
+        "pacific/auckland" => Some(12 * 3600),
+        "america/st_johns" => Some(-(3 * 3600 + 1800)),
+        "america/sao_paulo" | "america/argentina/buenos_aires" => Some(-3 * 3600),
+        "america/halifax" | "america/santiago" => Some(-4 * 3600),
+        "america/new_york" | "america/toronto" | "america/bogota" | "america/lima"
+        | "us/eastern" | "est" => Some(-5 * 3600),
+        "america/chicago" | "america/mexico_city" | "us/central" | "cst" => Some(-6 * 3600),
+        "america/denver" | "america/phoenix" | "us/mountain" | "mst" => Some(-7 * 3600),
+        "america/los_angeles" | "america/vancouver" | "us/pacific" | "pst" => Some(-8 * 3600),
+        "america/anchorage" | "us/alaska" => Some(-9 * 3600),
+        "pacific/honolulu" | "us/hawaii" | "hst" => Some(-10 * 3600),
+        _ => None,
+    };
+    if let Some(secs) = alias_secs {
+        return FixedOffset::east_opt(secs).ok_or_else(|| {
+            FerroError::InvalidArgument(format!("invalid timezone offset for '{raw}'"))
+        });
+    }
+
+    let offset_part = lower
+        .strip_prefix("utc")
+        .or_else(|| lower.strip_prefix("gmt"))
+        .unwrap_or(lower.as_str());
+    if let Some(sign) = offset_part
+        .bytes()
+        .next()
+        .filter(|b| matches!(*b, b'+' | b'-'))
+    {
+        let rest = &offset_part[1..];
+        let parsed_hm: Option<(i32, i32)> = if let Some((h, m)) = rest.split_once(':') {
+            h.parse::<i32>()
+                .ok()
+                .zip(m.parse::<i32>().ok())
+                .filter(|(_, m)| (0..60).contains(m))
+        } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            rest[..2]
+                .parse::<i32>()
+                .ok()
+                .zip(rest[2..].parse::<i32>().ok())
+                .filter(|(_, m)| (0..60).contains(m))
+        } else if (1..=2).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) {
+            rest.parse::<i32>().ok().map(|h| (h, 0))
+        } else {
+            None
+        };
+        if let Some((h, m)) = parsed_hm {
+            let abs_secs = h * 3600 + m * 60;
+            let signed_secs = if sign == b'-' { -abs_secs } else { abs_secs };
+            if (-14 * 3600..=14 * 3600).contains(&signed_secs) {
+                if let Some(off) = FixedOffset::east_opt(signed_secs) {
+                    return Ok(off);
+                }
+            }
+        }
+    }
+
+    Err(FerroError::InvalidArgument(format!(
+        "invalid cron timezone '{trimmed}': expected 'UTC', 'Z', fixed offset like '+08:00'/'-05:00', or a supported IANA alias"
+    )))
+}
+
+fn cron_matches_timestamp_in_offset(schedule: &str, ts_secs: i64, offset: FixedOffset) -> bool {
     let trimmed = schedule.trim();
     if let Some(secs) = parse_every_secs(trimmed) {
         return ts_secs.rem_euclid(secs) == 0;
     }
-    let Some(dt) = DateTime::from_timestamp(ts_secs, 0) else {
+    let Some(utc_dt) = DateTime::from_timestamp(ts_secs, 0) else {
         return false;
     };
+    let dt = utc_dt.with_timezone(&offset);
     match trimmed {
         "@hourly" => dt.minute() == 0,
         "@daily" | "@midnight" => dt.minute() == 0 && dt.hour() == 0,
@@ -184,6 +280,19 @@ pub fn cron_matches_timestamp(schedule: &str, ts_secs: i64) -> bool {
                 && match_cron_field(fields[4], dt.weekday().num_days_from_sunday(), 0, 6, true)
         }
     }
+}
+
+/// Evaluate whether a cron expression matches the given Unix timestamp in the specified timezone.
+pub fn cron_matches_timestamp_tz(schedule: &str, ts_secs: i64, timezone: &str) -> Result<bool> {
+    let offset = parse_cron_timezone(timezone)?;
+    Ok(cron_matches_timestamp_in_offset(schedule, ts_secs, offset))
+}
+
+/// Evaluate whether a cron expression matches the given UTC Unix timestamp (in seconds).
+/// Supports standard 5-field expressions (`*`, `*/n`, `a-b`, `a,b`) plus `@hourly`, `@daily`,
+/// `@midnight`, `@weekly`, `@monthly`, and `@every <N>(s|m|h)`.
+pub fn cron_matches_timestamp(schedule: &str, ts_secs: i64) -> bool {
+    cron_matches_timestamp_in_offset(schedule, ts_secs, FixedOffset::east_opt(0).unwrap())
 }
 
 impl PlatformService {
@@ -252,6 +361,7 @@ impl PlatformService {
             .filter(|s| !s.is_empty())
             .unwrap_or("UTC")
             .to_string();
+        parse_cron_timezone(&timezone)?;
         let job = CronJob {
             id: format!("cron_{}", &Uuid::new_v4().simple().to_string()[..12]),
             name: name.to_string(),
@@ -341,6 +451,7 @@ impl PlatformService {
         if let Some(tz) = opts.timezone {
             let trimmed = tz.trim();
             if !trimmed.is_empty() {
+                parse_cron_timezone(trimmed)?;
                 job.timezone = trimmed.to_string();
             }
         }
@@ -549,10 +660,12 @@ impl PlatformService {
                     .map(|last| (now_ms - last) >= interval_secs * 1000)
                     .unwrap_or(true)
             } else {
-                cron_matches_timestamp(&job.schedule, now_secs)
+                let offset = parse_cron_timezone(&job.timezone)
+                    .unwrap_or_else(|_| FixedOffset::east_opt(0).unwrap());
+                cron_matches_timestamp_in_offset(&job.schedule, now_secs, offset)
                     && job
                         .last_run_at
-                        .map(|last| (last / 1000) / 60 < current_min)
+                        .map(|last| (last / 1000).div_euclid(60) < current_min)
                         .unwrap_or(true)
             };
             if due {

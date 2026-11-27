@@ -15,7 +15,7 @@ mod settings;
 mod tokens;
 
 pub use ai::{AiProxyResponse, AiProxyResult, AiProxyStreamResponse};
-pub use cron::cron_matches_timestamp;
+pub use cron::{cron_matches_timestamp, cron_matches_timestamp_tz};
 pub use logs::LogSubscription;
 pub(crate) use projects::normalize_host;
 pub use projects::CreateDeploymentInput;
@@ -223,10 +223,12 @@ impl PlatformService {
     pub async fn new(config: Config, deps: PlatformDeps) -> Result<Self> {
         let crypto = Crypto::from_master_key(&config.master_key);
         let http_concurrency = Arc::new(Semaphore::new(config.max_concurrency));
-        let admin_concurrency = Arc::new(Semaphore::new((config.max_concurrency / 2).clamp(16, 64)));
+        let admin_concurrency =
+            Arc::new(Semaphore::new((config.max_concurrency / 2).clamp(16, 64)));
         let ai_http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(16)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FerroError::Internal(anyhow::anyhow!("failed to build AI client: {e}")))?;
         let search: Arc<dyn SearchStore> =
@@ -317,12 +319,14 @@ impl PlatformService {
                 routes: RwLock::new(std::collections::HashMap::new()),
                 ai_cache: RwLock::new(std::collections::HashMap::new()),
                 bucket_cache_control: std::sync::RwLock::new(std::collections::HashMap::new()),
+                project_max_concurrency: std::sync::RwLock::new(std::collections::HashMap::new()),
                 db_meta: TtlCache::new(Duration::from_secs(5), 1024),
                 db_row_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
             },
         };
         let svc = Self(Arc::new(inner));
         wasmtime_rt.bind_service(svc.clone());
+        svc.refresh_project_limits().await?;
         svc.refresh_routes().await?;
         Ok(svc)
     }
@@ -346,7 +350,10 @@ impl PlatformService {
         if effective_rpm == 0 {
             return Ok(());
         }
-        let (allowed, _, reset_secs) = self.limits.rate_limiter.check_and_record(rl_key, effective_rpm);
+        let (allowed, _, reset_secs) = self
+            .limits
+            .rate_limiter
+            .check_and_record(rl_key, effective_rpm);
         if !allowed {
             self.metrics
                 .rate_limited_total
@@ -408,11 +415,61 @@ impl PlatformService {
     }
 
     pub fn try_acquire_admin_permit(&self) -> Option<OwnedSemaphorePermit> {
-        self.limits.admin_concurrency.clone().try_acquire_owned().ok()
+        self.limits
+            .admin_concurrency
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+
+    pub(crate) async fn refresh_project_limits(&self) -> Result<()> {
+        let projects = self.projects.list_projects().await?;
+        let mut map = HashMap::with_capacity(projects.len());
+        for p in projects {
+            map.insert(p.id, p.max_concurrency.clamp(1, 1024) as usize);
+        }
+        let mut guard = self
+            .caches
+            .project_max_concurrency
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = map;
+        Ok(())
+    }
+
+    pub(crate) fn set_project_max_concurrency_cache(&self, project_id: &str, max_concurrency: i64) {
+        let cap = max_concurrency.clamp(1, 1024) as usize;
+        let mut guard = self
+            .caches
+            .project_max_concurrency
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(project_id.to_string(), cap);
+    }
+
+    pub(crate) fn remove_project_max_concurrency_cache(&self, project_id: &str) {
+        let mut guard = self
+            .caches
+            .project_max_concurrency
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(project_id);
+        self.limits.app_concurrency.remove(project_id);
     }
 
     pub(crate) fn try_acquire_app_permit(&self, project_id: &str) -> Option<OwnedSemaphorePermit> {
-        let cap = (self.config.max_concurrency / 2).max(4);
+        let cap = {
+            let guard = self
+                .caches
+                .project_max_concurrency
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(project_id)
+                .copied()
+                .unwrap_or_else(|| (self.config.max_concurrency / 2).max(4))
+                .max(1)
+        };
         let sem = self.limits.app_concurrency.get_or_init(project_id, cap);
         sem.try_acquire_owned().ok()
     }
@@ -456,7 +513,11 @@ impl PlatformService {
     }
 
     pub fn try_acquire_http_permit(&self) -> Option<OwnedSemaphorePermit> {
-        self.limits.http_concurrency.clone().try_acquire_owned().ok()
+        self.limits
+            .http_concurrency
+            .clone()
+            .try_acquire_owned()
+            .ok()
     }
 
     pub fn emit_log(&self, entry: LogEntry) {
@@ -690,12 +751,79 @@ impl PlatformService {
         caller: &Caller,
         backup_dir: &Path,
     ) -> Result<Vec<String>> {
+        self.restore_snapshot_with_opts(caller, backup_dir, false)
+            .await
+    }
+
+    pub async fn restore_snapshot_with_opts(
+        &self,
+        caller: &Caller,
+        backup_dir: &Path,
+        restart: bool,
+    ) -> Result<Vec<String>> {
         Self::require_admin(caller)?;
+        ensure_no_symlinks_in_backup(backup_dir).await?;
+
         let src_core = backup_dir.join("core.db");
-        if !src_core.exists() {
+        let core_meta = tokio::fs::symlink_metadata(&src_core).await.map_err(|_| {
+            FerroError::InvalidArgument("backup directory does not contain core.db".into())
+        })?;
+        if core_meta.file_type().is_symlink() || !core_meta.is_file() {
             return Err(FerroError::InvalidArgument(
-                "backup directory does not contain core.db".into(),
+                "backup core.db must be a regular file".into(),
             ));
+        }
+
+        let src_dbs = backup_dir.join("dbs");
+        let mut staged_user_dbs: Vec<(std::path::PathBuf, String)> = Vec::new();
+        if let Ok(dbs_meta) = tokio::fs::symlink_metadata(&src_dbs).await {
+            if dbs_meta.file_type().is_symlink() {
+                return Err(FerroError::InvalidArgument(
+                    "refusing to restore symlinked dbs directory".into(),
+                ));
+            }
+            if dbs_meta.is_dir() {
+                let mut rd = tokio::fs::read_dir(&src_dbs)
+                    .await
+                    .map_err(|e| FerroError::Internal(anyhow::anyhow!("read backup dbs: {e}")))?;
+                while let Some(entry) = rd
+                    .next_entry()
+                    .await
+                    .map_err(|e| FerroError::Internal(anyhow::anyhow!("iter backup dbs: {e}")))?
+                {
+                    let src = entry.path();
+                    let entry_meta = tokio::fs::symlink_metadata(&src).await.map_err(|e| {
+                        FerroError::Internal(anyhow::anyhow!("stat backup db entry: {e}"))
+                    })?;
+                    if entry_meta.file_type().is_symlink() {
+                        return Err(FerroError::InvalidArgument(
+                            "refusing to restore symlinked user db file".into(),
+                        ));
+                    }
+                    if !entry_meta.is_file() {
+                        continue;
+                    }
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname.ends_with(".db") {
+                        let stripped = fname
+                            .rsplit_once("__")
+                            .map(|(_, rest)| rest)
+                            .unwrap_or(&fname)
+                            .to_string();
+                        let stem = stripped.strip_suffix(".db").unwrap_or("");
+                        if stem.is_empty()
+                            || !stem
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            return Err(FerroError::InvalidArgument(format!(
+                                "invalid user db backup filename '{fname}'"
+                            )));
+                        }
+                        staged_user_dbs.push((src, stripped));
+                    }
+                }
+            }
         }
 
         let _ = self.flush_and_checkpoint().await;
@@ -708,6 +836,29 @@ impl PlatformService {
             warn!(error = %e, "pre-restore safety snapshot failed");
         }
 
+        // Purge any in-memory ephemeral KV entries before overwriting kv.db on disk.
+        if tokio::fs::symlink_metadata(backup_dir.join("kv.db"))
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            if let Ok(existing_ns) = self.registry.list_kv_namespaces().await {
+                for ns in existing_ns {
+                    let _ = self.kv.delete_namespace(&ns.name).await;
+                }
+                let _ = self.kv.checkpoint().await;
+            }
+        }
+
+        let pending_dir = self.config.data_dir.join(".pending_restore");
+        if restart {
+            if pending_dir.exists() {
+                let _ = tokio::fs::remove_dir_all(&pending_dir).await;
+            }
+            tokio::fs::create_dir_all(&pending_dir).await.map_err(|e| {
+                FerroError::Internal(anyhow::anyhow!("create .pending_restore dir: {e}"))
+            })?;
+        }
+
         let mut restored = Vec::new();
         for (name, dest) in [
             ("core.db", self.config.core_db_path()),
@@ -716,35 +867,93 @@ impl PlatformService {
             ("search.db", self.config.search_db_path()),
         ] {
             let src = backup_dir.join(name);
-            if src.exists() {
-                copy_restore_db_file(&src, &dest).await?;
-                restored.push(name.to_string());
+            if let Ok(meta) = tokio::fs::symlink_metadata(&src).await {
+                if meta.file_type().is_symlink() {
+                    return Err(FerroError::InvalidArgument(format!(
+                        "refusing to restore symlink '{name}'"
+                    )));
+                }
+                if meta.is_file() {
+                    copy_restore_db_file(&src, &dest).await?;
+                    if restart {
+                        copy_restore_db_file(&src, &pending_dir.join(name)).await?;
+                    }
+                    restored.push(name.to_string());
+                }
             }
         }
 
-        let src_dbs = backup_dir.join("dbs");
-        if src_dbs.is_dir() {
+        if !staged_user_dbs.is_empty() {
             let dest_dbs = self.config.user_dbs_dir();
             tokio::fs::create_dir_all(&dest_dbs)
                 .await
                 .map_err(|e| FerroError::Internal(anyhow::anyhow!("create dbs dir: {e}")))?;
-            let mut rd = tokio::fs::read_dir(&src_dbs)
-                .await
-                .map_err(|e| FerroError::Internal(anyhow::anyhow!("read backup dbs: {e}")))?;
-            while let Some(entry) = rd
-                .next_entry()
-                .await
-                .map_err(|e| FerroError::Internal(anyhow::anyhow!("iter backup dbs: {e}")))?
-            {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if fname.ends_with(".db") {
-                    let src = entry.path();
-                    let dest = dest_dbs.join(&fname);
-                    copy_restore_db_file(&src, &dest).await?;
-                    restored.push(format!("dbs/{fname}"));
+            if restart {
+                tokio::fs::create_dir_all(pending_dir.join("dbs"))
+                    .await
+                    .map_err(|e| {
+                        FerroError::Internal(anyhow::anyhow!("create pending dbs dir: {e}"))
+                    })?;
+            }
+            for (src, stripped) in staged_user_dbs {
+                let dest = dest_dbs.join(&stripped);
+                copy_restore_db_file(&src, &dest).await?;
+                if restart {
+                    copy_restore_db_file(&src, &pending_dir.join("dbs").join(&stripped)).await?;
                 }
+                restored.push(format!("dbs/{stripped}"));
             }
         }
+
+        // Refresh and invalidate in-memory caches so in-process reads reflect restored state.
+        let reloaded_overrides = match self.registry.get_platform_setting("runtime").await {
+            Ok(Some(raw)) => serde_json::from_str::<PlatformSettingsOverrides>(&raw)
+                .unwrap_or_else(|_| PlatformSettingsOverrides::default()),
+            _ => PlatformSettingsOverrides::default(),
+        };
+        {
+            let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            *guard = reloaded_overrides;
+        }
+        let has_secret = self
+            .registry
+            .get_platform_setting("alert_webhook_secret")
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        self.has_alert_webhook_secret
+            .store(has_secret, Ordering::Relaxed);
+
+        let _ = self.refresh_project_limits().await;
+        let _ = self.refresh_routes().await;
+        self.limits.app_concurrency.clear();
+        self.limits.db_concurrency.clear();
+        self.limits.search_concurrency.clear();
+        self.limits.queue_concurrency.clear();
+        self.invalidate_db_meta_cache();
+        {
+            let mut row_counts = self
+                .caches
+                .db_row_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            row_counts.clear();
+        }
+        {
+            let mut bkt_cc = self
+                .caches
+                .bucket_cache_control
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            bkt_cc.clear();
+        }
+        {
+            let mut ai_cache = self.caches.ai_cache.write().await;
+            ai_cache.clear();
+        }
+        let _ = self.kv.cleanup_expired_batch(10_000).await;
+        self.notify_tls_reload();
 
         self.audit(
             None,
@@ -753,6 +962,7 @@ impl PlatformService {
             serde_json::json!({
                 "backup_dir": backup_dir.display().to_string(),
                 "restored_files": restored,
+                "restart": restart,
             }),
         );
         Ok(restored)
@@ -853,6 +1063,239 @@ impl PlatformService {
             ))),
         }
     }
+    pub(super) async fn validate_outbound_request_url(
+        &self,
+        raw_url: &str,
+    ) -> Result<(reqwest::Url, Option<(String, std::net::SocketAddr)>)> {
+        let parsed: reqwest::Url = raw_url
+            .parse()
+            .map_err(|e| FerroError::InvalidArgument(format!("invalid outbound URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(FerroError::InvalidArgument(
+                "outbound URL must use http:// or https://".into(),
+            ));
+        }
+        let host_str = parsed
+            .host_str()
+            .ok_or_else(|| FerroError::InvalidArgument("outbound URL missing host".into()))?;
+        let bare_host = host_str
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_str);
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let allow_private = self.effective_wasm_allow_private_outbound();
+        let blocked_local_upstream = self.config.local_api.as_ref().map(|c| c.upstream);
+
+        if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+            if is_cloud_metadata_ip(ip) {
+                return Err(FerroError::Forbidden(
+                    "outbound requests to cloud metadata endpoints are prohibited".into(),
+                ));
+            }
+            if let Some(blocked) = blocked_local_upstream {
+                if port == blocked.port()
+                    && canonical_outbound_ip(ip) == canonical_outbound_ip(blocked.ip())
+                {
+                    return Err(FerroError::Forbidden(
+                        "outbound requests to local_api upstream are prohibited".into(),
+                    ));
+                }
+            }
+            if !allow_private && is_prohibited_outbound_ip(ip) {
+                return Err(FerroError::Forbidden(format!(
+                    "outbound destination IP '{ip}' is prohibited"
+                )));
+            }
+            return Ok((parsed, None));
+        }
+
+        let host_lower = bare_host.trim_end_matches('.').to_ascii_lowercase();
+        if !allow_private
+            && (host_lower == "localhost"
+                || host_lower.ends_with(".localhost")
+                || host_lower.ends_with(".internal")
+                || host_lower.ends_with(".local"))
+        {
+            return Err(FerroError::Forbidden(format!(
+                "outbound host '{bare_host}' is prohibited"
+            )));
+        }
+
+        let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((bare_host, port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(e)) => {
+                return Err(FerroError::Internal(anyhow::anyhow!(
+                    "DNS lookup failed for '{bare_host}': {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(FerroError::Internal(anyhow::anyhow!(
+                    "DNS lookup timed out for '{bare_host}'"
+                )));
+            }
+        };
+        if addrs.is_empty() {
+            return Err(FerroError::Internal(anyhow::anyhow!(
+                "DNS lookup returned no addresses for '{bare_host}'"
+            )));
+        }
+        for addr in &addrs {
+            if is_cloud_metadata_ip(addr.ip()) {
+                return Err(FerroError::Forbidden(
+                    "outbound requests to cloud metadata endpoints are prohibited".into(),
+                ));
+            }
+            if let Some(blocked) = blocked_local_upstream {
+                if addr.port() == blocked.port()
+                    && canonical_outbound_ip(addr.ip()) == canonical_outbound_ip(blocked.ip())
+                {
+                    return Err(FerroError::Forbidden(
+                        "outbound requests to local_api upstream are prohibited".into(),
+                    ));
+                }
+            }
+            if !allow_private && is_prohibited_outbound_ip(addr.ip()) {
+                return Err(FerroError::Forbidden(format!(
+                    "outbound destination IP '{}' for host '{bare_host}' is prohibited",
+                    addr.ip()
+                )));
+            }
+        }
+        let pinned = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .copied()
+            .unwrap_or(addrs[0]);
+        Ok((parsed, Some((bare_host.to_string(), pinned))))
+    }
+}
+
+pub(super) fn canonical_outbound_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return std::net::IpAddr::V4(v4);
+            }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+            {
+                let b6 = segs[6].to_be_bytes();
+                let b7 = segs[7].to_be_bytes();
+                return std::net::IpAddr::V4(std::net::Ipv4Addr::new(b6[0], b6[1], b7[0], b7[1]));
+            }
+            std::net::IpAddr::V6(v6)
+        }
+        v4 @ std::net::IpAddr::V4(_) => v4,
+    }
+}
+
+pub(super) fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
+    match canonical_outbound_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            v4.octets() == [169, 254, 169, 254] || v4.octets() == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(v6) => {
+            // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
+            v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
+pub(super) fn is_prohibited_outbound_ip(ip: std::net::IpAddr) -> bool {
+    if is_cloud_metadata_ip(ip) {
+        return true;
+    }
+    match canonical_outbound_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_net = octets[0] == 0;
+            let is_benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
+            let is_reserved = octets[0] >= 240;
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_this_net
+                || is_benchmark
+                || is_reserved
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_ietf_bm = segs[0] == 0x2001 && (segs[1] & 0xfffe) == 0x0002;
+            let is_discard = segs[0] == 0x0100 && segs[1..4] == [0, 0, 0];
+            let is_ipv4_compat =
+                segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified();
+            let is_siit = segs[..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_unique_local
+                || is_site_local
+                || is_documentation
+                || is_6to4
+                || is_teredo
+                || is_ietf_bm
+                || is_discard
+                || is_ipv4_compat
+                || is_siit
+        }
+    }
+}
+
+async fn ensure_no_symlinks_in_backup(backup_dir: &Path) -> Result<()> {
+    let root_meta = tokio::fs::symlink_metadata(backup_dir)
+        .await
+        .map_err(|_| FerroError::InvalidArgument("backup directory does not exist".into()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(FerroError::InvalidArgument(
+            "backup path must be a regular directory (symlinks are prohibited)".into(),
+        ));
+    }
+    let mut stack = vec![backup_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut rd = tokio::fs::read_dir(&dir)
+            .await
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("read backup dir: {e}")))?;
+        while let Some(entry) = rd
+            .next_entry()
+            .await
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("iter backup dir: {e}")))?
+        {
+            let path = entry.path();
+            let meta = tokio::fs::symlink_metadata(&path)
+                .await
+                .map_err(|e| FerroError::Internal(anyhow::anyhow!("stat backup entry: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(FerroError::InvalidArgument(format!(
+                    "backup directory contains prohibited symlink '{}'",
+                    entry.file_name().to_string_lossy()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_resource_group(group: Option<&str>) -> Result<Option<&str>> {
@@ -870,6 +1313,14 @@ fn normalize_resource_group(group: Option<&str>) -> Result<Option<&str>> {
 
 async fn copy_restore_db_file(src: &Path, dest: &Path) -> Result<()> {
     for suffix in ["-wal", "-log", "-shm"] {
+        let src_sidecar = std::path::PathBuf::from(format!("{}{}", src.display(), suffix));
+        if let Ok(meta) = tokio::fs::symlink_metadata(&src_sidecar).await {
+            if meta.file_type().is_symlink() {
+                return Err(FerroError::InvalidArgument(
+                    "refusing to restore symlinked database sidecar".into(),
+                ));
+            }
+        }
         let dest_sidecar = std::path::PathBuf::from(format!("{}{}", dest.display(), suffix));
         if dest_sidecar.exists() {
             let _ = tokio::fs::remove_file(&dest_sidecar).await;

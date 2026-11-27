@@ -21,8 +21,8 @@ use crate::core::service::{PlatformService, DEFAULT_ROUTE_IP_RPM};
 use crate::gateway::{
     blob_api::{self, etag_matches},
     guard::{
-        access_log_middleware, client_ip_from_headers, panel_domain_guard_middleware,
-        verify_basic_auth,
+        access_log_middleware, client_ip_from_headers, is_auth_locked_out,
+        panel_domain_guard_middleware, record_auth_failure, verify_basic_auth,
     },
     local_api::{
         forward_dynamic_upstream, has_unsafe_path_segments, strip_hop_headers, LocalApiProxy,
@@ -50,10 +50,19 @@ pub fn build_router(svc: PlatformService) -> Router {
     let mcp_routes = Router::new()
         .route("/_mcp", post(web::mcp::mcp_http_handler))
         .route("/mcp", post(web::mcp::mcp_http_handler))
-        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024));
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            svc.clone(),
+            web::mcp::mcp_auth_middleware,
+        ));
+
+    let api_routes = web::api::router().route_layer(middleware::from_fn_with_state(
+        svc.clone(),
+        web::api::api_auth_middleware,
+    ));
 
     let panel_routes = Router::new()
-        .nest("/_api/v1", web::api::router())
+        .nest("/_api/v1", api_routes)
         .merge(mcp_routes)
         .route("/_panel", get(web::admin_index))
         .route("/_panel/", get(web::admin_index))
@@ -75,7 +84,11 @@ pub fn build_router(svc: PlatformService) -> Router {
             "/_realtime/{channel}/publish",
             post(web::api::realtime_publish),
         )
-        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024));
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            svc.clone(),
+            web::api::ai_realtime_auth_middleware,
+        ));
 
     Router::new()
         .route(
@@ -125,35 +138,20 @@ async fn host_route_handler(
         return (StatusCode::NOT_FOUND, "route not found").into_response();
     };
 
-    // 1. Optional Preview / Site HTTP Basic Authentication gate
-    if let (Some(expected_user), Some(expected_hash)) = (
-        route.basic_auth_user.as_deref(),
-        route.basic_auth_pass_hash.as_deref(),
-    ) {
-        if !verify_basic_auth(req.headers(), expected_user, expected_hash) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Basic realm=\"ferropod\"")],
-                "authentication required",
-            )
-                .into_response();
-        }
-    }
-
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    let client_ip =
+        client_ip_from_headers(req.headers(), peer_ip, svc.effective_trust_proxy_headers());
 
-    // 2. Per-route sliding-window rate limiting (fallback to DEFAULT_ROUTE_IP_RPM)
+    // 1. Per-route sliding-window rate limiting (enforced BEFORE Basic Auth)
     let effective_route_rpm = route
         .rate_limit_rpm
         .filter(|r| *r > 0)
         .unwrap_or(DEFAULT_ROUTE_IP_RPM);
     let rate_info = if effective_route_rpm > 0 {
-        let ip =
-            client_ip_from_headers(req.headers(), peer_ip, svc.effective_trust_proxy_headers());
-        let rl_key = format!("route:{}:{ip}", route.host);
+        let rl_key = format!("route:{}:{client_ip}", route.host);
         let (allowed, remaining, reset_secs) = svc
             .rate_limiter()
             .check_and_record(&rl_key, effective_route_rpm);
@@ -176,6 +174,37 @@ async fn host_route_handler(
     } else {
         None
     };
+
+    // 2. Optional Preview / Site HTTP Basic Authentication gate with auth_fail lockout
+    if let (Some(expected_user), Some(expected_hash)) = (
+        route.basic_auth_user.as_deref(),
+        route.basic_auth_pass_hash.as_deref(),
+    ) {
+        if let Some(retry_after) = is_auth_locked_out(&svc, &client_ip) {
+            svc.metrics()
+                .rate_limited_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", retry_after.to_string())],
+                "too many failed authentication attempts, please retry later",
+            )
+                .into_response();
+            attach_rate_limit_headers(&mut resp, rate_info);
+            return resp;
+        }
+        if !verify_basic_auth(req.headers(), expected_user, expected_hash) {
+            record_auth_failure(&svc, &client_ip);
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"ferropod\"")],
+                "authentication required",
+            )
+                .into_response();
+            attach_rate_limit_headers(&mut resp, rate_info);
+            return resp;
+        }
+    }
 
     let Some(active_dep) = route.active_deployment else {
         return (
@@ -205,7 +234,8 @@ async fn host_route_handler(
                     .into_response();
             };
             let mut resp =
-                forward_dynamic_upstream(upstream, svc.config().max_blob_upload_bytes, req).await;
+                forward_dynamic_upstream(&svc, upstream, svc.config().max_blob_upload_bytes, req)
+                    .await;
             attach_rate_limit_headers(&mut resp, rate_info);
             return resp;
         }
@@ -478,45 +508,44 @@ async fn try_serve_static(
     let meta = found?;
     let cache_control = svc.static_bucket_cache_control(bucket).await;
     let etag = format!("\"{}\"", meta.sha256);
+    let safe_ct = HeaderValue::from_str(meta.content_type.trim())
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
     {
         if etag_matches(inm, &etag) {
-            let builder = attach_cache_control(
-                Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, etag),
-                cache_control.as_deref(),
-            );
-            return Some(builder.body(Body::empty()).unwrap());
+            let mut builder = Response::builder().status(StatusCode::NOT_MODIFIED);
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                builder = builder.header(header::ETAG, hv);
+            }
+            builder = attach_cache_control(builder, cache_control.as_deref());
+            return builder.body(Body::empty()).ok();
         }
     }
 
     if is_head {
-        let builder = attach_cache_control(
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, meta.content_type)
-                .header(header::CONTENT_LENGTH, meta.size.to_string())
-                .header(header::ETAG, etag)
-                .header(header::ACCEPT_RANGES, "bytes"),
-            cache_control.as_deref(),
-        );
-        return Some(builder.body(Body::empty()).unwrap());
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, safe_ct)
+            .header(header::CONTENT_LENGTH, meta.size.to_string())
+            .header(header::ACCEPT_RANGES, "bytes");
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            builder = builder.header(header::ETAG, hv);
+        }
+        builder = attach_cache_control(builder, cache_control.as_deref());
+        return builder.body(Body::empty()).ok();
     }
 
     let range = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         Some(raw) => match blob_api::parse_byte_range(raw, meta.size) {
             Some(r) => Some(r),
             None => {
-                return Some(
-                    Response::builder()
-                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                        .header(header::CONTENT_RANGE, format!("bytes */{}", meta.size))
-                        .body(Body::empty())
-                        .unwrap(),
-                );
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", meta.size))
+                    .body(Body::empty())
+                    .ok();
             }
         },
         None => None,
@@ -526,19 +555,21 @@ async fn try_serve_static(
         return None;
     };
 
-    let mut builder = attach_cache_control(
-        Response::builder()
-            .status(if span.is_some() {
-                StatusCode::PARTIAL_CONTENT
-            } else {
-                StatusCode::OK
-            })
-            .header(header::CONTENT_TYPE, meta.content_type)
-            .header(header::CONTENT_LENGTH, len.to_string())
-            .header(header::ETAG, etag)
-            .header(header::ACCEPT_RANGES, "bytes"),
-        cache_control.as_deref(),
-    );
+    let safe_stream_ct = HeaderValue::from_str(meta.content_type.trim())
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let mut builder = Response::builder()
+        .status(if span.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(header::CONTENT_TYPE, safe_stream_ct)
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::ACCEPT_RANGES, "bytes");
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        builder = builder.header(header::ETAG, hv);
+    }
+    builder = attach_cache_control(builder, cache_control.as_deref());
 
     if let Some((start, end)) = span {
         builder = builder.header(
@@ -547,5 +578,5 @@ async fn try_serve_static(
         );
     }
 
-    Some(builder.body(Body::from_stream(stream)).unwrap())
+    builder.body(Body::from_stream(stream)).ok()
 }

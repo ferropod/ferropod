@@ -8,7 +8,7 @@ use chrono::Utc;
 use tracing::info;
 use turso::{transaction::TransactionBehavior, Database, Value as TursoValue};
 
-use crate::core::model::{KvKeyMeta, KvValue, Result, DEFAULT_KV_TTL_SECS};
+use crate::core::model::{FerroError, KvKeyMeta, KvValue, Result};
 use crate::core::traits::KvStore;
 use crate::storage::core_store::{escape_like, opt_i64, opt_text, opt_text_param};
 use crate::storage::tx::{
@@ -30,6 +30,7 @@ CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_entries (expires_at);
 
 /// Rows copied per transaction when migrating legacy `core.db` KV entries.
 const LEGACY_MIGRATION_BATCH: i64 = 500;
+const MAX_EPHEMERAL_KV_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct EphemeralEntry {
@@ -39,6 +40,38 @@ pub(crate) struct EphemeralEntry {
     pub(crate) updated_at: i64,
 }
 
+fn ephemeral_entry_bytes(key: &(String, String), entry: &EphemeralEntry) -> usize {
+    64usize
+        .saturating_add(key.0.len())
+        .saturating_add(key.1.len())
+        .saturating_add(entry.value.len())
+        .saturating_add(entry.metadata.as_ref().map_or(0, String::len))
+}
+
+#[derive(Default)]
+struct EphemeralKvState {
+    entries: HashMap<(String, String), EphemeralEntry>,
+    total_bytes: usize,
+}
+
+impl EphemeralKvState {
+    fn remove_entry(&mut self, key: &(String, String)) {
+        if let Some(prev) = self.entries.remove(key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(ephemeral_entry_bytes(key, &prev));
+        }
+    }
+
+    fn recompute_bytes(&mut self) {
+        self.total_bytes = self
+            .entries
+            .iter()
+            .map(|(k, v)| ephemeral_entry_bytes(k, v))
+            .fold(0usize, usize::saturating_add);
+    }
+}
+
 /// Dedicated Turso store for user KV data (`kv.db`), isolated from control-plane metadata in
 /// `core.db` so high-frequency user writes never contend with routing/token/deployment writes.
 /// Namespace ownership (`kv_namespaces`) stays in `core.db` via `RegistryStore`.
@@ -46,7 +79,7 @@ pub(crate) struct EphemeralEntry {
 pub struct TursoKvStore {
     db: Database,
     db_path: PathBuf,
-    ephemeral_kv: Arc<tokio::sync::RwLock<HashMap<(String, String), EphemeralEntry>>>,
+    ephemeral_kv: Arc<tokio::sync::RwLock<EphemeralKvState>>,
     max_ephemeral_entries: usize,
 }
 
@@ -55,19 +88,10 @@ impl TursoKvStore {
         let db = open_turso_db(path).await?;
         let conn = connect_db(&db)?;
         conn.execute_batch(KV_SCHEMA).await.map_err(map_turso_err)?;
-        let default_exp = Utc::now()
-            .timestamp()
-            .saturating_add(DEFAULT_KV_TTL_SECS as i64);
-        let _ = conn
-            .execute(
-                "UPDATE kv_entries SET expires_at = ?1 WHERE expires_at IS NULL",
-                [default_exp],
-            )
-            .await;
         Ok(Self {
             db,
             db_path: path.to_path_buf(),
-            ephemeral_kv: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            ephemeral_kv: Arc::new(tokio::sync::RwLock::new(EphemeralKvState::default())),
             max_ephemeral_entries: max_ephemeral_entries.max(64),
         })
     }
@@ -104,16 +128,7 @@ impl TursoKvStore {
             while let Some(row) = rows.next().await.map_err(map_turso_err)? {
                 let mut vals = Vec::with_capacity(6);
                 for i in 0..6 {
-                    let v = row.get_value(i).map_err(map_turso_err)?;
-                    if i == 4 && matches!(v, TursoValue::Null) {
-                        vals.push(TursoValue::Integer(
-                            Utc::now()
-                                .timestamp()
-                                .saturating_add(DEFAULT_KV_TTL_SECS as i64),
-                        ));
-                    } else {
-                        vals.push(v);
-                    }
+                    vals.push(row.get_value(i).map_err(map_turso_err)?);
                 }
                 batch.push(vals);
             }
@@ -191,8 +206,8 @@ impl KvStore for TursoKvStore {
     async fn get(&self, ns: &str, key: &str) -> Result<Option<KvValue>> {
         let now = Utc::now().timestamp();
         {
-            let map = self.ephemeral_kv.read().await;
-            if let Some(entry) = map.get(&(ns.to_string(), key.to_string())) {
+            let state = self.ephemeral_kv.read().await;
+            if let Some(entry) = state.entries.get(&(ns.to_string(), key.to_string())) {
                 if entry.expires_at.map(|e| e > now).unwrap_or(true) {
                     return Ok(Some(KvValue {
                         value: entry.value.clone(),
@@ -235,40 +250,56 @@ impl KvStore for TursoKvStore {
         ephemeral: bool,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        let ttl = ttl_secs.unwrap_or(DEFAULT_KV_TTL_SECS);
-        let expires_at = Some(now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
+        let expires_at =
+            ttl_secs.map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
 
         if ephemeral {
-            let mut map = self.ephemeral_kv.write().await;
             let k = (ns.to_string(), key.to_string());
-            if !map.contains_key(&k) && map.len() >= self.max_ephemeral_entries {
-                map.retain(|_, v| v.expires_at.map(|e| e > now).unwrap_or(true));
-                if map.len() >= self.max_ephemeral_entries {
-                    if let Some(oldest_key) = map
+            let new_entry = EphemeralEntry {
+                value: val.to_vec(),
+                metadata,
+                expires_at,
+                updated_at: now,
+            };
+            let entry_bytes = ephemeral_entry_bytes(&k, &new_entry);
+            if entry_bytes > MAX_EPHEMERAL_KV_BYTES {
+                return Err(FerroError::InvalidArgument(
+                    "ephemeral kv entry exceeds 32 MiB memory limit".into(),
+                ));
+            }
+            let mut state = self.ephemeral_kv.write().await;
+            state.remove_entry(&k);
+            if state.entries.len() >= self.max_ephemeral_entries
+                || state.total_bytes.saturating_add(entry_bytes) > MAX_EPHEMERAL_KV_BYTES
+            {
+                state
+                    .entries
+                    .retain(|_, v| v.expires_at.map(|e| e > now).unwrap_or(true));
+                state.recompute_bytes();
+                while !state.entries.is_empty()
+                    && (state.entries.len() >= self.max_ephemeral_entries
+                        || state.total_bytes.saturating_add(entry_bytes) > MAX_EPHEMERAL_KV_BYTES)
+                {
+                    let Some(oldest_key) = state
+                        .entries
                         .iter()
                         .min_by_key(|(_, v)| v.updated_at)
-                        .map(|(k, _)| k.clone())
-                    {
-                        map.remove(&oldest_key);
-                    }
+                        .map(|(ek, _)| ek.clone())
+                    else {
+                        break;
+                    };
+                    state.remove_entry(&oldest_key);
                 }
             }
-            map.insert(
-                k,
-                EphemeralEntry {
-                    value: val.to_vec(),
-                    metadata,
-                    expires_at,
-                    updated_at: now,
-                },
-            );
+            state.total_bytes = state.total_bytes.saturating_add(entry_bytes);
+            state.entries.insert(k, new_entry);
             return Ok(());
         }
 
         // Remove any matching ephemeral key so persistent writes are never shadowed.
         {
-            let mut map = self.ephemeral_kv.write().await;
-            map.remove(&(ns.to_string(), key.to_string()));
+            let mut state = self.ephemeral_kv.write().await;
+            state.remove_entry(&(ns.to_string(), key.to_string()));
         }
 
         let ns_s = ns.to_string();
@@ -316,16 +347,16 @@ impl KvStore for TursoKvStore {
     ) -> Result<bool> {
         let now = Utc::now().timestamp();
         {
-            let map = self.ephemeral_kv.read().await;
-            if let Some(entry) = map.get(&(ns.to_string(), key.to_string())) {
+            let state = self.ephemeral_kv.read().await;
+            if let Some(entry) = state.entries.get(&(ns.to_string(), key.to_string())) {
                 if entry.expires_at.map(|e| e > now).unwrap_or(true) {
                     return Ok(false);
                 }
             }
         }
 
-        let ttl = ttl_secs.unwrap_or(DEFAULT_KV_TTL_SECS);
-        let expires_at = Some(now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
+        let expires_at =
+            ttl_secs.map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
         let ns_s = ns.to_string();
         let key_s = key.to_string();
         let val_v = val.to_vec();
@@ -387,8 +418,8 @@ impl KvStore for TursoKvStore {
         .await?;
 
         if inserted {
-            let mut map = self.ephemeral_kv.write().await;
-            map.remove(&(ns.to_string(), key.to_string()));
+            let mut state = self.ephemeral_kv.write().await;
+            state.remove_entry(&(ns.to_string(), key.to_string()));
         }
         Ok(inserted)
     }
@@ -396,12 +427,11 @@ impl KvStore for TursoKvStore {
     async fn incr(&self, ns: &str, key: &str, delta: i64, ttl_secs: Option<u64>) -> Result<i64> {
         let now = Utc::now().timestamp();
         let expires_at = ttl_secs.map(|t| now.saturating_add(i64::try_from(t).unwrap_or(i64::MAX)));
-        let fallback_expires_at = now.saturating_add(DEFAULT_KV_TTL_SECS as i64);
 
         // Remove any matching ephemeral key so persistent writes are never shadowed.
         {
-            let mut map = self.ephemeral_kv.write().await;
-            map.remove(&(ns.to_string(), key.to_string()));
+            let mut state = self.ephemeral_kv.write().await;
+            state.remove_entry(&(ns.to_string(), key.to_string()));
         }
 
         let ns_s = ns.to_string();
@@ -445,8 +475,10 @@ impl KvStore for TursoKvStore {
 
                 let next = current.saturating_add(delta);
                 let next_bytes = next.to_string().into_bytes();
+                let exp_param = expires_at
+                    .map(TursoValue::Integer)
+                    .unwrap_or(TursoValue::Null);
                 if reset_expiry {
-                    let eff_exp = expires_at.unwrap_or(fallback_expires_at);
                     tx.execute(
                         "INSERT INTO kv_entries (namespace, key, value, metadata, expires_at, updated_at)
                          VALUES (?1, ?2, ?3, NULL, ?4, ?5)
@@ -459,7 +491,7 @@ impl KvStore for TursoKvStore {
                             TursoValue::Text(ns_s),
                             TursoValue::Text(key_s),
                             TursoValue::Blob(next_bytes),
-                            TursoValue::Integer(eff_exp),
+                            exp_param,
                             TursoValue::Integer(now),
                         ],
                     )
@@ -470,15 +502,14 @@ impl KvStore for TursoKvStore {
                          VALUES (?1, ?2, ?3, NULL, ?4, ?5)
                          ON CONFLICT(namespace, key) DO UPDATE SET
                             value = excluded.value,
-                            expires_at = COALESCE(excluded.expires_at, kv_entries.expires_at, ?6),
+                            expires_at = COALESCE(excluded.expires_at, kv_entries.expires_at),
                             updated_at = excluded.updated_at",
                         vec![
                             TursoValue::Text(ns_s),
                             TursoValue::Text(key_s),
                             TursoValue::Blob(next_bytes),
-                            expires_at.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
+                            exp_param,
                             TursoValue::Integer(now),
-                            TursoValue::Integer(fallback_expires_at),
                         ],
                     )
                     .await?;
@@ -492,8 +523,8 @@ impl KvStore for TursoKvStore {
 
     async fn delete(&self, ns: &str, key: &str) -> Result<()> {
         {
-            let mut map = self.ephemeral_kv.write().await;
-            map.remove(&(ns.to_string(), key.to_string()));
+            let mut state = self.ephemeral_kv.write().await;
+            state.remove_entry(&(ns.to_string(), key.to_string()));
         }
         let ns_s = ns.to_string();
         let key_s = key.to_string();
@@ -516,8 +547,9 @@ impl KvStore for TursoKvStore {
 
     async fn delete_namespace(&self, ns: &str) -> Result<()> {
         {
-            let mut map = self.ephemeral_kv.write().await;
-            map.retain(|(n, _), _| n != ns);
+            let mut state = self.ephemeral_kv.write().await;
+            state.entries.retain(|(n, _), _| n != ns);
+            state.recompute_bytes();
         }
         let ns_s = ns.to_string();
         with_retry(|| {
@@ -613,8 +645,8 @@ impl KvStore for TursoKvStore {
         }
 
         {
-            let map = self.ephemeral_kv.read().await;
-            for ((entry_ns, entry_key), entry) in map.iter() {
+            let state = self.ephemeral_kv.read().await;
+            for ((entry_ns, entry_key), entry) in state.entries.iter() {
                 if entry_ns != ns {
                     continue;
                 }
@@ -673,8 +705,8 @@ impl KvStore for TursoKvStore {
         } else {
             0
         };
-        let map = self.ephemeral_kv.read().await;
-        for ((entry_ns, _), entry) in map.iter() {
+        let state = self.ephemeral_kv.read().await;
+        for ((entry_ns, _), entry) in state.entries.iter() {
             if entry_ns == ns && entry.expires_at.map(|e| e > now).unwrap_or(true) {
                 count = count.saturating_add(1);
             }
@@ -685,8 +717,11 @@ impl KvStore for TursoKvStore {
     async fn cleanup_expired_batch(&self, batch_limit: usize) -> Result<u64> {
         let now = Utc::now().timestamp();
         {
-            let mut map = self.ephemeral_kv.write().await;
-            map.retain(|_, v| v.expires_at.map(|e| e > now).unwrap_or(true));
+            let mut state = self.ephemeral_kv.write().await;
+            state
+                .entries
+                .retain(|_, v| v.expires_at.map(|e| e > now).unwrap_or(true));
+            state.recompute_bytes();
         }
 
         with_retry(|| {

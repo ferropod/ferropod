@@ -72,10 +72,10 @@ impl WorkerRuntime for WasmtimeRuntime {
             .artifact_path
             .as_deref()
             .unwrap_or("worker.cwasm");
-        let (cwasm_rel, _, comp) = self
+        let (cwasm_rel, _, loaded) = self
             .compile_or_store_artifact(&deployment.project_id, raw_rel, artifact)
             .await?;
-        self.insert_cached(deployment.id.clone(), comp, Some(cwasm_rel))
+        self.insert_cached(deployment.id.clone(), loaded, Some(cwasm_rel))
             .await;
         Ok(())
     }
@@ -157,10 +157,13 @@ impl WorkerRuntime for WasmtimeRuntime {
                 FerroError::Internal(anyhow!("iterate artifacts dir '{}': {e}", dir.display()))
             })? {
                 let path = entry.path();
-                let meta = match entry.metadata().await {
+                let meta = match tokio::fs::symlink_metadata(&path).await {
                     Ok(m) => m,
                     Err(_) => continue,
                 };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 if meta.is_dir() {
                     subdirs.push(path.clone());
                     stack.push(path);
@@ -232,18 +235,18 @@ impl WorkerRuntime for WasmtimeRuntime {
         ctx: RequestCtx,
         req: WorkerHttpRequest,
     ) -> Result<WorkerHttpResponse> {
-        let component = self.get_or_load_component(&ctx.deployment).await?;
-        self.invoke_http_component(&component, &ctx, req).await
+        let loaded = self.get_or_load_component(&ctx.deployment).await?;
+        self.invoke_http_component(&loaded, &ctx, req).await
     }
 
     async fn handle_queue(&self, ctx: RequestCtx, jobs: Vec<Job>) -> Result<Vec<JobOutcome>> {
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
-        let component = self.get_or_load_component(&ctx.deployment).await?;
+        let loaded = self.get_or_load_component(&ctx.deployment).await?;
         let instance_pre = self
             .linker
-            .instantiate_pre(&component)
+            .instantiate_pre(&loaded.component)
             .map_err(|e| FerroError::Internal(anyhow!("instantiate_pre failed: {e:#}")))?;
 
         let queue_name = jobs[0].queue.clone();
@@ -320,7 +323,7 @@ impl WorkerRuntime for WasmtimeRuntime {
                 Ok::<_, std::io::Error>(Bytes::from(payload_json))
             })),
         };
-        let resp = self.invoke_http_component(&component, &ctx, req).await?;
+        let resp = self.invoke_http_component(&loaded, &ctx, req).await?;
         let ok = (200..300).contains(&resp.status);
         let outcome = if ok {
             JobOutcome::Ack
@@ -334,10 +337,10 @@ impl WorkerRuntime for WasmtimeRuntime {
     }
 
     async fn handle_cron(&self, ctx: RequestCtx, expr: &str) -> Result<()> {
-        let component = self.get_or_load_component(&ctx.deployment).await?;
+        let loaded = self.get_or_load_component(&ctx.deployment).await?;
         let instance_pre = self
             .linker
-            .instantiate_pre(&component)
+            .instantiate_pre(&loaded.component)
             .map_err(|e| FerroError::Internal(anyhow!("instantiate_pre failed: {e:#}")))?;
 
         let cron_job = ctx.cron_job.clone();
@@ -407,7 +410,7 @@ impl WorkerRuntime for WasmtimeRuntime {
             ],
             body: Box::pin(futures_util::stream::empty()),
         };
-        let resp = self.invoke_http_component(&component, &ctx, req).await?;
+        let resp = self.invoke_http_component(&loaded, &ctx, req).await?;
         if (200..300).contains(&resp.status) {
             Ok(())
         } else {

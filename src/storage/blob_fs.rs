@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -17,6 +19,7 @@ use crate::core::model::{
 use crate::core::traits::{BlobMetaStore, ObjectStore};
 
 const CHUNK_SIZE: usize = 64 * 1024;
+const BLOB_LOCK_SHARDS: usize = 64;
 
 /// Content-addressed local blob storage backed by `BlobMetaStore` metadata and streaming `/data/blobs` I/O.
 #[derive(Clone)]
@@ -24,6 +27,7 @@ pub struct FsBlobStore {
     blobs_dir: PathBuf,
     meta: Arc<dyn BlobMetaStore>,
     gc_grace_secs: i64,
+    path_locks: Arc<[Mutex<()>; BLOB_LOCK_SHARDS]>,
 }
 
 impl FsBlobStore {
@@ -36,11 +40,20 @@ impl FsBlobStore {
             .map_err(|e| FerroError::Internal(anyhow!("failed to create blobs dir: {e}")))?;
         std::fs::create_dir_all(blobs_dir.join("_tmp"))
             .map_err(|e| FerroError::Internal(anyhow!("failed to create blobs tmp dir: {e}")))?;
+        let path_locks = Arc::new(std::array::from_fn(|_| Mutex::new(())));
         Ok(Self {
             blobs_dir,
             meta,
             gc_grace_secs,
+            path_locks,
         })
+    }
+
+    fn path_lock(&self, rel_path: &str) -> &Mutex<()> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        rel_path.hash(&mut hasher);
+        let idx = (hasher.finish() as usize) % BLOB_LOCK_SHARDS;
+        &self.path_locks[idx]
     }
 
     fn validate_name(name: &str) -> Result<()> {
@@ -191,9 +204,14 @@ impl ObjectStore for FsBlobStore {
                 .await
                 .map_err(|e| FerroError::Internal(anyhow!("create blob subdir: {e}")))?;
         }
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| FerroError::Internal(anyhow!("finalize blob rename: {e}")))?;
+
+        // Hold per-blob shard lock across `rename(tmp -> final)` + `upsert_object_meta` so a
+        // concurrent `run_gc_batch` cannot unlink a newly deduplicated content-addressed file.
+        let _path_guard = self.path_lock(&rel_path).lock().await;
+        if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(FerroError::Internal(anyhow!("finalize blob rename: {e}")));
+        }
 
         let meta = ObjectMeta {
             bucket: bucket.to_string(),
@@ -307,6 +325,7 @@ impl ObjectStore for FsBlobStore {
         let due = self.meta.list_due_blob_gc(now, limit).await?;
         let mut removed = 0u64;
         for rel_path in due {
+            let _path_guard = self.path_lock(&rel_path).lock().await;
             if self.meta.claim_blob_gc_delete(&rel_path).await? {
                 let full = self.disk_path(&rel_path);
                 if tokio::fs::remove_file(&full).await.is_ok() {

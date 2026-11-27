@@ -297,7 +297,10 @@ impl PlatformService {
                 continue;
             }
             let max_conc = cfg.max_concurrency.clamp(1, 32) as usize;
-            let q_sem = self.limits.queue_concurrency.get_or_init(&cfg.name, max_conc);
+            let q_sem = self
+                .limits
+                .queue_concurrency
+                .get_or_init(&cfg.name, max_conc);
             let Ok(q_permit) = q_sem.try_acquire_owned() else {
                 continue;
             };
