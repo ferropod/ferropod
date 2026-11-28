@@ -15,6 +15,7 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone)]
 pub struct Crypto {
     aes_key_bytes: [u8; 32],
+    legacy_aes_key_bytes: [u8; 32],
     hmac_key_bytes: [u8; 32],
 }
 
@@ -33,6 +34,7 @@ impl Crypto {
     pub fn from_master_key(master_key: &str) -> Self {
         Self {
             aes_key_bytes: derive_subkey(b"ferropod:aes-gcm:v1:", master_key),
+            legacy_aes_key_bytes: derive_subkey(b"ferropod:master-key:v1:", master_key),
             hmac_key_bytes: derive_subkey(b"ferropod:blob-hmac:v1:", master_key),
         }
     }
@@ -50,7 +52,7 @@ impl Crypto {
         Ok((nonce_bytes.to_vec(), ciphertext))
     }
 
-    /// Decrypt an AES-256-GCM secret value.
+    /// Decrypt an AES-256-GCM secret value (falling back to legacy v1 subkey for read-only backward compatibility).
     pub fn decrypt_secret(&self, nonce_bytes: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
         if nonce_bytes.len() != 12 {
             return Err(FerroError::Internal(anyhow!(
@@ -60,7 +62,12 @@ impl Crypto {
         let cipher = Aes256Gcm::new_from_slice(&self.aes_key_bytes)
             .map_err(|e| FerroError::Internal(anyhow!("aes key init failed: {e}")))?;
         let nonce = Nonce::from_slice(nonce_bytes);
-        cipher
+        if let Ok(plaintext) = cipher.decrypt(nonce, ciphertext) {
+            return Ok(plaintext);
+        }
+        let legacy_cipher = Aes256Gcm::new_from_slice(&self.legacy_aes_key_bytes)
+            .map_err(|e| FerroError::Internal(anyhow!("aes key init failed: {e}")))?;
+        legacy_cipher
             .decrypt(nonce, ciphertext)
             .map_err(|e| FerroError::Internal(anyhow!("aes-gcm decrypt failed: {e}")))
     }
@@ -134,6 +141,23 @@ mod tests {
         let other = Crypto::from_master_key("wrong-key");
         assert!(other.decrypt_secret(&nonce, &ct).is_err());
         assert_ne!(crypto.aes_key_bytes, crypto.hmac_key_bytes);
+    }
+
+    #[test]
+    fn secret_aes_gcm_legacy_decrypt_fallback() {
+        let master = "legacy-master-key-for-test";
+        let legacy_key = derive_subkey(b"ferropod:master-key:v1:", master);
+        let cipher = Aes256Gcm::new_from_slice(&legacy_key).unwrap();
+        let nonce_bytes = [7u8; 12];
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher.encrypt(nonce, b"legacy-secret-value".as_ref()).unwrap();
+
+        let crypto = Crypto::from_master_key(master);
+        let pt = crypto.decrypt_secret(&nonce_bytes, &ct).unwrap();
+        assert_eq!(pt, b"legacy-secret-value");
+
+        let wrong = Crypto::from_master_key("different-master");
+        assert!(wrong.decrypt_secret(&nonce_bytes, &ct).is_err());
     }
 
     #[test]
