@@ -476,6 +476,9 @@ pub trait DbManager: Send + Sync {
     async fn schema(&self, db_id: &str) -> Result<String>;
     async fn snapshot_to(&self, db_id: &str, dest_path: &Path) -> Result<()>;
     async fn checkpoint_all(&self) -> Result<()>;
+    async fn invalidate_open_db(&self, db_id: &str) {
+        let _ = db_id;
+    }
 }
 
 #[async_trait]
@@ -569,6 +572,17 @@ pub trait SearchStore: Send + Sync {
     }
     async fn upsert_doc(&self, index_id: &str, doc: serde_json::Value)
         -> Result<serde_json::Value>;
+    async fn upsert_docs_batch(
+        &self,
+        index_id: &str,
+        docs: Vec<serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut saved = Vec::with_capacity(docs.len());
+        for doc in docs {
+            saved.push(self.upsert_doc(index_id, doc).await?);
+        }
+        Ok(saved)
+    }
     async fn delete_doc(&self, index_id: &str, doc_id: &str) -> Result<bool>;
     async fn search(&self, index_id: &str, input: SearchQueryInput) -> Result<SearchQueryResult>;
 

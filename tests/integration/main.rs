@@ -1,6 +1,7 @@
 mod ai_realtime_alerts;
 mod common;
 mod kv_store_split;
+mod large_machine_and_tantivy;
 mod m1_guardrails;
 mod m1_projects_routes;
 mod m1_storage_ops;

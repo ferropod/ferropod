@@ -224,15 +224,28 @@ impl PlatformService {
         let crypto = Crypto::from_master_key(&config.master_key);
         let http_concurrency = Arc::new(Semaphore::new(config.max_concurrency));
         let admin_concurrency =
-            Arc::new(Semaphore::new((config.max_concurrency / 2).clamp(16, 64)));
+            Arc::new(Semaphore::new((config.max_concurrency / 2).clamp(16, 256)));
         let ai_http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(16)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FerroError::Internal(anyhow::anyhow!("failed to build AI client: {e}")))?;
-        let search: Arc<dyn SearchStore> =
-            Arc::new(TursoSearchStore::open(&config.search_db_path()).await?);
+        let (max_open_readers, search_writer_threads) = match config.profile.resolve() {
+            Profile::LowMem => (4usize, 1usize),
+            Profile::Standard | Profile::Auto => (16usize, 2usize),
+            Profile::HighPerf => (64usize, 4usize),
+        };
+        let search: Arc<dyn SearchStore> = Arc::new(
+            TursoSearchStore::open_with_config(
+                &config.search_db_path(),
+                config.search_indexes_dir(),
+                max_open_readers,
+                config.search_default_writer_budget_mb,
+                search_writer_threads,
+            )
+            .await?,
+        );
         let wasmtime_rt = Arc::new(WasmtimeRuntime::new(config.clone())?);
         let runtime: Arc<dyn WorkerRuntime> = wasmtime_rt.clone();
 
@@ -275,6 +288,7 @@ impl PlatformService {
         let max_rt_channels = match config.profile.resolve() {
             Profile::LowMem => 256,
             Profile::Standard | Profile::Auto => 1024,
+            Profile::HighPerf => 4096,
         };
         let realtime = Arc::new(RealtimeHub::new(max_rt_channels));
 
@@ -386,13 +400,11 @@ impl PlatformService {
         db_id: &str,
         db_name: &str,
     ) -> Result<OwnedSemaphorePermit> {
-        let sem = self
-            .limits
-            .db_concurrency
-            .get_or_init(db_id, DEFAULT_DB_MAX_CONCURRENCY);
+        let max_conc = self.config.db_max_concurrency.max(1);
+        let sem = self.limits.db_concurrency.get_or_init(db_id, max_conc);
         self.acquire_timed_permit(
             sem,
-            format!("database '{db_name}' is busy (max concurrency {DEFAULT_DB_MAX_CONCURRENCY} reached)"),
+            format!("database '{db_name}' is busy (max concurrency {max_conc} reached)"),
         )
         .await
     }
@@ -426,7 +438,7 @@ impl PlatformService {
         let projects = self.projects.list_projects().await?;
         let mut map = HashMap::with_capacity(projects.len());
         for p in projects {
-            map.insert(p.id, p.max_concurrency.clamp(1, 1024) as usize);
+            map.insert(p.id, p.max_concurrency.clamp(1, 4096) as usize);
         }
         let mut guard = self
             .caches
@@ -438,7 +450,7 @@ impl PlatformService {
     }
 
     pub(crate) fn set_project_max_concurrency_cache(&self, project_id: &str, max_concurrency: i64) {
-        let cap = max_concurrency.clamp(1, 1024) as usize;
+        let cap = max_concurrency.clamp(1, 4096) as usize;
         let mut guard = self
             .caches
             .project_max_concurrency
@@ -479,15 +491,14 @@ impl PlatformService {
         index_id: &str,
         index_name: &str,
     ) -> Result<OwnedSemaphorePermit> {
+        let max_conc = self.config.search_max_concurrency.max(1);
         let sem = self
             .limits
             .search_concurrency
-            .get_or_init(index_id, DEFAULT_SEARCH_MAX_CONCURRENCY);
+            .get_or_init(index_id, max_conc);
         self.acquire_timed_permit(
             sem,
-            format!(
-                "search index '{index_name}' is busy (max concurrency {DEFAULT_SEARCH_MAX_CONCURRENCY} reached)"
-            ),
+            format!("search index '{index_name}' is busy (max concurrency {max_conc} reached)"),
         )
         .await
     }

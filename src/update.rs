@@ -224,18 +224,32 @@ pub fn validate_release_tag(raw: &str) -> Result<String> {
     Ok(format!("v{body}"))
 }
 
-/// Map compile-time OS/architecture to the GitHub Release target triple.
-pub fn current_target() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
+/// Map OS, architecture, and libc environment to the GitHub Release target triple.
+pub fn target_for_platform(os: &str, arch: &str, env: &str) -> &'static str {
+    match (os, arch, env) {
+        ("linux", "x86_64", "musl") => "x86_64-unknown-linux-musl",
+        ("linux", "aarch64", "musl") => "aarch64-unknown-linux-musl",
+        ("linux", "x86_64", _) => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64", _) => "aarch64-unknown-linux-gnu",
+        ("macos", "aarch64", _) => "aarch64-apple-darwin",
+        ("macos", "x86_64", _) => "x86_64-apple-darwin",
         _ => "unsupported",
     }
 }
 
-/// Detect whether ferropod is running inside Docker, systemd, or as a standalone binary.
+/// Map compile-time OS/architecture/libc to the GitHub Release target triple.
+pub fn current_target() -> &'static str {
+    let env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        ""
+    };
+    target_for_platform(std::env::consts::OS, std::env::consts::ARCH, env)
+}
+
+/// Detect whether ferropod is running inside Docker, systemd, OpenRC, or as a standalone binary.
 pub fn detect_install_mode() -> &'static str {
     if Path::new("/.dockerenv").exists()
         || std::env::var("FERROPOD_DOCKER")
@@ -246,6 +260,9 @@ pub fn detect_install_mode() -> &'static str {
     }
     if std::env::var_os("INVOCATION_ID").is_some() {
         return "systemd";
+    }
+    if std::env::var_os("RC_SVCNAME").is_some() || std::env::var_os("OPENRC_SVCNAME").is_some() {
+        return "openrc";
     }
     "binary"
 }
@@ -904,10 +921,37 @@ mod tests {
     }
 
     #[test]
+    fn target_triple_distinguishes_musl_and_gnu() {
+        assert_eq!(
+            target_for_platform("linux", "x86_64", "musl"),
+            "x86_64-unknown-linux-musl"
+        );
+        assert_eq!(
+            target_for_platform("linux", "aarch64", "musl"),
+            "aarch64-unknown-linux-musl"
+        );
+        assert_eq!(
+            target_for_platform("linux", "x86_64", "gnu"),
+            "x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            target_for_platform("linux", "aarch64", "gnu"),
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            target_for_platform("macos", "aarch64", ""),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(target_for_platform("windows", "x86_64", ""), "unsupported");
+    }
+
+    #[test]
     fn parses_sha256sums_correctly() {
         let sums = "\
 aaaa1111  ferropod-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 bbbb2222 *ferropod-v0.2.0-aarch64-unknown-linux-gnu.tar.gz
+cccc3333  ferropod-v0.2.0-x86_64-unknown-linux-musl.tar.gz
+dddd4444 *ferropod-v0.2.0-aarch64-unknown-linux-musl.tar.gz
 ";
         assert_eq!(
             parse_checksum_for_asset(sums, "ferropod-v0.2.0-x86_64-unknown-linux-gnu.tar.gz")
@@ -918,6 +962,16 @@ bbbb2222 *ferropod-v0.2.0-aarch64-unknown-linux-gnu.tar.gz
             parse_checksum_for_asset(sums, "ferropod-v0.2.0-aarch64-unknown-linux-gnu.tar.gz")
                 .as_deref(),
             Some("bbbb2222")
+        );
+        assert_eq!(
+            parse_checksum_for_asset(sums, "ferropod-v0.2.0-x86_64-unknown-linux-musl.tar.gz")
+                .as_deref(),
+            Some("cccc3333")
+        );
+        assert_eq!(
+            parse_checksum_for_asset(sums, "ferropod-v0.2.0-aarch64-unknown-linux-musl.tar.gz")
+                .as_deref(),
+            Some("dddd4444")
         );
         assert_eq!(parse_checksum_for_asset(sums, "missing.tar.gz"), None);
     }

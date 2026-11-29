@@ -14,8 +14,10 @@ pub enum Profile {
     Auto,
     /// Tuned for 512 MiB - 1 GiB RAM VPS deployments.
     LowMem,
-    /// Standard preset for 2 GiB+ hosts.
+    /// Standard preset for 2 GiB - 7 GiB hosts.
     Standard,
+    /// High-performance preset for 8 GiB+ hosts.
+    HighPerf,
 }
 
 /// Detect the effective memory budget in bytes from `/proc/meminfo` and Linux cgroup v1/v2 limits.
@@ -68,14 +70,17 @@ pub fn detect_cpu_cores() -> usize {
 }
 
 impl Profile {
-    /// Resolve [`Profile::Auto`] into [`Profile::LowMem`] (`<= 1 GiB`) or [`Profile::Standard`] (`> 1 GiB`).
+    /// Resolve [`Profile::Auto`] into [`Profile::LowMem`] (`<= 1 GiB`), [`Profile::Standard`] (`< 8 GiB`),
+    /// or [`Profile::HighPerf`] (`>= 8 GiB`).
     pub fn resolve_with_memory(self, mem_bytes: u64) -> Self {
         match self {
             Profile::Auto => {
                 if mem_bytes <= 1024 * 1024 * 1024 {
                     Profile::LowMem
-                } else {
+                } else if mem_bytes < 8 * 1024 * 1024 * 1024 {
                     Profile::Standard
+                } else {
+                    Profile::HighPerf
                 }
             }
             explicit => explicit,
@@ -203,6 +208,31 @@ impl LocalApiConfig {
     }
 }
 
+fn default_db_max_concurrency() -> usize {
+    16
+}
+fn default_db_max_batch_statements() -> usize {
+    200
+}
+fn default_db_default_max_size_mb() -> usize {
+    512
+}
+fn default_db_cache_size_kb() -> usize {
+    4_096
+}
+fn default_db_max_query_result_bytes() -> usize {
+    16 * 1024 * 1024
+}
+fn default_search_max_concurrency() -> usize {
+    8
+}
+fn default_search_default_writer_budget_mb() -> usize {
+    15
+}
+fn default_wasm_max_hostcalls() -> u32 {
+    500
+}
+
 /// Runtime configuration for the single-binary `ferropod` server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -234,6 +264,22 @@ pub struct Config {
     pub wasm_cache_max_compiled: usize,
     #[serde(default)]
     pub wasm_allow_private_outbound: bool,
+    #[serde(default = "default_db_max_concurrency")]
+    pub db_max_concurrency: usize,
+    #[serde(default = "default_db_max_batch_statements")]
+    pub db_max_batch_statements: usize,
+    #[serde(default = "default_db_default_max_size_mb")]
+    pub db_default_max_size_mb: usize,
+    #[serde(default = "default_db_cache_size_kb")]
+    pub db_cache_size_kb: usize,
+    #[serde(default = "default_db_max_query_result_bytes")]
+    pub db_max_query_result_bytes: usize,
+    #[serde(default = "default_search_max_concurrency")]
+    pub search_max_concurrency: usize,
+    #[serde(default = "default_search_default_writer_budget_mb")]
+    pub search_default_writer_budget_mb: usize,
+    #[serde(default = "default_wasm_max_hostcalls")]
+    pub wasm_max_hostcalls: u32,
 }
 
 impl Config {
@@ -296,8 +342,16 @@ impl Config {
                         wasm_epoch_timeout_ms: 10_000,
                         wasm_cache_max_compiled: if is_tiny { 8 } else { 12 },
                         wasm_allow_private_outbound: false,
+                        db_max_concurrency: 8,
+                        db_max_batch_statements: 200,
+                        db_default_max_size_mb: 512,
+                        db_cache_size_kb: 4_096,
+                        db_max_query_result_bytes: 16 * 1024 * 1024,
+                        search_max_concurrency: 8,
+                        search_default_writer_budget_mb: 15,
+                        wasm_max_hostcalls: 500,
                     }
-                } else {
+                } else if resolved == Profile::Standard {
                     Self {
                         profile: Profile::Standard,
                         bind_addr,
@@ -332,6 +386,50 @@ impl Config {
                         wasm_epoch_timeout_ms: 10_000,
                         wasm_cache_max_compiled: (mem_mib / 128).clamp(16, 64),
                         wasm_allow_private_outbound: false,
+                        db_max_concurrency: 16,
+                        db_max_batch_statements: 500,
+                        db_default_max_size_mb: 2_048,
+                        db_cache_size_kb: 16_384,
+                        db_max_query_result_bytes: 32 * 1024 * 1024,
+                        search_max_concurrency: 16,
+                        search_default_writer_budget_mb: 32,
+                        wasm_max_hostcalls: 1_000,
+                    }
+                } else {
+                    Self {
+                        profile: Profile::HighPerf,
+                        bind_addr,
+                        data_dir,
+                        master_key,
+                        tls: TlsConfig::default(),
+                        local_api: None,
+                        tokio_worker_threads: cores.clamp(4, 64),
+                        max_concurrency: (mem_mib / 8).clamp(1024, 4096),
+                        queue_concurrency: (cores * 8).clamp(32, 128),
+                        max_open_user_dbs: (mem_mib / 32).clamp(128, 512),
+                        max_ephemeral_kv_entries: (mem_mib * 16).clamp(131_072, 524_288),
+                        log_channel_capacity: 16_384,
+                        log_retention_days: 7,
+                        queue_pending_retention_secs: 7 * 24 * 3600,
+                        queue_dlq_retention_secs: 14 * 24 * 3600,
+                        queue_lease_secs: 60,
+                        blob_gc_grace_secs: 30,
+                        maintenance_interval_secs: 30,
+                        max_blob_upload_bytes: 1024 * 1024 * 1024,
+                        wasm_max_memory_bytes: 256 * 1024 * 1024,
+                        wasm_max_table_elements: 32_768,
+                        wasm_compile_concurrency: (cores / 2).clamp(2, 8),
+                        wasm_epoch_timeout_ms: 10_000,
+                        wasm_cache_max_compiled: (mem_mib / 64).clamp(64, 256),
+                        wasm_allow_private_outbound: false,
+                        db_max_concurrency: (cores * 8).clamp(32, 128),
+                        db_max_batch_statements: 2_000,
+                        db_default_max_size_mb: 0,
+                        db_cache_size_kb: 65_536,
+                        db_max_query_result_bytes: 64 * 1024 * 1024,
+                        search_max_concurrency: (cores * 4).clamp(32, 128),
+                        search_default_writer_budget_mb: 128,
+                        wasm_max_hostcalls: 2_000,
                     }
                 }
             }
@@ -361,6 +459,14 @@ impl Config {
                 wasm_epoch_timeout_ms: 10_000,
                 wasm_cache_max_compiled: 8,
                 wasm_allow_private_outbound: false,
+                db_max_concurrency: 8,
+                db_max_batch_statements: 200,
+                db_default_max_size_mb: 512,
+                db_cache_size_kb: 4_096,
+                db_max_query_result_bytes: 16 * 1024 * 1024,
+                search_max_concurrency: 8,
+                search_default_writer_budget_mb: 15,
+                wasm_max_hostcalls: 500,
             },
             Profile::Standard => Self {
                 profile,
@@ -388,6 +494,49 @@ impl Config {
                 wasm_epoch_timeout_ms: 10_000,
                 wasm_cache_max_compiled: 32,
                 wasm_allow_private_outbound: false,
+                db_max_concurrency: 16,
+                db_max_batch_statements: 500,
+                db_default_max_size_mb: 2_048,
+                db_cache_size_kb: 16_384,
+                db_max_query_result_bytes: 32 * 1024 * 1024,
+                search_max_concurrency: 16,
+                search_default_writer_budget_mb: 32,
+                wasm_max_hostcalls: 1_000,
+            },
+            Profile::HighPerf => Self {
+                profile,
+                bind_addr,
+                data_dir,
+                master_key,
+                tls: TlsConfig::default(),
+                local_api: None,
+                tokio_worker_threads: cores.max(4),
+                max_concurrency: 2_048,
+                queue_concurrency: 64,
+                max_open_user_dbs: 256,
+                max_ephemeral_kv_entries: 262_144,
+                log_channel_capacity: 16_384,
+                log_retention_days: 7,
+                queue_pending_retention_secs: 7 * 24 * 3600,
+                queue_dlq_retention_secs: 14 * 24 * 3600,
+                queue_lease_secs: 60,
+                blob_gc_grace_secs: 30,
+                maintenance_interval_secs: 30,
+                max_blob_upload_bytes: 1024 * 1024 * 1024,
+                wasm_max_memory_bytes: 256 * 1024 * 1024,
+                wasm_max_table_elements: 32_768,
+                wasm_compile_concurrency: 4,
+                wasm_epoch_timeout_ms: 10_000,
+                wasm_cache_max_compiled: 128,
+                wasm_allow_private_outbound: false,
+                db_max_concurrency: 64,
+                db_max_batch_statements: 2_000,
+                db_default_max_size_mb: 0,
+                db_cache_size_kb: 65_536,
+                db_max_query_result_bytes: 64 * 1024 * 1024,
+                search_max_concurrency: 32,
+                search_default_writer_budget_mb: 128,
+                wasm_max_hostcalls: 2_000,
             },
         }
     }
@@ -406,6 +555,10 @@ impl Config {
 
     pub fn search_db_path(&self) -> PathBuf {
         self.data_dir.join("search.db")
+    }
+
+    pub fn search_indexes_dir(&self) -> PathBuf {
+        self.data_dir.join("search")
     }
 
     pub fn user_dbs_dir(&self) -> PathBuf {
@@ -479,20 +632,64 @@ mod tests {
         assert_eq!(cfg_2g.wasm_max_memory_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg_2g.wasm_cache_max_compiled, 16);
 
+        let cfg_4g = Config::for_profile_with_resources(
+            Profile::Auto,
+            4 * 1024 * 1024 * 1024,
+            4,
+            bind,
+            data.clone(),
+            "k".into(),
+        );
+        assert_eq!(cfg_4g.profile, Profile::Standard);
+        assert_eq!(cfg_4g.tokio_worker_threads, 4);
+        assert_eq!(cfg_4g.max_concurrency, 256);
+        assert_eq!(cfg_4g.wasm_max_memory_bytes, 128 * 1024 * 1024);
+        assert_eq!(cfg_4g.wasm_cache_max_compiled, 32);
+        assert_eq!(cfg_4g.max_open_user_dbs, 64);
+
         let cfg_8g = Config::for_profile_with_resources(
             Profile::Auto,
             8 * 1024 * 1024 * 1024,
             8,
             bind,
+            data.clone(),
+            "k".into(),
+        );
+        assert_eq!(cfg_8g.profile, Profile::HighPerf);
+        assert_eq!(cfg_8g.tokio_worker_threads, 8);
+        assert_eq!(cfg_8g.max_concurrency, 1024);
+        assert_eq!(cfg_8g.wasm_max_memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(cfg_8g.wasm_cache_max_compiled, 128);
+        assert_eq!(cfg_8g.max_open_user_dbs, 256);
+        assert_eq!(cfg_8g.db_default_max_size_mb, 0);
+        assert_eq!(cfg_8g.search_default_writer_budget_mb, 128);
+
+        let cfg_16g = Config::for_profile_with_resources(
+            Profile::Auto,
+            16 * 1024 * 1024 * 1024,
+            16,
+            bind,
+            data.clone(),
+            "k".into(),
+        );
+        assert_eq!(cfg_16g.profile, Profile::HighPerf);
+        assert_eq!(cfg_16g.tokio_worker_threads, 16);
+        assert_eq!(cfg_16g.max_concurrency, 2048);
+        assert_eq!(cfg_16g.max_open_user_dbs, 512);
+        assert_eq!(cfg_16g.search_max_concurrency, 64);
+
+        let cfg_explicit_hp = Config::for_profile_with_resources(
+            Profile::HighPerf,
+            2 * 1024 * 1024 * 1024,
+            8,
+            bind,
             data,
             "k".into(),
         );
-        assert_eq!(cfg_8g.profile, Profile::Standard);
-        assert_eq!(cfg_8g.tokio_worker_threads, 8);
-        assert_eq!(cfg_8g.max_concurrency, 512);
-        assert_eq!(cfg_8g.wasm_max_memory_bytes, 128 * 1024 * 1024);
-        assert_eq!(cfg_8g.wasm_cache_max_compiled, 64);
-        assert_eq!(cfg_8g.max_open_user_dbs, 128);
+        assert_eq!(cfg_explicit_hp.profile, Profile::HighPerf);
+        assert_eq!(cfg_explicit_hp.max_concurrency, 2048);
+        assert_eq!(cfg_explicit_hp.db_max_batch_statements, 2000);
+        assert_eq!(cfg_explicit_hp.wasm_max_hostcalls, 2000);
     }
 
     #[test]

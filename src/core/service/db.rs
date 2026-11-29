@@ -169,6 +169,16 @@ fn analyze_write_sql(sql: &str) -> (usize, bool) {
     (insert_count, has_delete_or_ddl)
 }
 
+fn normalize_user_db_journal_mode(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "mvcc" | "wal" => Ok(trimmed),
+        _ => Err(FerroError::InvalidArgument(format!(
+            "unsupported journal_mode '{raw}'; expected 'mvcc' or 'wal'"
+        ))),
+    }
+}
+
 impl PlatformService {
     async fn resolve_user_db(&self, id_or_name: &str) -> Result<UserDbMeta> {
         if let Some(meta) = self.caches.db_meta.get(id_or_name) {
@@ -271,6 +281,9 @@ impl PlatformService {
             .resolve_resource_owner(caller, opts.project_id.as_deref(), "databases")
             .await?;
         opts.project_id = resolved_pid.clone();
+        if let Some(ref jm) = opts.journal_mode {
+            opts.journal_mode = Some(normalize_user_db_journal_mode(jm)?);
+        }
         let init_sql = opts
             .init_sql
             .take()
@@ -352,7 +365,28 @@ impl PlatformService {
         if let Some(rpm) = opts.rate_limit_rpm {
             meta.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
         }
+        let mut runtime_opts_changed = false;
+        if let Some(ref jm) = opts.journal_mode {
+            let normalized = normalize_user_db_journal_mode(jm)?;
+            if meta.journal_mode != normalized {
+                meta.journal_mode = normalized;
+                runtime_opts_changed = true;
+            }
+        }
+        if let Some(cs) = opts.cache_size_kb {
+            let next_cs = if cs == 0 { None } else { Some(cs) };
+            if meta.cache_size_kb != next_cs {
+                meta.cache_size_kb = next_cs;
+                runtime_opts_changed = true;
+            }
+        }
+        if let Some(excl) = opts.exclude_from_snapshot {
+            meta.exclude_from_snapshot = excl;
+        }
         self.registry.update_user_db(&meta).await?;
+        if runtime_opts_changed {
+            self.db.invalidate_open_db(&meta.id).await;
+        }
         self.invalidate_db_meta_cache();
         self.audit(
             meta.project_id.as_deref(),
@@ -455,19 +489,20 @@ impl PlatformService {
                 meta.name
             )));
         }
-        if stmts.len() > super::MAX_DB_BATCH_STATEMENTS {
+        let max_stmts = self.config.db_max_batch_statements.max(1);
+        if stmts.len() > max_stmts {
             return Err(FerroError::InvalidArgument(format!(
                 "database '{}' batch has {} statements (max {})",
                 meta.name,
                 stmts.len(),
-                super::MAX_DB_BATCH_STATEMENTS
+                max_stmts
             )));
         }
         let _permit = self.acquire_db_permit(&meta.id, &meta.name).await?;
         let max_mb = meta
             .max_size_mb
             .filter(|m| *m > 0)
-            .unwrap_or(super::DEFAULT_DB_MAX_SIZE_MB);
+            .unwrap_or(self.config.db_default_max_size_mb);
         if max_mb > 0 {
             let db_dir = self.config.user_dbs_dir();
             let db_path = db_dir.join(format!("{}.db", meta.id));
@@ -581,6 +616,9 @@ impl PlatformService {
         let dbs = self.registry.list_user_dbs().await?;
         let mut count = 0usize;
         for db in dbs {
+            if db.exclude_from_snapshot {
+                continue;
+            }
             let safe_name: String = db
                 .name
                 .chars()

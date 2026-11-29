@@ -25,14 +25,17 @@ Single binary + single `/data` directory. Designed to run comfortably even on a 
 
 ## One-Click Install & Update
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) are published on [GitHub Releases](https://github.com/ferropod/ferropod/releases). Self-updates are **fail-closed** against `SHA256SUMS.txt` verification.
+Prebuilt binaries for Linux glibc (`x86_64`, `aarch64`), Linux musl / Alpine Linux (`x86_64`, `aarch64`), and macOS (`arm64`, `x86_64`) are published on [GitHub Releases](https://github.com/ferropod/ferropod/releases). The installer is pure POSIX `sh`, auto-detects `musl` vs `glibc` as well as `systemd` vs `OpenRC`, and self-updates are **fail-closed** against `SHA256SUMS.txt` verification.
 
 ```bash
-# One-click install (Linux systemd + auto master key + initial admin token, or macOS binary)
-curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo bash
+# One-click install (Linux systemd / Alpine OpenRC + auto master key + initial admin token, or macOS binary)
+curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo sh
+
+# Alpine Linux (as root, works with built-in BusyBox wget + ash)
+wget -qO- https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sh
 
 # Install with built-in Let's Encrypt HTTPS on 80/443
-curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo sh -s -- \
   --bind 0.0.0.0:80 \
   --https-bind 0.0.0.0:443 \
   --domain panel.example.com \
@@ -40,14 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/inst
   --redirect-https
 
 # One-click update via script
-curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo bash -s -- --update
+curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo sh -s -- --update
 
 # Or self-update directly via CLI (supports --check, --version vX.Y.Z, --force, --no-restart)
 ferropod update --check
 sudo ferropod update
 
 # Uninstall (keeps /var/lib/ferropod unless --purge is passed)
-curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/ferropod/ferropod/main/scripts/install.sh | sudo sh -s -- --uninstall
 ```
 
 You can also check for updates, browse GitHub Releases, and trigger **one-click self-update & graceful restart** directly from the Admin Console at `/_panel` → **Updates** (`/_panel#/updates`).
@@ -58,10 +61,10 @@ You can also check for updates, browse GitHub Releases, and trigger **one-click 
 # Build
 cargo build --release
 
-# Start server (default --profile auto detects cgroup/host RAM: <=1 GiB -> low-mem, >1 GiB -> standard)
+# Start server (default --profile auto detects cgroup/host RAM: <=1 GiB -> low-mem, <8 GiB -> standard, >=8 GiB -> high-perf)
 ferropod serve --data-dir ./data --bind 127.0.0.1:8080
 
-# Explicitly force low-mem or standard profile
+# Explicitly force low-mem, standard, or high-perf profile
 ferropod serve --profile low-mem --data-dir ./data --bind 127.0.0.1:8080
 
 # Start on 80/443 with automatic Let's Encrypt HTTPS (no Caddy/Nginx required)
@@ -105,6 +108,9 @@ ferropod snapshot --out ./data/backups/manual
 
 # Print a systemd unit file (automatically adds CAP_NET_BIND_SERVICE for ports < 1024)
 ferropod install-systemd --data-dir /var/lib/ferropod --bind 0.0.0.0:80 --https-bind 0.0.0.0:443 --acme-domain panel.example.com --http-redirect-https
+
+# Print an OpenRC init script for Alpine Linux (/etc/init.d/ferropod)
+ferropod install-openrc --data-dir /var/lib/ferropod --bind 0.0.0.0:80 --https-bind 0.0.0.0:443 --acme-domain panel.example.com --http-redirect-https
 ```
 
 ## Deploy an App
@@ -150,7 +156,7 @@ The gateway forwards matching prefixes before SPA fallback, preserving the full 
 ## AI Gateway, Hybrid Search, Realtime & MCP
 
 - **AI Gateway (`/_ai/v1/*`)**: OpenAI-compatible `/_ai/v1/models`, `/_ai/v1/chat/completions`, and `/_ai/v1/embeddings` (also exposed to Workers via WIT `ferropod:platform/ai`) with encrypted upstream API keys, automatic fallback providers, response caching, per-provider rate limiting, and monthly token budgets.
-- **Hybrid Search & User DB FTS**: Dedicated `search.db` indexes combining BM25 + CJK bigram + fuzzy matching with cosine vector scoring (`/_api/v1/search/*` and WIT `ferropod:platform/search`), alongside native full-text search indexes inside per-project Turso databases (`/_api/v1/dbs/{id}/fts`).
+- **Hybrid Search & User DB FTS**: Dedicated search indexes supporting both `turso` (`search.db`) and pure-Rust `tantivy` (`<data_dir>/search/<id>/` mmap inverted indexes with multilingual/CJK bigram tokenization, numeric `range_filters`, field sorting, `offset`, batch upserts via `POST /_api/v1/search/{id}/docs/batch`, `exclude_from_snapshot`, and cosine vector reranking via `/_api/v1/search/*` and WIT `ferropod:platform/search`), alongside native full-text search indexes and configurable `journal_mode` (`mvcc` / `wal`), `cache_size_kb`, `exclude_from_snapshot`, and WIT `db.execute-batch` on per-project Turso databases (`/_api/v1/dbs/{id}/fts`).
 - **Realtime SSE (`/_realtime/{channel}/sse`)**: Authenticated Server-Sent Events pub/sub streams and publish endpoints (`POST /_realtime/{channel}/publish`) with bounded subscriber/channel limits.
 - **Agent & MCP Native**: Machine-readable OpenAPI 3.1 schema at `/_api/v1/openapi.json`, concise agent guide at `/_api/v1/llms.txt`, and an 11-tool JSON-RPC 2.0 MCP server at `POST /_mcp` & `POST /mcp` (or local `ferropod mcp` stdio) covering `platform_overview`, `deploy_stack`, `promote_or_rollback`, `invoke_worker`, `inspect_schema`, `query_db`, `diagnose_logs`, `manage_kv`, `manage_queue`, `search_query`, and `manage_ai`.
 
@@ -173,7 +179,7 @@ export FERROPOD_MASTER_KEY="$(openssl rand -hex 32)"
 docker compose up -d --build
 ```
 
-- **Dockerfile**: Creates a dedicated `ferropod` user/group (`uid/gid 10001`) owning `/data` (run with `--user ferropod` on unprivileged ports, or keep the default user when binding ports `80`/`443`), sets `ENV` defaults (`FERROPOD_DOCKER=1`, `FERROPOD_PROFILE=low-mem`, `FERROPOD_BIND=0.0.0.0:8080`, `FERROPOD_DATA_DIR=/data`), uses `ENTRYPOINT ["ferropod"]` + `CMD ["serve"]`, and defines a built-in `HEALTHCHECK` against `/_healthz`.
+- **Dockerfile**: Creates a dedicated `ferropod` user/group (`uid/gid 10001`) owning `/data` (run with `--user ferropod` on unprivileged ports, or keep the default user when binding ports `80`/`443`), sets `ENV` defaults (`FERROPOD_DOCKER=1`, `FERROPOD_PROFILE=auto`, `FERROPOD_BIND=0.0.0.0:8080`, `FERROPOD_DATA_DIR=/data`), uses `ENTRYPOINT ["ferropod"]` + `CMD ["serve"]`, and defines a built-in `HEALTHCHECK` against `/_healthz`. An Alpine Linux musl image is also provided in [Dockerfile.alpine](Dockerfile.alpine) (published as `:alpine` / `:<version>-alpine` on GHCR).
 - **Docker Compose**: Hardened with `security_opt: [no-new-privileges:true]`, passes `FERROPOD_MASTER_KEY: ${FERROPOD_MASTER_KEY:-}`, exposes HTTP (`80`, configurable via `FERROPOD_HTTP_PORT` / `FERROPOD_BIND`) and HTTPS (`443`, configurable via `FERROPOD_HTTPS_PORT` / `FERROPOD_HTTPS_BIND`), and persists all state in `./data:/data`.
 - **Built-in HTTPS**: Configure `FERROPOD_ACME_DOMAINS` + `FERROPOD_ACME_EMAIL` for automatic Let's Encrypt (TLS-ALPN-01, cached under `/data/certs`, automatically including active project route domains), or set `FERROPOD_TLS_CERT` + `FERROPOD_TLS_KEY` for manual PEM certificates. You can also place `ferropod` behind Cloudflare Tunnel / Proxy or an existing reverse proxy (enable `trust_proxy_headers` in Platform Settings only when behind a trusted proxy).
 - Note: Docker's default seccomp profile blocks `io_uring` syscalls on some hosts; Turso automatically falls back to standard async file I/O when `io_uring` is restricted.

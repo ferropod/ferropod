@@ -62,7 +62,6 @@ fn default_presign_ttl() -> u64 {
     300
 }
 
-
 pub(super) async fn bucket_list(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -138,7 +137,6 @@ pub(super) async fn bucket_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-
 pub(super) async fn bucket_presign(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -190,4 +188,3 @@ pub(super) async fn bucket_delete_prefix(
         serde_json::json!({ "prefix": prefix, "deleted": deleted }),
     ))
 }
-

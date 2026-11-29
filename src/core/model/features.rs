@@ -13,6 +13,10 @@ pub struct SearchFieldSchema {
     pub fast: bool,
 }
 
+fn default_search_engine() -> String {
+    "turso".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchIndexMeta {
     #[serde(default)]
@@ -22,6 +26,8 @@ pub struct SearchIndexMeta {
     pub project_id: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default = "default_search_engine")]
+    pub engine: String,
     pub tokenizer: String,
     pub doc_count: usize,
     pub segments: usize,
@@ -31,6 +37,8 @@ pub struct SearchIndexMeta {
     pub max_docs: Option<usize>,
     #[serde(default)]
     pub rate_limit_rpm: Option<u32>,
+    #[serde(default)]
+    pub exclude_from_snapshot: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub schema: Vec<SearchFieldSchema>,
@@ -42,12 +50,22 @@ pub struct SearchIndexOpts {
     pub group: Option<String>,
     pub project_id: Option<String>,
     pub description: Option<String>,
+    pub engine: Option<String>,
     pub tokenizer: Option<String>,
     pub writer_budget_mb: Option<usize>,
     pub max_docs: Option<usize>,
     pub rate_limit_rpm: Option<u32>,
+    pub exclude_from_snapshot: Option<bool>,
     pub schema: Option<Vec<SearchFieldSchema>>,
     pub facet_fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchRangeFilter {
+    #[serde(default)]
+    pub gte: Option<f64>,
+    #[serde(default)]
+    pub lte: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,7 +77,11 @@ pub struct SearchQueryInput {
     pub sort: Option<String>,
     pub limit: Option<usize>,
     #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
     pub facets: HashMap<String, String>,
+    #[serde(default)]
+    pub range_filters: HashMap<String, SearchRangeFilter>,
     #[serde(default)]
     pub vector: Option<Vec<f32>>,
     #[serde(default)]

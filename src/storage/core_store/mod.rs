@@ -15,39 +15,56 @@ use crate::storage::tx::{
     open_turso_db,
 };
 
-static USER_DB_FOREIGN_KEYS: OnceLock<StdRwLock<HashMap<(PathBuf, String), bool>>> =
+#[derive(Debug, Clone)]
+pub(crate) struct UserDbRuntimeOpts {
+    pub foreign_keys: bool,
+    pub journal_mode: String,
+    pub cache_size_kb: Option<usize>,
+}
+
+impl Default for UserDbRuntimeOpts {
+    fn default() -> Self {
+        Self {
+            foreign_keys: false,
+            journal_mode: "mvcc".to_string(),
+            cache_size_kb: None,
+        }
+    }
+}
+
+static USER_DB_RUNTIME_OPTS: OnceLock<StdRwLock<HashMap<(PathBuf, String), UserDbRuntimeOpts>>> =
     OnceLock::new();
 
 fn canonical_data_dir(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub(crate) fn set_cached_user_db_foreign_keys(data_dir: &Path, db_id: &str, enabled: bool) {
-    let lock = USER_DB_FOREIGN_KEYS.get_or_init(|| StdRwLock::new(HashMap::new()));
+pub(crate) fn set_cached_user_db_opts(data_dir: &Path, db_id: &str, opts: UserDbRuntimeOpts) {
+    let lock = USER_DB_RUNTIME_OPTS.get_or_init(|| StdRwLock::new(HashMap::new()));
     if let Ok(mut guard) = lock.write() {
-        guard.insert((canonical_data_dir(data_dir), db_id.to_string()), enabled);
+        guard.insert((canonical_data_dir(data_dir), db_id.to_string()), opts);
     }
 }
 
-pub(crate) fn remove_cached_user_db_foreign_keys(data_dir: &Path, db_id: &str) {
-    if let Some(lock) = USER_DB_FOREIGN_KEYS.get() {
+pub(crate) fn remove_cached_user_db_opts(data_dir: &Path, db_id: &str) {
+    if let Some(lock) = USER_DB_RUNTIME_OPTS.get() {
         if let Ok(mut guard) = lock.write() {
             guard.remove(&(canonical_data_dir(data_dir), db_id.to_string()));
         }
     }
 }
 
-pub(crate) fn get_cached_user_db_foreign_keys(data_dir: &Path, db_id: &str) -> bool {
-    let Some(lock) = USER_DB_FOREIGN_KEYS.get() else {
-        return false;
+pub(crate) fn get_cached_user_db_opts(data_dir: &Path, db_id: &str) -> UserDbRuntimeOpts {
+    let Some(lock) = USER_DB_RUNTIME_OPTS.get() else {
+        return UserDbRuntimeOpts::default();
     };
     if let Ok(guard) = lock.read() {
         guard
             .get(&(canonical_data_dir(data_dir), db_id.to_string()))
-            .copied()
-            .unwrap_or(false)
+            .cloned()
+            .unwrap_or_default()
     } else {
-        false
+        UserDbRuntimeOpts::default()
     }
 }
 
@@ -180,7 +197,10 @@ CREATE TABLE IF NOT EXISTS user_databases (
     foreign_keys INTEGER NOT NULL DEFAULT 0,
     read_only INTEGER NOT NULL DEFAULT 0,
     query_timeout_ms INTEGER,
-    rate_limit_rpm INTEGER
+    rate_limit_rpm INTEGER,
+    journal_mode TEXT NOT NULL DEFAULT 'mvcc',
+    cache_size_kb INTEGER,
+    exclude_from_snapshot INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS cron_jobs (
@@ -328,6 +348,17 @@ impl TursoCoreStore {
             ("user_databases", "read_only", "INTEGER NOT NULL DEFAULT 0"),
             ("user_databases", "query_timeout_ms", "INTEGER"),
             ("user_databases", "rate_limit_rpm", "INTEGER"),
+            (
+                "user_databases",
+                "journal_mode",
+                "TEXT NOT NULL DEFAULT 'mvcc'",
+            ),
+            ("user_databases", "cache_size_kb", "INTEGER"),
+            (
+                "user_databases",
+                "exclude_from_snapshot",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("cron_jobs", "description", "TEXT"),
             ("cron_jobs", "timezone", "TEXT NOT NULL DEFAULT 'UTC'"),
             ("cron_jobs", "timeout_ms", "INTEGER"),
@@ -349,12 +380,33 @@ impl TursoCoreStore {
         }
         if let Some(data_dir) = path.parent() {
             if let Ok(mut rows) = conn
-                .query("SELECT id, foreign_keys FROM user_databases", ())
+                .query(
+                    "SELECT id, foreign_keys, journal_mode, cache_size_kb FROM user_databases",
+                    (),
+                )
                 .await
             {
                 while let Ok(Some(row)) = rows.next().await {
-                    if let (Ok(id), Ok(fk)) = (row.get::<String>(0), opt_i64(&row, 1)) {
-                        set_cached_user_db_foreign_keys(data_dir, &id, fk.unwrap_or(0) != 0);
+                    if let (Ok(id), Ok(fk), Ok(jm), Ok(cs)) = (
+                        row.get::<String>(0),
+                        opt_i64(&row, 1),
+                        opt_text(&row, 2),
+                        opt_i64(&row, 3),
+                    ) {
+                        set_cached_user_db_opts(
+                            data_dir,
+                            &id,
+                            UserDbRuntimeOpts {
+                                foreign_keys: fk.unwrap_or(0) != 0,
+                                journal_mode: jm
+                                    .filter(|s| s.eq_ignore_ascii_case("wal"))
+                                    .map(|_| "wal".to_string())
+                                    .unwrap_or_else(|| "mvcc".to_string()),
+                                cache_size_kb: cs
+                                    .and_then(|v| usize::try_from(v).ok())
+                                    .filter(|v| *v > 0),
+                            },
+                        );
                     }
                 }
             }

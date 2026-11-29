@@ -97,7 +97,6 @@ const EPOCH_TICK_MS: u64 = 100;
 const PIPE_CAPACITY_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WAT_SOURCE_BYTES: usize = 1024 * 1024;
-const DEFAULT_MAX_HOSTCALLS_PER_INVOCATION: u32 = 500;
 const DEFAULT_MAX_OUTBOUND_HTTP_PER_INVOCATION: u32 = 50;
 
 pub(super) struct AbortOnDrop<T> {
@@ -600,7 +599,7 @@ impl WasmtimeRuntime {
             ctx: ctx.clone(),
             caller,
             hostcalls_used: 0,
-            max_hostcalls: DEFAULT_MAX_HOSTCALLS_PER_INVOCATION,
+            max_hostcalls: self.config.wasm_max_hostcalls.max(1),
         };
 
         let mut store = Store::new(&self.engine, state);

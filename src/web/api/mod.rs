@@ -233,6 +233,10 @@ pub fn router() -> Router<PlatformService> {
             get(search::search_list_docs).post(search::search_upsert_doc),
         )
         .route(
+            "/search/{id}/docs/batch",
+            post(search::search_upsert_docs_batch),
+        )
+        .route(
             "/search/{id}/docs/{doc_id}",
             delete(search::search_delete_doc),
         )

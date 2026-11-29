@@ -9,8 +9,8 @@
 
 | Dimension | Design Principle |
 | --- | --- |
-| **Deployment** | One binary (`ferropod`: `serve`, `dev`, `init`, `deploy`, `mcp`, `token`, `snapshot`, `settings`, `update`, `install-systemd`) + one `/data` directory. |
-| **Memory Budget & Profiles** | Idle RSS ~30–60 MiB. `Profile::Auto` (the default) inspects `/proc/meminfo` and Linux cgroup v1/v2 limits (`<= 1 GiB` → `low-mem`, `> 1 GiB` → `standard`) plus logical CPU cores to size worker threads, concurrency permits, user DB LRU caches, Wasm memory/cache limits, and upload caps. |
+| **Deployment** | One binary (`ferropod`: `serve`, `dev`, `init`, `deploy`, `mcp`, `token`, `snapshot`, `settings`, `update`, `install-systemd`, `install-openrc`) + one `/data` directory. |
+| **Memory Budget & Profiles** | Idle RSS ~30–60 MiB. `Profile::Auto` (the default) inspects `/proc/meminfo` and Linux cgroup v1/v2 limits (`<= 1 GiB` → `low-mem`, `< 8 GiB` → `standard`, `>= 8 GiB` → `high-perf`) plus logical CPU cores to size worker threads, concurrency permits, user DB LRU caches, Wasm memory/hostcall limits, search reader/writer budgets, and upload caps. |
 | **Disk-First Storage** | Disk (`turso` MVCC databases + content-addressed `/data/blobs`) is the source of truth; memory holds only bounded buffers, hot route/metadata caches, optional ephemeral KV/Queue caches, and OS page cache. |
 | **1 Core Service + 3 Thin Adapters** | All domain logic, RBAC scope enforcement, resource limits, and audit logging live once in `PlatformService`, exposed via HTTP (`/_api/v1/*`, `/_panel`, `/_ai/v1/*`, `/_realtime/*`, `/_blob/*`), MCP (`/_mcp`, `/mcp`, `ferropod mcp` stdio), and WIT Host Bindings (`ferropod:platform@0.2.0`). |
 | **Evolvability** | Every subsystem sits behind `core::traits` (`ProjectStore`, `SecretStore`, `TokenStore`, `RegistryStore`, `KvStore`, `QueueStore`, `ObjectStore`, `DbManager`, `LogStore`, `SearchStore`, `WorkerRuntime`) so single-node engines can later swap to distributed backends without breaking Workers or APIs. |
@@ -61,8 +61,8 @@
 │                         alert webhooks, backups config, KV/DB/Bucket/Cron/Queue registries      │
 │   • kv.db (MVCC)      : isolated user KV entries (permanent + TTL + ephemeral in-memory mode)   │
 │   • queue.db (MVCC)   : queues & jobs (4-layer peak shaving + optional ephemeral memory mode)   │
-│   • search.db (MVCC)  : BM25 + CJK bigram + fuzzy + cosine vector hybrid search indexes/docs    │
-│   • dbs/<id>.db       : per-project isolated DBs (LRU cache, DDL lock, PRAGMA foreign_keys, FTS)│
+│   • search.db + search/   : hybrid search (`turso` BM25/CJK/fuzzy/vector or pure-Rust `tantivy`)│
+│   • dbs/<id>.db       : per-project DBs (MVCC/WAL, cache_size_kb, LRU, FK, FTS, batch WIT)     │
 │   • logs/logs_YYYY_MM_DD.db : daily rotating log DBs (expired files dropped via fs::remove_file)│
 │   • blobs/<h0>/<h1>/<sha256>: streaming content-addressed files (64 KiB chunks, Range, GC)      │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -75,12 +75,12 @@
 ```text
 ferropod/
 ├── Cargo.toml
-├── Dockerfile / docker-compose.yml
+├── Dockerfile / Dockerfile.alpine / docker-compose.yml
 ├── wit/platform.wit
 ├── docs/ARCHITECTURE.md
 └── src/
     ├── lib.rs / main.rs       # CLI entry, fail-closed master key, .pending_restore, bootstrap
-    ├── config.rs              # Profile::Auto / low-mem / standard, cgroup RAM/CPU detection, TLS
+    ├── config.rs              # Profile::Auto / low-mem / standard / high-perf, cgroup detection, TLS
     ├── deploy_cli.rs          # Declarative ferropod.toml (`ferropod init` / `ferropod deploy`)
     ├── update.rs              # Fail-closed SHA-256 self-updater & graceful exec restart
     ├── core/
@@ -92,7 +92,7 @@ ferropod/
     ├── runtime/wasmtime/      # AOT .cwasm compiler/cache, ProxyPre, host_bindings, invoke,
     │                          #   DNS-pinned SSRF-safe outbound HTTP (wasi:http)
     ├── storage/               # Turso tx retry, core_store/*, kv_store, queue_store,
-    │                          #   search_store, user_db, log_store, blob_fs
+    │                          #   search_store + tantivy_search, user_db, log_store, blob_fs
     ├── dispatcher/            # Background maintenance, cron/queue loops, auto-backups, shutdown
     ├── gateway/               # Axum router, static hosting, Blob API, local/dynamic proxy,
     │                          #   rate-limit/auth/panel guards, native TLS/ACME + live reload
@@ -112,8 +112,8 @@ ferropod/
 | `core.db` | Apps, deployments, routes, AES-256-GCM secrets, hashed tokens, platform settings, AI providers & usage, alert webhooks, resource registries, cron jobs (with `timezone`) | Turso MVCC (`BEGIN CONCURRENT` + backoff retry); hot routing table & metadata cached in memory | Retained permanently; consistent backups via `ferropod snapshot` or scheduled `/_api/v1/backups` |
 | `kv.db` | User KV entries (`kv_entries`) | Turso MVCC isolated from `core.db` + bounded in-memory ephemeral cache | Supports both permanent keys (no TTL / `ttl_secs: 0`) and TTL keys (filtered on read + deleted in `LIMIT 500` batches) |
 | `queue.db` | Queues & jobs | Bounded `mpsc(4096)` micro-batch ingestion (`10ms` or `200` items/tx) + `Notify` wakeup + ordered per-queue `claim_batch` + optional in-memory ephemeral queue mode | ACK deletes immediately; pending retention (`7d`); lease reaper (`60s`); DLQ retained (`7d` low-mem / `14d` standard) then batch deleted |
-| `search.db` | Search indexes & JSON documents with optional float embeddings | Turso MVCC + concurrency semaphore (`8` concurrent queries) + bounded scan/doc limits | BM25 + CJK bigram + optional Levenshtein fuzzy + cosine vector hybrid scoring; retained until deleted |
-| `dbs/<id>.db` | Per-project isolated Turso databases + native FTS indexes (`/_api/v1/dbs/{id}/fts`) | MVCC concurrent DML; per-DB `RwLock` write lock for DDL; `PRAGMA foreign_keys` applied per DB config; LRU open-DB cap (`10` on 512 MiB `low-mem`, up to `128` on `standard`); bounded result sizes (`16 MiB` query) | Retained permanently; consistent snapshots include all user DBs |
+| `search.db` + `search/<id>/` | Search indexes & JSON documents with optional float embeddings | Dual engine: `turso` MVCC or pure-Rust `tantivy` (`MmapDirectory`, cached readers, batch ingest, profile-scaled concurrency & writer budget) | BM25 + CJK bigram + fuzzy/range/field sort + cosine vector rerank; `exclude_from_snapshot` option for rebuildable large indexes |
+| `dbs/<id>.db` | Per-project isolated Turso databases + native FTS indexes (`/_api/v1/dbs/{id}/fts`) | MVCC or WAL (`journal_mode`), configurable `PRAGMA cache_size`, per-DB `RwLock` DDL lock, `PRAGMA foreign_keys`, WIT `execute-batch`, LRU open-DB cap (`10` `low-mem` / `128` `standard` / `256` `high-perf`), scaled query result limits | Retained permanently; consistent snapshots include all user DBs unless `exclude_from_snapshot` is set |
 | `logs/logs_YYYY_MM_DD.db` | Access, runtime, queue, cron, audit, system logs | Non-blocking `try_send` (drops `debug` under backpressure) + 500ms/200-entry batch commit + live SSE broadcast | Default `7` days (configurable in Settings); expired day files deleted directly via `fs::remove_file` |
 | `/data/blobs/` | Static assets & Blob object payloads | Streaming 64 KiB chunks; atomic temp-file write + rename; cursor pagination (`x-next-cursor`), folder browsing, prefix deletion, CORS `Origin` matching | Unreferenced `sha256` entries queued to `blob_gc` and deleted asynchronously after grace period (`30s` default) |
 

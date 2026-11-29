@@ -645,7 +645,7 @@
   "updates.restartDone": "서버가 다시 온라인 상태입니다. 새로고침 중...",
   "updates.restartTimeout": "재시작 대기 시간이 초과되었습니다. 수동으로 새로고침하거나 서비스 로그를 확인하세요.",
   "updates.scriptsTitle": "원클릭 설치 및 업데이트 명령어",
-  "updates.scriptsSubtitle": "SHA-256 검증 및 systemd 설정을 포함해 Linux (x86_64/arm64) 및 macOS를 지원합니다",
+  "updates.scriptsSubtitle": "SHA-256 검증 및 systemd / OpenRC 설정을 포함해 Linux (glibc / Alpine musl, x86_64/arm64) 및 macOS를 지원합니다",
   "updates.scriptInstall": "원클릭 설치 스크립트 (Linux / macOS)",
   "updates.scriptUpdate": "원클릭 업데이트 스크립트",
   "updates.cliUpdate": "CLI 자체 업데이트",

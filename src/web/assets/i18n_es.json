@@ -645,7 +645,7 @@
   "updates.restartDone": "El servidor vuelve a estar en línea. Recargando...",
   "updates.restartTimeout": "Se agotó el tiempo esperando el reinicio. Actualiza manualmente o revisa los registros del servicio.",
   "updates.scriptsTitle": "Comandos de instalación y actualización en un clic",
-  "updates.scriptsSubtitle": "Compatible con Linux (x86_64/arm64) y macOS con verificación SHA-256 y configuración de systemd",
+  "updates.scriptsSubtitle": "Compatible con Linux (glibc / Alpine musl, x86_64/arm64) y macOS con verificación SHA-256 y configuración de systemd / OpenRC",
   "updates.scriptInstall": "Script de instalación en un clic (Linux / macOS)",
   "updates.scriptUpdate": "Script de actualización en un clic",
   "updates.cliUpdate": "Autoactualización CLI",

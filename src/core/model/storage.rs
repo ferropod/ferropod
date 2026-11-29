@@ -38,6 +38,10 @@ pub struct KvNamespaceOpts {
     pub rate_limit_rpm: Option<u32>,
 }
 
+fn default_db_journal_mode() -> String {
+    "mvcc".to_string()
+}
+
 /// User database registry metadata stored in `core.db`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserDbMeta {
@@ -60,6 +64,12 @@ pub struct UserDbMeta {
     pub query_timeout_ms: Option<u64>,
     #[serde(default)]
     pub rate_limit_rpm: Option<u32>,
+    #[serde(default = "default_db_journal_mode")]
+    pub journal_mode: String,
+    #[serde(default)]
+    pub cache_size_kb: Option<usize>,
+    #[serde(default)]
+    pub exclude_from_snapshot: bool,
     pub created_at: i64,
 }
 
@@ -76,6 +86,9 @@ pub struct UserDbOpts {
     pub read_only: Option<bool>,
     pub query_timeout_ms: Option<u64>,
     pub rate_limit_rpm: Option<u32>,
+    pub journal_mode: Option<String>,
+    pub cache_size_kb: Option<usize>,
+    pub exclude_from_snapshot: Option<bool>,
 }
 
 /// Stored KV entry value.

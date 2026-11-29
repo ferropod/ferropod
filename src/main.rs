@@ -130,6 +130,25 @@ enum Commands {
         #[arg(long, default_value = "/usr/local/bin/ferropod")]
         bin_path: PathBuf,
     },
+    /// Print a ready-to-use OpenRC init script (for Alpine Linux).
+    InstallOpenrc {
+        #[arg(long, default_value = "/var/lib/ferropod")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:80")]
+        bind: SocketAddr,
+        #[arg(long)]
+        https_bind: Option<SocketAddr>,
+        #[arg(long, value_delimiter = ',')]
+        acme_domain: Vec<String>,
+        #[arg(long)]
+        acme_email: Option<String>,
+        #[arg(long, default_value_t = false)]
+        http_redirect_https: bool,
+        #[arg(long, default_value = "auto")]
+        profile: Profile,
+        #[arg(long, default_value = "/usr/local/bin/ferropod")]
+        bin_path: PathBuf,
+    },
     /// Check for updates or self-update ferropod from GitHub Releases.
     #[command(visible_alias = "self-update")]
     Update {
@@ -142,7 +161,7 @@ enum Commands {
         /// Reinstall even if already running the target version.
         #[arg(long, default_value_t = false)]
         force: bool,
-        /// Do not automatically restart the systemd ferropod service after updating.
+        /// Do not automatically restart the systemd or OpenRC ferropod service after updating.
         #[arg(long, default_value_t = false)]
         no_restart: bool,
     },
@@ -360,6 +379,7 @@ fn render_systemd_unit(
         Profile::Auto => "auto",
         Profile::LowMem => "low-mem",
         Profile::Standard => "standard",
+        Profile::HighPerf => "high-perf",
     };
     let clean_bin = sanitize_systemd_field(&bin_path.to_string_lossy());
     let clean_data = sanitize_systemd_field(&data_dir.to_string_lossy());
@@ -409,6 +429,90 @@ LimitNOFILE=65535{cap_line}
 
 [Install]
 WantedBy=multi-user.target"
+    )
+}
+
+fn sanitize_openrc_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '\\' | '(' | ')' | '<' | '>'
+                )
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_openrc_service(
+    data_dir: &Path,
+    bind: SocketAddr,
+    https_bind: Option<SocketAddr>,
+    acme_domain: &[String],
+    acme_email: Option<&str>,
+    http_redirect_https: bool,
+    profile: Profile,
+    bin_path: &Path,
+) -> String {
+    let prof_str = match profile {
+        Profile::Auto => "auto",
+        Profile::LowMem => "low-mem",
+        Profile::Standard => "standard",
+        Profile::HighPerf => "high-perf",
+    };
+    let clean_bin = sanitize_openrc_field(&bin_path.to_string_lossy());
+    let clean_data = sanitize_openrc_field(&data_dir.to_string_lossy());
+    let mut args = format!("serve --profile {prof_str} --bind {bind} --data-dir {clean_data}");
+    if let Some(hb) = https_bind {
+        args.push_str(&format!(" --https-bind {hb}"));
+    }
+    for d in acme_domain {
+        let clean_d = sanitize_openrc_field(d);
+        if !clean_d.is_empty() {
+            args.push_str(&format!(" --acme-domain {clean_d}"));
+        }
+    }
+    if let Some(email) = acme_email {
+        let clean_email = sanitize_openrc_field(email);
+        if !clean_email.is_empty() {
+            args.push_str(&format!(" --acme-email {clean_email}"));
+        }
+    }
+    if http_redirect_https {
+        args.push_str(" --http-redirect-https");
+    }
+    format!(
+        "#!/sbin/openrc-run
+
+name=\"ferropod\"
+description=\"ferropod AI-Native Self-Hosted PaaS\"
+supervisor=\"supervise-daemon\"
+command=\"{clean_bin}\"
+command_args=\"{args}\"
+output_log=\"/var/log/ferropod.log\"
+error_log=\"/var/log/ferropod.log\"
+rc_ulimit=\"-n 65535\"
+respawn_delay=3
+respawn_max=0
+
+depend() {{
+    need net
+    after firewall
+}}
+
+start_pre() {{
+    if [ -r /etc/ferropod/ferropod.env ]; then
+        while IFS= read -r _fp_line || [ -n \"$_fp_line\" ]; do
+            case \"$_fp_line\" in
+                \"\"|\\#*) continue ;;
+                *=*) export \"${{_fp_line%%=*}}=${{_fp_line#*=}}\" ;;
+            esac
+        done < /etc/ferropod/ferropod.env
+    fi
+    checkpath --directory --mode 0750 \"{clean_data}\"
+}}"
     )
 }
 
@@ -556,10 +660,12 @@ fn main() -> Result<()> {
         Commands::Serve { profile, .. } => match profile.resolve() {
             Profile::LowMem => ferropod::config::detect_cpu_cores().clamp(1, 2),
             Profile::Standard | Profile::Auto => ferropod::config::detect_cpu_cores().clamp(2, 16),
+            Profile::HighPerf => ferropod::config::detect_cpu_cores().clamp(4, 64),
         },
         Commands::Dev { .. } => match Profile::Auto.resolve() {
             Profile::LowMem => ferropod::config::detect_cpu_cores().clamp(1, 2),
             Profile::Standard | Profile::Auto => ferropod::config::detect_cpu_cores().clamp(2, 16),
+            Profile::HighPerf => ferropod::config::detect_cpu_cores().clamp(4, 64),
         },
         _ => 2,
     };
@@ -584,9 +690,11 @@ async fn init_service(cfg: &Config) -> Result<PlatformService> {
         .migrate_from_legacy_core(core_store.database())
         .await?;
     let queue_store = Arc::new(TursoQueueStore::open(&cfg.queue_db_path()).await?);
-    let user_dbs = Arc::new(TursoUserDbManager::new(
+    let user_dbs = Arc::new(TursoUserDbManager::with_limits(
         cfg.user_dbs_dir(),
         cfg.max_open_user_dbs,
+        cfg.db_cache_size_kb,
+        cfg.db_max_query_result_bytes,
     )?);
     let blob_store = Arc::new(FsBlobStore::new(
         cfg.blobs_dir(),
@@ -756,6 +864,28 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
             println!("{unit}");
         }
+        Commands::InstallOpenrc {
+            data_dir,
+            bind,
+            https_bind,
+            acme_domain,
+            acme_email,
+            http_redirect_https,
+            profile,
+            bin_path,
+        } => {
+            let script = render_openrc_service(
+                &data_dir,
+                bind,
+                https_bind,
+                &acme_domain,
+                acme_email.as_deref(),
+                http_redirect_https,
+                profile,
+                &bin_path,
+            );
+            println!("{script}");
+        }
         Commands::Update {
             check,
             version,
@@ -800,13 +930,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 if !no_restart && res.new_version != res.previous_version {
                     #[cfg(target_os = "linux")]
                     {
-                        let active = tokio::process::Command::new("systemctl")
+                        let systemd_active = tokio::process::Command::new("systemctl")
                             .args(["is-active", "--quiet", "ferropod"])
                             .status()
                             .await
                             .map(|s| s.success())
                             .unwrap_or(false);
-                        if active {
+                        if systemd_active {
                             println!("Restarting systemd service `ferropod`...");
                             let st = tokio::process::Command::new("systemctl")
                                 .args(["restart", "ferropod"])
@@ -819,6 +949,33 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 ),
                                 Err(e) => {
                                     eprintln!("Warning: failed to restart systemd service: {e}")
+                                }
+                            }
+                        } else {
+                            let openrc_active = tokio::process::Command::new("rc-service")
+                                .args(["ferropod", "status"])
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .await
+                                .map(|s| s.success())
+                                .unwrap_or(false);
+                            if openrc_active {
+                                println!("Restarting OpenRC service `ferropod`...");
+                                let st = tokio::process::Command::new("rc-service")
+                                    .args(["ferropod", "restart"])
+                                    .status()
+                                    .await;
+                                match st {
+                                    Ok(s) if s.success() => {
+                                        println!("OpenRC service `ferropod` restarted.")
+                                    }
+                                    Ok(s) => eprintln!(
+                                        "Warning: `rc-service ferropod restart` exited with {s}"
+                                    ),
+                                    Err(e) => {
+                                        eprintln!("Warning: failed to restart OpenRC service: {e}")
+                                    }
                                 }
                             }
                         }
@@ -1058,6 +1215,28 @@ mod tests {
         assert!(!unit.contains("\nEvil=1"));
         assert!(!unit.contains("\nExecStartPost="));
         assert!(!unit.contains("\nUser=nobody"));
+    }
+
+    #[test]
+    fn openrc_service_strips_shell_metachars_and_loads_env() {
+        let script = render_openrc_service(
+            Path::new("/var/lib/ferropod\";rm -rf /"),
+            "0.0.0.0:80".parse().unwrap(),
+            Some("0.0.0.0:443".parse().unwrap()),
+            &["app.example.com$(id)\n".to_string()],
+            Some("ops@example.com`whoami`"),
+            true,
+            Profile::LowMem,
+            Path::new("/usr/local/bin/ferropod"),
+        );
+        assert!(script.starts_with("#!/sbin/openrc-run\n"));
+        assert!(script.contains("supervisor=\"supervise-daemon\""));
+        assert!(script.contains("/etc/ferropod/ferropod.env"));
+        assert!(script.contains("--https-bind 0.0.0.0:443"));
+        assert!(script.contains("--http-redirect-https"));
+        assert!(!script.contains("rm -rf"));
+        assert!(!script.contains("$(id)"));
+        assert!(!script.contains("`whoami`"));
     }
 
     #[tokio::test]

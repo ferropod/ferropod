@@ -4,5 +4,6 @@ pub mod kv_store;
 pub mod log_store;
 pub mod queue_store;
 pub mod search_store;
+pub mod tantivy_search;
 pub mod tx;
 pub mod user_db;

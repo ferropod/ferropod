@@ -150,7 +150,9 @@ mod tests {
         let cipher = Aes256Gcm::new_from_slice(&legacy_key).unwrap();
         let nonce_bytes = [7u8; 12];
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ct = cipher.encrypt(nonce, b"legacy-secret-value".as_ref()).unwrap();
+        let ct = cipher
+            .encrypt(nonce, b"legacy-secret-value".as_ref())
+            .unwrap();
 
         let crypto = Crypto::from_master_key(master);
         let pt = crypto.decrypt_secret(&nonce_bytes, &ct).unwrap();

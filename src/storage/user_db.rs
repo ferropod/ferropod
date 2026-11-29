@@ -10,9 +10,9 @@ use turso::{transaction::TransactionBehavior, Database, Value as TursoValue};
 
 use crate::core::model::{FerroError, QueryResult, Result, SqlValue};
 use crate::core::traits::{DbManager, RowVisitor};
-use crate::storage::core_store::get_cached_user_db_foreign_keys;
+use crate::storage::core_store::{get_cached_user_db_opts, UserDbRuntimeOpts};
 use crate::storage::tx::{
-    checkpoint_db, connect_db, copy_db_with_sidecars, map_turso_err, open_turso_db,
+    checkpoint_db, connect_db, copy_db_with_sidecars, map_turso_err, open_turso_db_with_opts,
     sql_value_to_turso, turso_value_to_json, with_retry,
 };
 
@@ -47,17 +47,30 @@ struct CachedUserDb {
 pub struct TursoUserDbManager {
     dbs_dir: PathBuf,
     max_open: usize,
+    default_cache_size_kb: usize,
+    max_query_result_bytes: usize,
     cache: Mutex<HashMap<String, CachedUserDb>>,
     seq: AtomicU64,
 }
 
 impl TursoUserDbManager {
     pub fn new(dbs_dir: PathBuf, max_open: usize) -> Result<Self> {
+        Self::with_limits(dbs_dir, max_open, 4_096, MAX_QUERY_RESULT_BYTES)
+    }
+
+    pub fn with_limits(
+        dbs_dir: PathBuf,
+        max_open: usize,
+        default_cache_size_kb: usize,
+        max_query_result_bytes: usize,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&dbs_dir)
             .map_err(|e| FerroError::Internal(anyhow!("failed to create user dbs dir: {e}")))?;
         Ok(Self {
             dbs_dir,
             max_open: max_open.max(2),
+            default_cache_size_kb: default_cache_size_kb.max(1024),
+            max_query_result_bytes: max_query_result_bytes.max(1024 * 1024),
             cache: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
         })
@@ -87,7 +100,9 @@ impl TursoUserDbManager {
         }
 
         let path = self.db_file_path(db_id)?;
-        let db = open_turso_db(&path).await?;
+        let opts = self.runtime_opts(db_id);
+        let cache_kb = opts.cache_size_kb.or(Some(self.default_cache_size_kb));
+        let db = open_turso_db_with_opts(&path, &opts.journal_mode, cache_kb).await?;
         let ddl_lock = Arc::new(RwLock::new(()));
 
         let mut guard = self.cache.lock().await;
@@ -369,11 +384,15 @@ fn contains_ddl_or_pragma(stmts: &[(String, Vec<SqlValue>)]) -> bool {
 }
 
 impl TursoUserDbManager {
-    fn foreign_keys_enabled(&self, db_id: &str) -> bool {
+    fn runtime_opts(&self, db_id: &str) -> UserDbRuntimeOpts {
         self.dbs_dir
             .parent()
-            .map(|data_dir| get_cached_user_db_foreign_keys(data_dir, db_id))
-            .unwrap_or(false)
+            .map(|data_dir| get_cached_user_db_opts(data_dir, db_id))
+            .unwrap_or_default()
+    }
+
+    fn foreign_keys_enabled(&self, db_id: &str) -> bool {
+        self.runtime_opts(db_id).foreign_keys
     }
 
     async fn query_inner(
@@ -409,10 +428,11 @@ impl TursoUserDbManager {
             for i in 0..col_count {
                 let v = row.get_value(i).map_err(map_turso_err)?;
                 total_bytes = total_bytes.saturating_add(estimate_turso_value_bytes(&v));
-                if total_bytes > MAX_QUERY_RESULT_BYTES {
-                    return Err(FerroError::InvalidArgument(
-                        "query result exceeded 16 MiB memory limit".into(),
-                    ));
+                if total_bytes > self.max_query_result_bytes {
+                    let limit_mb = self.max_query_result_bytes / (1024 * 1024);
+                    return Err(FerroError::InvalidArgument(format!(
+                        "query result exceeded {limit_mb} MiB memory limit"
+                    )));
                 }
                 vals.push(turso_value_to_json(v));
             }
@@ -500,7 +520,9 @@ impl DbManager for TursoUserDbManager {
             validate_user_db_write_sql(sql)?;
         }
         let (db, ddl_lock) = self.get_or_open(db_id).await?;
-        let fk_enabled = self.foreign_keys_enabled(db_id);
+        let opts = self.runtime_opts(db_id);
+        let fk_enabled = opts.foreign_keys;
+        let is_wal = opts.journal_mode.eq_ignore_ascii_case("wal");
         let is_ddl = contains_ddl_or_pragma(&stmts);
         if is_ddl {
             let _write_guard = ddl_lock.write().await;
@@ -525,6 +547,11 @@ impl DbManager for TursoUserDbManager {
             Ok(total)
         } else {
             let _read_guard = ddl_lock.read().await;
+            let tx_behavior = if is_wal {
+                TransactionBehavior::Immediate
+            } else {
+                TransactionBehavior::Concurrent
+            };
             with_retry(|| {
                 let db = db.clone();
                 let stmts = stmts.clone();
@@ -532,9 +559,7 @@ impl DbManager for TursoUserDbManager {
                     let mut conn = db.connect()?;
                     let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
                     apply_foreign_keys_pragma(&conn, fk_enabled).await;
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Concurrent)
-                        .await?;
+                    let tx = conn.transaction_with_behavior(tx_behavior).await?;
                     let mut total = 0u64;
                     for (sql, params) in &stmts {
                         let turso_params: Vec<TursoValue> =
@@ -586,6 +611,17 @@ impl DbManager for TursoUserDbManager {
             checkpoint_db(&db).await;
         }
         Ok(())
+    }
+
+    async fn invalidate_open_db(&self, db_id: &str) {
+        let removed = {
+            let mut guard = self.cache.lock().await;
+            guard.remove(db_id)
+        };
+        if let Some(entry) = removed {
+            let _write_guard = entry.ddl_lock.write().await;
+            checkpoint_db(&entry.db).await;
+        }
     }
 }
 

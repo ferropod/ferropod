@@ -110,6 +110,9 @@ impl PlatformService {
             .resolve_resource_owner(caller, opts.project_id.as_deref(), "search indexes")
             .await?;
         opts.project_id = resolved_pid.clone();
+        if opts.writer_budget_mb.is_none() {
+            opts.writer_budget_mb = Some(self.config.search_default_writer_budget_mb);
+        }
 
         let meta = self.search.create_index_with_opts(name, opts).await?;
         self.audit(
@@ -154,8 +157,11 @@ impl PlatformService {
         }
         if let Some(wb) = opts.writer_budget_mb {
             if wb > 0 {
-                meta.writer_budget_mb = wb.clamp(1, 256);
+                meta.writer_budget_mb = wb.clamp(1, 512);
             }
+        }
+        if let Some(excl) = opts.exclude_from_snapshot {
+            meta.exclude_from_snapshot = excl;
         }
         if let Some(md) = opts.max_docs {
             meta.max_docs = if md == 0 { None } else { Some(md) };
@@ -282,6 +288,31 @@ impl PlatformService {
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
         let _permit = self.acquire_search_permit(&meta.id, &meta.name).await?;
         self.search.upsert_doc(&meta.id, doc).await
+    }
+
+    pub async fn upsert_search_docs_batch(
+        &self,
+        caller: &Caller,
+        id_or_name: &str,
+        docs: Vec<serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>> {
+        if docs.len() > 1_000 {
+            return Err(FerroError::InvalidArgument(format!(
+                "search batch has {} docs (max 1000)",
+                docs.len()
+            )));
+        }
+        let meta = self
+            .resolve_search_index_for_caller(caller, id_or_name)
+            .await?;
+        Self::require_resource_write(
+            caller,
+            meta.project_id.as_deref(),
+            &format!("search index '{}'", meta.name),
+        )?;
+        self.enforce_search_rate_limit(&meta, &caller.actor)?;
+        let _permit = self.acquire_search_permit(&meta.id, &meta.name).await?;
+        self.search.upsert_docs_batch(&meta.id, docs).await
     }
 
     pub async fn delete_search_doc(

@@ -31,6 +31,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check POSIX shell syntax (install.sh)
+        run: sh -n scripts/install.sh
+
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 

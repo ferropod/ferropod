@@ -128,7 +128,6 @@ pub(super) struct CreateTokenReq {
     expires_in_days: Option<i64>,
 }
 
-
 pub(super) fn runtime_routes(prefix: &str) -> Router<PlatformService> {
     Router::new()
         .route(prefix, get(list_projects).post(create_project))
@@ -168,7 +167,6 @@ pub(super) fn runtime_routes(prefix: &str) -> Router<PlatformService> {
             delete(delete_secret),
         )
 }
-
 
 pub(super) async fn list_projects(
     State(svc): State<PlatformService>,
@@ -587,7 +585,6 @@ pub(super) async fn revoke_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateCronReq {
     name: String,
@@ -692,4 +689,3 @@ pub(super) async fn cron_run(
     let ran = svc.trigger_cron_job(&caller, &id).await.map_err(ApiError)?;
     Ok(Json(ran))
 }
-

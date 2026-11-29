@@ -28,32 +28,75 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             cross: false
+            musl_container: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             cross: false
+            musl_container: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: false
+            musl_container: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            cross: false
+            musl_container: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.musl_container }}
         with:
           targets: ${{ matrix.cross && matrix.target || '' }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !matrix.musl_container }}
         with:
           key: release-${{ matrix.target }}
+
+      - name: Cache Cargo registry & musl target
+        if: ${{ matrix.musl_container }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/${{ matrix.target }}
+          key: release-musl-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            release-musl-${{ matrix.target }}-
 
       - name: Build release binary
         shell: bash
         run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
+          if [ "${{ matrix.musl_container }}" = "true" ]; then
+            mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" "target/${{ matrix.target }}"
+            docker run --rm \
+              -v "$PWD:/app" \
+              -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
+              -v "$HOME/.cargo/git:/usr/local/cargo/git" \
+              -e "TARGET=${{ matrix.target }}" \
+              -e "HOST_UID=$(id -u)" \
+              -e "HOST_GID=$(id -g)" \
+              -w /app \
+              rust:1-alpine sh -eu -c '
+                apk add --no-cache build-base pkgconf
+                cargo build --release --locked --target "$TARGET"
+                strip "target/$TARGET/release/ferropod"
+                chown -R "$HOST_UID:$HOST_GID" "target/$TARGET" /usr/local/cargo/registry /usr/local/cargo/git
+              '
+            BIN="target/${{ matrix.target }}/release/ferropod"
+          elif [ "${{ matrix.cross }}" = "true" ]; then
             cargo build --release --locked --target "${{ matrix.target }}"
             BIN="target/${{ matrix.target }}/release/ferropod"
+            strip "$BIN"
           else
             cargo build --release --locked
             BIN="target/release/ferropod"
+            strip "$BIN"
           fi
-          strip "$BIN"
           echo "BIN_PATH=$BIN" >> "$GITHUB_ENV"
 
       - name: Package tarball
@@ -145,7 +188,7 @@ jobs:
             type=semver,pattern={{major}}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
-      - name: Build and push multi-arch image
+      - name: Build and push multi-arch image (Debian)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -155,3 +198,28 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Extract Alpine Docker metadata
+        id: meta-alpine
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            suffix=-alpine
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=alpine,enable=${{ !contains(github.ref_name, '-') }},suffix=
+
+      - name: Build and push multi-arch image (Alpine)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.alpine
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-alpine.outputs.tags }}
+          labels: ${{ steps.meta-alpine.outputs.labels }}
+          cache-from: type=gha,scope=alpine
+          cache-to: type=gha,mode=max,scope=alpine

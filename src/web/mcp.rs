@@ -794,11 +794,10 @@ async fn run_tool(
                             SearchQueryInput {
                                 query,
                                 fuzzy,
-                                sort: None,
                                 limit: Some(limit),
-                                facets: HashMap::new(),
                                 vector,
                                 alpha,
+                                ..Default::default()
                             },
                         )
                         .await?;

@@ -645,7 +645,7 @@
   "updates.restartDone": "伺服器已恢復上線，即將重新載入頁面...",
   "updates.restartTimeout": "等待重新啟動逾時，請手動重新整理頁面或檢查主機服務狀態。",
   "updates.scriptsTitle": "一鍵安裝與更新指令",
-  "updates.scriptsSubtitle": "支援 Linux (x86_64/arm64) 與 macOS，提供 SHA-256 驗證與 systemd 自動設定",
+  "updates.scriptsSubtitle": "支援 Linux (glibc / Alpine musl, x86_64/arm64) 與 macOS，提供 SHA-256 驗證與 systemd / OpenRC 自動設定",
   "updates.scriptInstall": "一鍵安裝指令碼 (Linux / macOS)",
   "updates.scriptUpdate": "一鍵更新指令碼",
   "updates.cliUpdate": "CLI 自我更新",

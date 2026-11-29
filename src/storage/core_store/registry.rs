@@ -11,12 +11,12 @@ use crate::core::traits::RegistryStore;
 use crate::storage::tx::{connect_db, map_turso_err, with_retry};
 
 use super::{
-    opt_blob, opt_blob_param, opt_i64, opt_text, opt_text_param,
-    remove_cached_user_db_foreign_keys, set_cached_user_db_foreign_keys, TursoCoreStore,
+    opt_blob, opt_blob_param, opt_i64, opt_text, opt_text_param, remove_cached_user_db_opts,
+    set_cached_user_db_opts, TursoCoreStore, UserDbRuntimeOpts,
 };
 
 const SELECT_USER_DB: &str =
-    "SELECT id, name, project_id, created_at, resource_group, description, max_rows, max_size_mb, foreign_keys, read_only, query_timeout_ms, rate_limit_rpm FROM user_databases";
+    "SELECT id, name, project_id, created_at, resource_group, description, max_rows, max_size_mb, foreign_keys, read_only, query_timeout_ms, rate_limit_rpm, journal_mode, cache_size_kb, exclude_from_snapshot FROM user_databases";
 
 const SELECT_KV_NAMESPACE: &str =
     "SELECT name, project_id, created_at, resource_group, description, default_ttl_secs, default_ephemeral, max_value_bytes, max_keys, rate_limit_rpm FROM kv_namespaces";
@@ -24,6 +24,13 @@ const SELECT_KV_NAMESPACE: &str =
 const SELECT_CRON_JOB: &str = "SELECT id, name, project_id, schedule, target, enabled, \
      last_run_at, last_status, created_at, updated_at, description, timezone, timeout_ms, max_retries \
      FROM cron_jobs";
+
+fn normalize_journal_mode_col(raw: Option<String>) -> String {
+    match raw.as_deref() {
+        Some(m) if m.eq_ignore_ascii_case("wal") => "wal".to_string(),
+        _ => "mvcc".to_string(),
+    }
+}
 
 fn row_to_user_db(row: &turso::Row) -> Result<UserDbMeta> {
     Ok(UserDbMeta {
@@ -43,6 +50,11 @@ fn row_to_user_db(row: &turso::Row) -> Result<UserDbMeta> {
         rate_limit_rpm: opt_i64(row, 11)?
             .and_then(|v| u32::try_from(v).ok())
             .filter(|v| *v > 0),
+        journal_mode: normalize_journal_mode_col(opt_text(row, 12)?),
+        cache_size_kb: opt_i64(row, 13)?
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v > 0),
+        exclude_from_snapshot: opt_i64(row, 14)?.unwrap_or(0) != 0,
     })
 }
 
@@ -111,6 +123,9 @@ impl RegistryStore for TursoCoreStore {
         let read_only = opts.read_only.unwrap_or(false);
         let query_timeout_ms = opts.query_timeout_ms.filter(|v| *v > 0);
         let rate_limit_rpm = opts.rate_limit_rpm.filter(|v| *v > 0);
+        let journal_mode = normalize_journal_mode_col(opts.journal_mode);
+        let cache_size_kb = opts.cache_size_kb.filter(|v| *v > 0);
+        let exclude_from_snapshot = opts.exclude_from_snapshot.unwrap_or(false);
         let proj_s = opts.project_id;
         let group = opts.group;
         with_retry(|| {
@@ -120,11 +135,12 @@ impl RegistryStore for TursoCoreStore {
             let proj_s = proj_s.clone();
             let group = group.clone();
             let description = description.clone();
+            let journal_mode = journal_mode.clone();
             async move {
                 let conn = db.connect()?;
                 conn.execute(
-                    "INSERT INTO user_databases (id, name, project_id, created_at, resource_group, description, max_rows, max_size_mb, foreign_keys, read_only, query_timeout_ms, rate_limit_rpm)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    "INSERT INTO user_databases (id, name, project_id, created_at, resource_group, description, max_rows, max_size_mb, foreign_keys, read_only, query_timeout_ms, rate_limit_rpm, journal_mode, cache_size_kb, exclude_from_snapshot)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     vec![
                         TursoValue::Text(id_s),
                         TursoValue::Text(name_s),
@@ -146,6 +162,11 @@ impl RegistryStore for TursoCoreStore {
                         rate_limit_rpm
                             .map(|v| TursoValue::Integer(v as i64))
                             .unwrap_or(TursoValue::Null),
+                        TursoValue::Text(journal_mode),
+                        cache_size_kb
+                            .map(|v| TursoValue::Integer(v as i64))
+                            .unwrap_or(TursoValue::Null),
+                        TursoValue::Integer(if exclude_from_snapshot { 1 } else { 0 }),
                     ],
                 )
                 .await
@@ -153,21 +174,31 @@ impl RegistryStore for TursoCoreStore {
         })
         .await?;
         if let Some(data_dir) = self.db_path.parent() {
-            set_cached_user_db_foreign_keys(data_dir, id, foreign_keys);
+            set_cached_user_db_opts(
+                data_dir,
+                id,
+                UserDbRuntimeOpts {
+                    foreign_keys,
+                    journal_mode,
+                    cache_size_kb,
+                },
+            );
         }
         Ok(())
     }
 
     async fn update_user_db(&self, meta: &UserDbMeta) -> Result<()> {
-        let m = meta.clone();
+        let mut m = meta.clone();
+        m.journal_mode = normalize_journal_mode_col(Some(m.journal_mode.clone()));
+        m.cache_size_kb = m.cache_size_kb.filter(|v| *v > 0);
         let affected = with_retry(|| {
             let db = self.db.clone();
             let m = m.clone();
             async move {
                 let conn = db.connect()?;
                 conn.execute(
-                    "UPDATE user_databases SET resource_group = ?1, description = ?2, max_rows = ?3, max_size_mb = ?4, foreign_keys = ?5, read_only = ?6, query_timeout_ms = ?7, rate_limit_rpm = ?8
-                     WHERE id = ?9",
+                    "UPDATE user_databases SET resource_group = ?1, description = ?2, max_rows = ?3, max_size_mb = ?4, foreign_keys = ?5, read_only = ?6, query_timeout_ms = ?7, rate_limit_rpm = ?8, journal_mode = ?9, cache_size_kb = ?10, exclude_from_snapshot = ?11
+                     WHERE id = ?12",
                     vec![
                         opt_text_param(m.group),
                         opt_text_param(m.description),
@@ -187,6 +218,11 @@ impl RegistryStore for TursoCoreStore {
                             .filter(|v| *v > 0)
                             .map(|v| TursoValue::Integer(v as i64))
                             .unwrap_or(TursoValue::Null),
+                        TursoValue::Text(m.journal_mode),
+                        m.cache_size_kb
+                            .map(|v| TursoValue::Integer(v as i64))
+                            .unwrap_or(TursoValue::Null),
+                        TursoValue::Integer(if m.exclude_from_snapshot { 1 } else { 0 }),
                         TursoValue::Text(m.id),
                     ],
                 )
@@ -198,7 +234,15 @@ impl RegistryStore for TursoCoreStore {
             return Err(FerroError::NotFound(format!("user db '{}'", meta.id)));
         }
         if let Some(data_dir) = self.db_path.parent() {
-            set_cached_user_db_foreign_keys(data_dir, &meta.id, meta.foreign_keys);
+            set_cached_user_db_opts(
+                data_dir,
+                &meta.id,
+                UserDbRuntimeOpts {
+                    foreign_keys: meta.foreign_keys,
+                    journal_mode: m.journal_mode,
+                    cache_size_kb: m.cache_size_kb,
+                },
+            );
         }
         Ok(())
     }
@@ -222,7 +266,7 @@ impl RegistryStore for TursoCoreStore {
         })
         .await?;
         if let Some(data_dir) = self.db_path.parent() {
-            remove_cached_user_db_foreign_keys(data_dir, id);
+            remove_cached_user_db_opts(data_dir, id);
         }
         Ok(())
     }

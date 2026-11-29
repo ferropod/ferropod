@@ -51,7 +51,6 @@ pub(super) struct ReplayDlqReq {
     job_ids: Option<Vec<i64>>,
 }
 
-
 pub(super) async fn queue_list(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -248,4 +247,3 @@ pub(super) async fn queue_purge(
     let count = svc.queue_purge(&caller, &name).await.map_err(ApiError)?;
     Ok(Json(serde_json::json!({ "purged": count })))
 }
-

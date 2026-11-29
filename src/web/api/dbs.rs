@@ -23,6 +23,9 @@ pub(super) struct CreateDbReq {
     read_only: Option<bool>,
     query_timeout_ms: Option<u64>,
     rate_limit_rpm: Option<u32>,
+    journal_mode: Option<String>,
+    cache_size_kb: Option<usize>,
+    exclude_from_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +38,9 @@ pub(super) struct UpdateDbReq {
     read_only: Option<bool>,
     query_timeout_ms: Option<u64>,
     rate_limit_rpm: Option<u32>,
+    journal_mode: Option<String>,
+    cache_size_kb: Option<usize>,
+    exclude_from_snapshot: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,7 +61,6 @@ pub(super) struct DbStatementItem {
     #[serde(default)]
     params: Vec<SqlValue>,
 }
-
 
 pub(super) async fn db_list(
     State(svc): State<PlatformService>,
@@ -87,6 +92,9 @@ pub(super) async fn db_create(
                 read_only: req.read_only,
                 query_timeout_ms: req.query_timeout_ms,
                 rate_limit_rpm: req.rate_limit_rpm,
+                journal_mode: req.journal_mode,
+                cache_size_kb: req.cache_size_kb,
+                exclude_from_snapshot: req.exclude_from_snapshot,
             },
         )
         .await
@@ -116,6 +124,9 @@ pub(super) async fn db_update(
                 read_only: req.read_only,
                 query_timeout_ms: req.query_timeout_ms,
                 rate_limit_rpm: req.rate_limit_rpm,
+                journal_mode: req.journal_mode,
+                cache_size_kb: req.cache_size_kb,
+                exclude_from_snapshot: req.exclude_from_snapshot,
             },
         )
         .await
@@ -246,4 +257,3 @@ pub(super) async fn db_fts_query(
         .map_err(ApiError)?;
     Ok(Json(res))
 }
-

@@ -57,7 +57,6 @@ pub(super) struct KvListQuery {
     limit: Option<usize>,
 }
 
-
 pub(super) async fn kv_create_namespace(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -226,4 +225,3 @@ pub(super) async fn kv_delete(
     svc.kv_delete(&caller, &ns, &key).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
-

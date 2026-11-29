@@ -645,7 +645,7 @@
   "updates.restartDone": "サーバーがオンラインに戻りました。再読み込みしています...",
   "updates.restartTimeout": "再起動の待機がタイムアウトしました。手動でページを再読み込みするか、サービスログを確認してください。",
   "updates.scriptsTitle": "ワンクリック インストール / 更新コマンド",
-  "updates.scriptsSubtitle": "Linux (x86_64/arm64) と macOS に対応（SHA-256 検証および systemd セットアップ付き）",
+  "updates.scriptsSubtitle": "Linux (glibc / Alpine musl, x86_64/arm64) と macOS に対応（SHA-256 検証および systemd / OpenRC セットアップ付き）",
   "updates.scriptInstall": "ワンクリックインストールスクリプト (Linux / macOS)",
   "updates.scriptUpdate": "ワンクリック更新スクリプト",
   "updates.cliUpdate": "CLI 自己アップデート",

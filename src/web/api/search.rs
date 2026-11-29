@@ -16,10 +16,12 @@ pub(super) struct CreateSearchIndexReq {
     name: String,
     project_id: Option<String>,
     description: Option<String>,
+    engine: Option<String>,
     tokenizer: Option<String>,
     writer_budget_mb: Option<usize>,
     max_docs: Option<usize>,
     rate_limit_rpm: Option<u32>,
+    exclude_from_snapshot: Option<bool>,
     schema: Option<Vec<SearchFieldSchema>>,
     facet_fields: Option<Vec<String>>,
 }
@@ -31,6 +33,7 @@ pub(super) struct UpdateSearchIndexReq {
     writer_budget_mb: Option<usize>,
     max_docs: Option<usize>,
     rate_limit_rpm: Option<u32>,
+    exclude_from_snapshot: Option<bool>,
 }
 
 pub(super) async fn search_list_indexes(
@@ -57,10 +60,12 @@ pub(super) async fn search_create_index(
                 group: req.group,
                 project_id: req.project_id,
                 description: req.description,
+                engine: req.engine,
                 tokenizer: req.tokenizer,
                 writer_budget_mb: req.writer_budget_mb,
                 max_docs: req.max_docs,
                 rate_limit_rpm: req.rate_limit_rpm,
+                exclude_from_snapshot: req.exclude_from_snapshot,
                 schema: req.schema,
                 facet_fields: req.facet_fields,
             },
@@ -85,10 +90,12 @@ pub(super) async fn search_update_index(
                 group: req.group,
                 project_id: None,
                 description: req.description,
+                engine: None,
                 tokenizer: None,
                 writer_budget_mb: req.writer_budget_mb,
                 max_docs: req.max_docs,
                 rate_limit_rpm: req.rate_limit_rpm,
+                exclude_from_snapshot: req.exclude_from_snapshot,
                 schema: None,
                 facet_fields: None,
             },
@@ -162,6 +169,39 @@ pub(super) async fn search_upsert_doc(
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
+pub(super) async fn search_upsert_docs_batch(
+    State(svc): State<PlatformService>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller = authenticate_caller(&svc, &headers, None).await?;
+    let docs = match body {
+        serde_json::Value::Array(arr) => arr,
+        serde_json::Value::Object(mut obj) => match obj.remove("docs") {
+            Some(serde_json::Value::Array(arr)) => arr,
+            _ => {
+                return Err(ApiError(crate::core::model::FerroError::InvalidArgument(
+                    "expected JSON array or { \"docs\": [...] }".into(),
+                )));
+            }
+        },
+        _ => {
+            return Err(ApiError(crate::core::model::FerroError::InvalidArgument(
+                "expected JSON array or { \"docs\": [...] }".into(),
+            )));
+        }
+    };
+    let saved = svc
+        .upsert_search_docs_batch(&caller, &id, docs)
+        .await
+        .map_err(ApiError)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "count": saved.len(), "docs": saved })),
+    ))
+}
+
 pub(super) async fn search_delete_doc(
     State(svc): State<PlatformService>,
     headers: HeaderMap,
@@ -188,4 +228,3 @@ pub(super) async fn search_query_index(
         .map_err(ApiError)?;
     Ok(Json(res))
 }
-

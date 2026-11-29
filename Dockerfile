@@ -31,7 +31,7 @@ RUN apt-get update \
 COPY --from=builder /app/target/release/ferropod /usr/local/bin/ferropod
 
 ENV FERROPOD_DOCKER=1 \
-    FERROPOD_PROFILE=low-mem \
+    FERROPOD_PROFILE=auto \
     FERROPOD_BIND=0.0.0.0:8080 \
     FERROPOD_DATA_DIR=/data
 

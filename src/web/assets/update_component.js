@@ -548,8 +548,8 @@ class FpSystemUpdates extends HTMLElement {
 
   renderScriptsPanel() {
     const repo = (this._info && this._info.repo) || 'ferropod/ferropod';
-    const installCmd = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/scripts/install.sh | sudo bash`;
-    const updateScriptCmd = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/scripts/install.sh | sudo bash -s -- --update`;
+    const installCmd = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/scripts/install.sh | sudo sh`;
+    const updateScriptCmd = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/scripts/install.sh | sudo sh -s -- --update`;
     const cliUpdateCmd = `ferropod update`;
     const dockerUpdateCmd = `docker compose pull && docker compose up -d`;
 
@@ -641,9 +641,11 @@ class FpSystemUpdates extends HTMLElement {
     const repo = info.repo || 'ferropod/ferropod';
     const modeLabel = info.install_mode === 'systemd'
       ? 'systemd'
-      : info.install_mode === 'docker'
-        ? 'Docker'
-        : (info.install_mode || '-');
+      : info.install_mode === 'openrc'
+        ? 'OpenRC'
+        : info.install_mode === 'docker'
+          ? 'Docker'
+          : (info.install_mode || '-');
 
     this.shadowRoot.innerHTML = `
       <div class="page-head">

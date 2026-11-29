@@ -10,6 +10,15 @@ use crate::core::model::{FerroError, Result, SqlValue};
 
 /// Open a local Turso database, creating parent directories and enabling MVCC when supported.
 pub async fn open_turso_db(path: &Path) -> Result<Database> {
+    open_turso_db_with_opts(path, "mvcc", None).await
+}
+
+/// Open a local Turso database with explicit journal mode (`mvcc` or `wal`) and optional page cache size (KiB).
+pub async fn open_turso_db_with_opts(
+    path: &Path,
+    journal_mode: &str,
+    cache_size_kb: Option<usize>,
+) -> Result<Database> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -27,16 +36,31 @@ pub async fn open_turso_db(path: &Path) -> Result<Database> {
     let conn = db
         .connect()
         .map_err(|e| FerroError::Internal(anyhow!("failed to connect turso db {path_str}: {e}")))?;
-    enable_mvcc_or_wal(&conn).await;
+    configure_connection(&conn, journal_mode, cache_size_kb).await;
     Ok(db)
+}
+
+async fn configure_connection(conn: &Connection, journal_mode: &str, cache_size_kb: Option<usize>) {
+    let _ = conn.busy_timeout(Duration::from_millis(5_000));
+    let target_mode = if journal_mode.eq_ignore_ascii_case("wal") {
+        "'wal'"
+    } else {
+        "'mvcc'"
+    };
+    if let Err(e) = conn.pragma_update("journal_mode", target_mode).await {
+        warn!(error = %e, mode = target_mode, "journal_mode pragma unavailable, keeping default journal mode");
+    }
+    if let Some(kb) = cache_size_kb.filter(|k| *k > 0) {
+        let neg_kb = -i64::try_from(kb).unwrap_or(i64::MAX);
+        if let Err(e) = conn.pragma_update("cache_size", neg_kb).await {
+            warn!(error = %e, cache_size_kb = kb, "cache_size pragma unavailable");
+        }
+    }
 }
 
 /// Configure MVCC journal mode (falling back gracefully to default WAL) and busy timeout.
 pub async fn enable_mvcc_or_wal(conn: &Connection) {
-    let _ = conn.busy_timeout(Duration::from_millis(5_000));
-    if let Err(e) = conn.pragma_update("journal_mode", "'mvcc'").await {
-        warn!(error = %e, "MVCC journal_mode pragma unavailable, keeping default journal mode");
-    }
+    configure_connection(conn, "mvcc", None).await;
 }
 
 /// Connect to a Turso `Database` with a 5s busy timeout configured.

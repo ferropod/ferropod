@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::TryStreamExt;
@@ -373,6 +371,28 @@ impl wit_db::Host for HostState {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn execute_batch(
+        &mut self,
+        binding: String,
+        statements: Vec<wit_db::SqlStatement>,
+    ) -> std::result::Result<u64, String> {
+        self.consume_hostcall("db.execute_batch")?;
+        let db_id = self.resolve_db(&binding)?;
+        let mapped: Vec<(String, Vec<SqlValue>)> = statements
+            .into_iter()
+            .map(|st| {
+                (
+                    st.sql,
+                    st.params.into_iter().map(map_wit_sql_param).collect(),
+                )
+            })
+            .collect();
+        self.svc
+            .execute_user_db_batch(&self.caller, db_id, mapped)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl wit_queue::Host for HostState {
@@ -607,11 +627,8 @@ impl wit_search::Host for HostState {
                 SearchQueryInput {
                     query,
                     fuzzy,
-                    sort: None,
                     limit: Some(limit as usize),
-                    facets: HashMap::new(),
-                    vector: None,
-                    alpha: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -657,11 +674,10 @@ impl wit_search::Host for HostState {
                 SearchQueryInput {
                     query,
                     fuzzy: true,
-                    sort: None,
                     limit: Some(limit as usize),
-                    facets: HashMap::new(),
                     vector: Some(vector),
                     alpha: Some(alpha),
+                    ..Default::default()
                 },
             )
             .await

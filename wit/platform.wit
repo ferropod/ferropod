@@ -79,8 +79,14 @@ interface db {
         rows: list<row>,
     }
 
+    record sql-statement {
+        sql: string,
+        params: list<sql-value>,
+    }
+
     query: func(binding: string, sql: string, params: list<sql-value>) -> result<query-result, string>;
     execute: func(binding: string, sql: string, params: list<sql-value>) -> result<u64, string>;
+    execute-batch: func(binding: string, statements: list<sql-statement>) -> result<u64, string>;
 }
 
 interface queue {
