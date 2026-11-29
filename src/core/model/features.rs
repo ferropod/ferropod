@@ -14,7 +14,7 @@ pub struct SearchFieldSchema {
 }
 
 fn default_search_engine() -> String {
-    "turso".to_string()
+    "tantivy".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

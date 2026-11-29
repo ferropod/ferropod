@@ -626,6 +626,53 @@ async fn apply_pending_restore(cfg: &Config) -> Result<()> {
         }
     }
 
+    let src_search = stage_dir.join("search");
+    if let Ok(search_meta) = tokio::fs::symlink_metadata(&src_search).await {
+        if search_meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to restore symlinked search dir {}",
+                src_search.display()
+            );
+        }
+        if search_meta.is_dir() {
+            let dest_search = cfg.search_indexes_dir();
+            tokio::fs::create_dir_all(&dest_search).await?;
+            let mut rd = tokio::fs::read_dir(&src_search).await?;
+            while let Some(entry) = rd.next_entry().await? {
+                let ft = entry.file_type().await?;
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let idx_id = entry.file_name().to_string_lossy().to_string();
+                if idx_id.is_empty()
+                    || !idx_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    continue;
+                }
+                let target_dir = dest_search.join(&idx_id);
+                if tokio::fs::symlink_metadata(&target_dir).await.is_ok() {
+                    tokio::fs::remove_dir_all(&target_dir).await?;
+                }
+                tokio::fs::create_dir_all(&target_dir).await?;
+                let mut inner_rd = tokio::fs::read_dir(entry.path()).await?;
+                while let Some(file_entry) = inner_rd.next_entry().await? {
+                    let ftype = file_entry.file_type().await?;
+                    if ftype.is_symlink() || !ftype.is_file() {
+                        continue;
+                    }
+                    let fname = file_entry.file_name();
+                    let fname_s = fname.to_string_lossy();
+                    if fname_s.ends_with(".lock") || fname_s.ends_with(".tmp") {
+                        continue;
+                    }
+                    tokio::fs::copy(file_entry.path(), target_dir.join(&fname)).await?;
+                }
+            }
+        }
+    }
+
     if meta.is_dir() {
         tokio::fs::remove_dir_all(&pending).await?;
     } else {

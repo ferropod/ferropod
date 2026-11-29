@@ -594,4 +594,13 @@ pub trait SearchStore: Send + Sync {
         let _ = dest_path;
         Ok(())
     }
+
+    async fn snapshot_indexes_to(&self, dest_dir: &Path) -> Result<usize> {
+        let _ = dest_dir;
+        Ok(0)
+    }
+
+    async fn invalidate_cached_indexes(&self) -> Result<()> {
+        Ok(())
+    }
 }

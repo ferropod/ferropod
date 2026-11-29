@@ -4,7 +4,7 @@ use crate::core::model::{
     Caller, FerroError, Result, SearchFieldSchema, SearchIndexMeta, SearchIndexOpts,
     SearchQueryInput, SearchQueryResult, TokenScope,
 };
-use crate::storage::search_store::TursoSearchStore;
+use crate::storage::search_store::{normalize_search_engine, TursoSearchStore};
 
 use super::PlatformService;
 
@@ -138,6 +138,9 @@ impl PlatformService {
             meta.project_id.as_deref(),
             &format!("search index '{}'", meta.name),
         )?;
+        if let Some(ref eng) = opts.engine {
+            meta.engine = normalize_search_engine(Some(eng.as_str()))?;
+        }
         if let Some(g) = opts.group {
             meta.group = super::normalize_resource_group(Some(&g))?.map(str::to_owned);
         }

@@ -182,7 +182,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "search_query",
-            "description": "Query or upsert JSON documents in a FerroPod full-text / hybrid vector search index.",
+            "description": "Query or upsert JSON documents in a FerroPod Tantivy full-text / hybrid vector search index.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action", "index"],

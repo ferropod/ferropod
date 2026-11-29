@@ -7,7 +7,7 @@ pub fn openapi_document() -> Value {
         "info": {
             "title": "FerroPod Control & Data Plane API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Single-binary self-hosted PaaS combining Wasmtime Workers, Turso MVCC SQL, KV, Queues, Blob Storage, Search, Realtime Pub-Sub, AI Gateway, and MCP."
+            "description": "Single-binary self-hosted PaaS combining Wasmtime Workers, Turso MVCC SQL, KV, Queues, Blob Storage, Tantivy Search, Realtime Pub-Sub, AI Gateway, and MCP."
         },
         "components": {
             "securitySchemes": {
@@ -102,8 +102,8 @@ pub fn openapi_document() -> Value {
                 "post": { "summary": "Create isolated user database", "responses": { "201": { "description": "Created database" } } }
             },
             "/_api/v1/search": {
-                "get": { "summary": "List search indexes", "responses": { "200": { "description": "Search indexes" } } },
-                "post": { "summary": "Create search index", "responses": { "201": { "description": "Created search index" } } }
+                "get": { "summary": "List Tantivy search indexes", "responses": { "200": { "description": "Search indexes" } } },
+                "post": { "summary": "Create Tantivy search index", "responses": { "201": { "description": "Created search index" } } }
             },
             "/_api/v1/crons": {
                 "get": { "summary": "List scheduled cron jobs", "responses": { "200": { "description": "Cron jobs" } } },
@@ -280,7 +280,7 @@ Generate an admin token on the server:
     - KV Store: GET/PUT /_api/v1/kv/{ns}/{key} (default TTL 7d; supports ephemeral in-memory mode)
     - Queues: POST /_api/v1/queues/{name}/enqueue, GET /_api/v1/queues/{name}/stats
     - Blob Storage: PUT/GET/HEAD/DELETE /_blob/{bucket}/{key}
-    - Full-Text & Hybrid Search: POST /_api/v1/search/{id}/docs, POST /_api/v1/search/{id}/query
+    - Full-Text & Hybrid Search (Tantivy): POST /_api/v1/search/{id}/docs, POST /_api/v1/search/{id}/docs/batch, POST /_api/v1/search/{id}/query
 
 ## MCP Server (`/_mcp` & `ferropod mcp`)
 Streamable HTTP JSON-RPC endpoint at `/_mcp` (alias `/mcp`) and local CLI stdio via `ferropod mcp`.

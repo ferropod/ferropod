@@ -893,18 +893,27 @@ async fn search_considers_all_documents_and_keeps_best_matches() {
     assert_eq!(status, StatusCode::CREATED);
     let index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let path = format!("/_api/v1/search/{}", index["id"].as_str().unwrap());
-    for i in 0..505 {
-        let title = if i == 0 { "unique-marker" } else { "other" };
-        let (status, _) = json_req(
-            &app,
-            Method::POST,
-            &format!("{path}/docs"),
-            token,
-            Some(serde_json::json!({"id": format!("doc-{i}"), "title": title})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-    }
+    let (status, _) = json_req(
+        &app,
+        Method::POST,
+        &format!("{path}/docs"),
+        token,
+        Some(serde_json::json!({"id": "doc-0", "title": "unique-marker"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let batch_docs: Vec<serde_json::Value> = (1..505)
+        .map(|i| serde_json::json!({"id": format!("doc-{i}"), "title": "other"}))
+        .collect();
+    let (status, _) = json_req(
+        &app,
+        Method::POST,
+        &format!("{path}/docs/batch"),
+        token,
+        Some(serde_json::json!({"docs": batch_docs})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
     let mut ids = std::collections::HashSet::new();
     for offset in (0..505).step_by(100) {
         let (status, page) = json_req(

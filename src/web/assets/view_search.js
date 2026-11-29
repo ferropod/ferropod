@@ -205,6 +205,7 @@
           ? '<div class="panel"><div class="empty-state">' + esc(t('search.selectIndex')) + '</div></div>'
           : '<div class="panel"><div class="panel-header"><div class="toolbar">' +
             '<div><div class="row gap-xs"><h3 class="panel-title mono">' + esc(selected.name) + '</h3>' +
+            '<span class="badge badge-accent mono">' + esc(selected.engine || 'tantivy') + '</span>' +
             (selected.tokenizer ? '<span class="badge badge-info mono">' + esc(selected.tokenizer) + '</span>' : '') +
             '<span class="badge badge-neutral mono">' + esc(t('search.statDocs')) + ': ' + esc(selected.doc_count || 0) + '</span>' +
             '</div>' +
@@ -307,11 +308,12 @@
               '<form id="edit-search-index-form" class="stack gap-md">' +
               resourceGroupField(selected.group || '') +
               '<div class="field"><label>' + esc(t('common.description')) + '</label><input type="text" id="esi-desc" value="' + esc(selected.description || '') + '" placeholder="' + esc(t('common.descriptionPlaceholder')) + '"></div>' +
-              '<div class="field"><label>' + esc(t('search.writerBudgetMb')) + '</label><input type="number" id="esi-budget" min="15" max="256" value="' + esc(selected.writer_budget_mb || 20) + '"></div>' +
+              '<div class="field"><label>' + esc(t('search.writerBudgetMb')) + '</label><input type="number" id="esi-budget" min="15" max="512" value="' + esc(selected.writer_budget_mb || 15) + '"></div>' +
               '<div class="form-grid">' +
               '<div class="field"><label>' + esc(t('search.maxDocs')) + '</label><input type="number" id="esi-max-docs" min="0" value="' + esc(selected.max_docs || '') + '" placeholder="' + esc(t('common.unlimited')) + '"></div>' +
               '<div class="field"><label>' + esc(t('search.rateLimitRpm')) + '</label><input type="number" id="esi-rpm" min="0" value="' + esc(selected.rate_limit_rpm || '') + '" placeholder="' + esc(t('common.unlimited')) + '"></div>' +
               '</div>' +
+              '<label class="checkbox-row"><input type="checkbox" id="esi-exclude-snap"' + (selected.exclude_from_snapshot ? ' checked' : '') + '> ' + esc(t('search.excludeFromSnapshot')) + '</label>' +
               '</form>',
             footer:
               '<button type="button" class="btn" id="esi-cancel">' + esc(t('common.cancel')) + '</button>' +
@@ -328,9 +330,10 @@
                     json: {
                       group: $('resource-group').value.trim(),
                       description: $('esi-desc').value.trim(),
-                      writer_budget_mb: Number($('esi-budget').value || 20),
+                      writer_budget_mb: Number($('esi-budget').value || 15),
                       max_docs: maxDocsRaw ? Number(maxDocsRaw) : 0,
-                      rate_limit_rpm: rpmRaw ? Number(rpmRaw) : 0
+                      rate_limit_rpm: rpmRaw ? Number(rpmRaw) : 0,
+                      exclude_from_snapshot: Boolean($('esi-exclude-snap') && $('esi-exclude-snap').checked)
                     }
                   });
                   closeModal();
@@ -353,18 +356,18 @@
               '<div class="field"><label>' + esc(t('common.description')) + '</label><input type="text" id="search-index-desc" placeholder="' + esc(t('common.descriptionPlaceholder')) + '"></div>' +
               '<div class="form-grid">' +
               '<div class="field"><label>' + esc(t('search.tokenizer')) + '</label><select id="search-index-tok">' +
-              '<option value="cjk_jieba">cjk_jieba (CJK / Chinese & English)</option>' +
-              '<option value="unicode61">unicode61 (Standard)</option>' +
-              '<option value="ngram3">ngram3 (Substring)</option>' +
+              '<option value="multilingual">multilingual (CJK + Latin)</option>' +
+              '<option value="multilingual_stem">multilingual_stem (CJK + English Stemmer)</option>' +
               '<option value="raw">raw (Exact)</option>' +
               '</select></div>' +
-              '<div class="field"><label>' + esc(t('search.writerBudgetMb')) + '</label><input type="number" id="search-index-budget" min="15" max="256" value="20"></div>' +
+              '<div class="field"><label>' + esc(t('search.writerBudgetMb')) + '</label><input type="number" id="search-index-budget" min="15" max="512" value="15"></div>' +
               '</div>' +
               '<div class="form-grid">' +
               '<div class="field"><label>' + esc(t('search.maxDocs')) + '</label><input type="number" id="search-index-max-docs" min="1" placeholder="100000"></div>' +
               '<div class="field"><label>' + esc(t('search.rateLimitRpm')) + '</label><input type="number" id="search-index-rpm" min="1" placeholder="600"></div>' +
               '</div>' +
               '<div class="field"><label>' + esc(t('search.facetFields')) + '</label><input type="text" id="search-index-facets" placeholder="category,status,lang,source,level"></div>' +
+              '<label class="checkbox-row"><input type="checkbox" id="search-index-exclude-snap"> ' + esc(t('search.excludeFromSnapshot')) + '</label>' +
               '</div></details>' +
               '</form>',
             footer:
@@ -389,6 +392,7 @@
                     writer_budget_mb: budgetRaw ? Number(budgetRaw) : null,
                     max_docs: maxDocsRaw ? Number(maxDocsRaw) : null,
                     rate_limit_rpm: rpmRaw ? Number(rpmRaw) : null,
+                    exclude_from_snapshot: Boolean($('search-index-exclude-snap') && $('search-index-exclude-snap').checked),
                     facet_fields: facets
                   } });
                   searchState.selected = created.id;

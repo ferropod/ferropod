@@ -8,7 +8,6 @@ use crate::core::model::{
     Caller, DbFtsHit, DbFtsIndexMeta, DbFtsQueryResult, FerroError, QueryResult, Result, SqlValue,
     TokenScope, UserDbMeta, UserDbOpts,
 };
-use crate::storage::search_store::score_json_document;
 
 use super::PlatformService;
 
@@ -839,7 +838,7 @@ impl PlatformService {
                     "title": title_val,
                     "body": indexed_parts.join(" "),
                 });
-                let score = score_json_document(&score_doc, q, false);
+                let score = score_fts_document(&score_doc, q);
                 if score > 0.0 {
                     let should_insert =
                         hits.len() < 20 || hits.last().is_some_and(|last| score > last.score);
@@ -870,4 +869,151 @@ impl PlatformService {
             took_ms: ((started.elapsed().as_secs_f64() * 1000.0) * 10.0).round() / 10.0,
         })
     }
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+fn extract_cjk_bigrams(term: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    for ch in term.chars() {
+        if is_cjk(ch) {
+            run.push(ch);
+        } else {
+            if run.len() >= 2 {
+                for w in run.windows(2) {
+                    out.push(w.iter().collect());
+                }
+            }
+            run.clear();
+        }
+    }
+    if run.len() >= 2 {
+        for w in run.windows(2) {
+            out.push(w.iter().collect());
+        }
+    }
+    out
+}
+
+fn flatten_json_text(val: &serde_json::Value, out: &mut String) {
+    match val {
+        serde_json::Value::String(s) => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                flatten_json_text(v, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k == "updated_at" || k == "created_at" {
+                    continue;
+                }
+                flatten_json_text(v, out);
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&n.to_string());
+        }
+        serde_json::Value::Bool(b) => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(if *b { "true" } else { "false" });
+        }
+        serde_json::Value::Null => {}
+    }
+}
+
+/// Compute BM25-like + CJK bigram relevance score for a User DB FTS row.
+fn score_fts_document(doc: &serde_json::Value, query: &str) -> f64 {
+    let raw = query.trim();
+    if raw.is_empty() {
+        return 1.0;
+    }
+    let primary_terms: Vec<String> = raw
+        .split_whitespace()
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if primary_terms.is_empty() {
+        return 1.0;
+    }
+
+    let title = doc
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut body = doc
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mut fallback = String::new();
+    flatten_json_text(doc, &mut fallback);
+    let fallback_lower = fallback.to_lowercase();
+    if body.is_empty() {
+        body = fallback_lower.clone();
+    }
+
+    let mut score = 0.0f64;
+    let mut matched_primary = 0usize;
+
+    for term in &primary_terms {
+        let mut hit = false;
+        if title.contains(term.as_str()) {
+            score += 4.2;
+            hit = true;
+        }
+        if body.contains(term.as_str()) {
+            let count = body.matches(term.as_str()).take(4).count();
+            score += 1.4 + (1.0 + count as f64).ln() * 1.1;
+            hit = true;
+        } else if fallback_lower.contains(term.as_str()) {
+            score += 1.2;
+            hit = true;
+        }
+        if hit {
+            matched_primary += 1;
+        }
+    }
+
+    if matched_primary == 0 {
+        let mut bigrams = Vec::new();
+        for term in &primary_terms {
+            for bi in extract_cjk_bigrams(term) {
+                if !bigrams.contains(&bi) && !primary_terms.contains(&bi) {
+                    bigrams.push(bi);
+                }
+            }
+        }
+        let mut bi_hits = 0usize;
+        for bi in &bigrams {
+            if title.contains(bi.as_str()) {
+                score += 1.6;
+                bi_hits += 1;
+            } else if body.contains(bi.as_str()) || fallback_lower.contains(bi.as_str()) {
+                score += 0.8;
+                bi_hits += 1;
+            }
+        }
+        if bi_hits == 0 {
+            return 0.0;
+        }
+    }
+
+    let norm = 1.0 / (1.0 + (1.0 + (body.len().max(40) as f64) / 120.0).log10());
+    ((score * norm) * 100.0).round() / 100.0
 }

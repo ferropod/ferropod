@@ -218,6 +218,295 @@ async fn tantivy_search_end_to_end_multilingual_range_sort_batch_and_vector() {
 }
 
 #[tokio::test]
+async fn search_index_defaults_to_tantivy_and_rejects_turso_engine() {
+    let h = setup_harness().await;
+    let app = build_router(h.svc.clone());
+
+    // Omitting `engine` defaults to "tantivy"
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        Some(&h.admin_token),
+        Some(json!({ "name": "default-engine-idx" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "default engine create: {raw:?}");
+    let idx: Value = serde_json::from_slice(&raw).unwrap();
+    let idx_id = idx["id"].as_str().unwrap();
+    assert_eq!(idx["engine"], "tantivy");
+    assert!(h.svc.config().search_indexes_dir().join(idx_id).exists());
+
+    // Empty string `engine` also normalizes to "tantivy"
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        Some(&h.admin_token),
+        Some(json!({ "name": "empty-engine-idx", "engine": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "empty engine create: {raw:?}");
+    let empty_idx: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(empty_idx["engine"], "tantivy");
+
+    // Explicitly passing `engine: "turso"` returns 400 Bad Request
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        Some(&h.admin_token),
+        Some(json!({ "name": "legacy-turso-idx", "engine": "turso" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "turso engine should fail: {raw:?}");
+    let body = String::from_utf8_lossy(&raw);
+    assert!(
+        body.contains("only 'tantivy' is supported"),
+        "unexpected error body: {body}"
+    );
+
+    // Passing any unknown engine also returns 400 Bad Request
+    let (st, _) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        Some(&h.admin_token),
+        Some(json!({ "name": "unknown-engine-idx", "engine": "meilisearch" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn legacy_turso_search_db_migrates_cleanly_to_tantivy_on_startup() {
+    use ferropod::core::model::SearchQueryInput;
+    use ferropod::core::traits::SearchStore;
+    use ferropod::storage::search_store::TursoSearchStore;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let search_db_path = tmp.path().join("search.db");
+    let indexes_dir = tmp.path().join("search");
+
+    // Seed a legacy pre-refactor search.db with engine='turso' and search_docs rows
+    {
+        let db = turso::Builder::new_local(search_db_path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE search_indexes (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                project_id TEXT,
+                tokenizer TEXT NOT NULL DEFAULT 'jieba+ngram',
+                segments INTEGER NOT NULL DEFAULT 1,
+                disk_bytes INTEGER NOT NULL DEFAULT 16384,
+                writer_budget_mb INTEGER NOT NULL DEFAULT 15,
+                schema_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                resource_group TEXT,
+                description TEXT,
+                max_docs INTEGER,
+                rate_limit_rpm INTEGER,
+                engine TEXT NOT NULL DEFAULT 'turso',
+                exclude_from_snapshot INTEGER NOT NULL DEFAULT 0,
+                doc_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE search_docs (
+                index_id TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                doc_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                embedding BLOB,
+                embedding_dim INTEGER,
+                PRIMARY KEY (index_id, doc_id)
+            );
+            "#,
+        )
+        .await
+        .unwrap();
+        let schema_json = serde_json::to_string(&TursoSearchStore::build_schema_with_facets(
+            "jieba+ngram",
+            None,
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO search_indexes (id, name, tokenizer, schema_json, created_at, updated_at, engine, doc_count)
+             VALUES (?1, ?2, ?3, ?4, 1000, 1000, 'turso', 0)",
+            ("idx_legacy_001", "legacy-docs", "jieba+ngram", schema_json),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO search_docs (index_id, doc_id, doc_json, updated_at)
+             VALUES (?1, ?2, ?3, 1001)",
+            (
+                "idx_legacy_001",
+                "d1",
+                r#"{"id":"d1","title":"Rust PaaS Guide","body":"Self-hosted single binary","category":"guide","updated_at":1001,"embedding":[1.0,0.0]}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO search_docs (index_id, doc_id, doc_json, updated_at)
+             VALUES (?1, ?2, ?3, 1002)",
+            (
+                "idx_legacy_001",
+                "d2",
+                r#"{"id":"d2","title":"中文全文检索迁移","body":"零数据丢失升级到 Tantivy","category":"zh","updated_at":1002,"embedding":[0.0,1.0]}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Opening TursoSearchStore migrates legacy docs into Tantivy and drops search_docs
+    let store = TursoSearchStore::open_with_config(&search_db_path, indexes_dir.clone(), 4, 15, 1)
+        .await
+        .unwrap();
+    let meta = store.get_index("idx_legacy_001").await.unwrap().unwrap();
+    assert_eq!(meta.engine, "tantivy");
+    assert_eq!(meta.doc_count, 2);
+    assert!(indexes_dir.join("idx_legacy_001").exists());
+
+    // English & CJK queries both hit migrated docs
+    let en_res = store
+        .search(
+            "idx_legacy_001",
+            SearchQueryInput {
+                query: "single binary".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(en_res.total, 1);
+    assert_eq!(en_res.hits[0].doc["id"], "d1");
+
+    let zh_res = store
+        .search(
+            "idx_legacy_001",
+            SearchQueryInput {
+                query: "全文检索".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(zh_res.total, 1);
+    assert_eq!(zh_res.hits[0].doc["id"], "d2");
+
+    // Verify legacy search_docs table was dropped
+    let db = turso::Builder::new_local(search_db_path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'search_docs'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(rows.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn tantivy_search_snapshot_and_restore_honors_exclude_from_snapshot() {
+    let h = setup_harness().await;
+    let app = build_router(h.svc.clone());
+
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        Some(&h.admin_token),
+        Some(json!({ "name": "snap-included", "exclude_from_snapshot": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inc_id = serde_json::from_slice::<Value>(&raw).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        Some(&h.admin_token),
+        Some(json!({ "name": "snap-excluded", "exclude_from_snapshot": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let exc_id = serde_json::from_slice::<Value>(&raw).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (id, title) in [(&inc_id, "included document alpha"), (&exc_id, "excluded document beta")] {
+        let (st, _) = json_req(
+            &app,
+            Method::POST,
+            &format!("/_api/v1/search/{id}/docs"),
+            Some(&h.admin_token),
+            Some(json!({ "id": "doc-1", "title": title })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let snap_dir = h._tmp.path().join("full_snap");
+    h.svc.create_snapshot(&h.admin, &snap_dir).await.unwrap();
+    assert!(snap_dir.join("search").join(&inc_id).exists());
+    assert!(!snap_dir.join("search").join(&exc_id).exists());
+
+    // Delete doc-1 from included index, confirm empty, then restore snapshot
+    let (st, _) = json_req(
+        &app,
+        Method::DELETE,
+        &format!("/_api/v1/search/{inc_id}/docs/doc-1"),
+        Some(&h.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        &format!("/_api/v1/search/{inc_id}/query"),
+        Some(&h.admin_token),
+        Some(json!({ "query": "alpha" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<SearchQueryResult>(&raw).unwrap().total, 0);
+
+    let restored = h.svc.restore_snapshot(&h.admin, &snap_dir).await.unwrap();
+    assert!(restored.iter().any(|p| p == &format!("search/{inc_id}")));
+
+    let (st, raw) = json_req(
+        &app,
+        Method::POST,
+        &format!("/_api/v1/search/{inc_id}/query"),
+        Some(&h.admin_token),
+        Some(json!({ "query": "alpha" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after = serde_json::from_slice::<SearchQueryResult>(&raw).unwrap();
+    assert_eq!(after.total, 1);
+    assert_eq!(after.hits[0].doc["id"], "doc-1");
+}
+
+#[tokio::test]
 async fn turso_large_db_options_wal_cache_and_snapshot_exclusion() {
     let h = setup_harness().await;
     let app = build_router(h.svc.clone());

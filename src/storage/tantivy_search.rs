@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -527,15 +527,82 @@ impl TantivyEngine {
         &self,
         handle: &CachedTantivyHandle,
         writer_budget_mb: usize,
+        batch_len: usize,
     ) -> Result<IndexWriter> {
-        let effective_mb = writer_budget_mb
-            .max(self.default_writer_budget_mb)
-            .clamp(15, 512);
+        let effective_mb = if batch_len <= 16 {
+            15
+        } else {
+            writer_budget_mb
+                .max(self.default_writer_budget_mb)
+                .clamp(15, 512)
+        };
+        let max_threads_for_budget = (effective_mb / 15).max(1);
+        let threads = if batch_len <= 16 {
+            1
+        } else {
+            self.writer_threads.min(max_threads_for_budget).max(1)
+        };
         let heap_bytes = effective_mb * 1024 * 1024;
         handle
             .index
-            .writer_with_num_threads(self.writer_threads, heap_bytes)
+            .writer_with_num_threads(threads, heap_bytes)
             .map_err(|e| FerroError::Internal(anyhow!("create tantivy writer: {e}")))
+    }
+
+    pub fn clear_cache(&self) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    pub async fn snapshot_index_to(
+        &self,
+        meta: &SearchIndexMeta,
+        dest_index_dir: &Path,
+    ) -> Result<()> {
+        let this = self.clone();
+        let meta = meta.clone();
+        let dest = dest_index_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _handle = this.open_or_get_handle(&meta.id, &meta.tokenizer)?;
+            let src_dir = this.index_dir(&meta.id)?;
+            std::fs::create_dir_all(&dest).map_err(|e| {
+                FerroError::Internal(anyhow!(
+                    "create tantivy snapshot dir '{}': {e}",
+                    dest.display()
+                ))
+            })?;
+            let entries = std::fs::read_dir(&src_dir).map_err(|e| {
+                FerroError::Internal(anyhow!(
+                    "read tantivy index dir '{}': {e}",
+                    src_dir.display()
+                ))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    FerroError::Internal(anyhow!("iter tantivy index dir: {e}"))
+                })?;
+                let fname = entry.file_name();
+                let fname_str = fname.to_string_lossy();
+                if fname_str.ends_with(".lock") || fname_str.ends_with(".tmp") {
+                    continue;
+                }
+                let src_path = entry.path();
+                let ft = entry.file_type().map_err(|e| {
+                    FerroError::Internal(anyhow!("stat tantivy file '{}': {e}", src_path.display()))
+                })?;
+                if ft.is_file() {
+                    std::fs::copy(&src_path, dest.join(&fname)).map_err(|e| {
+                        FerroError::Internal(anyhow!(
+                            "copy tantivy file '{}': {e}",
+                            src_path.display()
+                        ))
+                    })?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FerroError::Internal(anyhow!("tantivy task join error: {e}")))?
     }
 
     pub async fn ensure_index(&self, meta: &SearchIndexMeta) -> Result<TantivyStats> {
@@ -584,8 +651,12 @@ impl TantivyEngine {
             let current_docs = usize::try_from(searcher.num_docs()).unwrap_or(0);
 
             if let Some(cap) = meta.max_docs {
+                let mut checked: HashSet<&str> = HashSet::new();
                 let mut new_docs = 0usize;
                 for (doc_id, _, _, _) in &docs {
+                    if !checked.insert(doc_id.as_str()) {
+                        continue;
+                    }
                     let term = Term::from_field_text(handle.fields.doc_id, doc_id);
                     let q = TermQuery::new(term, IndexRecordOption::Basic);
                     let cnt = searcher
@@ -603,7 +674,7 @@ impl TantivyEngine {
                 }
             }
 
-            let mut writer = this.writer_for(&handle, meta.writer_budget_mb)?;
+            let mut writer = this.writer_for(&handle, meta.writer_budget_mb, docs.len())?;
             for (doc_id, doc, raw_json, updated_at) in docs {
                 let _ = extract_doc_embedding(&doc)?;
                 let term = Term::from_field_text(handle.fields.doc_id, &doc_id);
@@ -652,7 +723,7 @@ impl TantivyEngine {
                 .map_err(|e| FerroError::Internal(anyhow!("tantivy count error: {e}")))?
                 > 0;
             if exists {
-                let mut writer = this.writer_for(&handle, meta.writer_budget_mb)?;
+                let mut writer = this.writer_for(&handle, meta.writer_budget_mb, 1)?;
                 writer.delete_term(term);
                 writer
                     .commit()
@@ -675,7 +746,7 @@ impl TantivyEngine {
         let meta = meta.clone();
         tokio::task::spawn_blocking(move || {
             let handle = this.open_or_get_handle(&meta.id, &meta.tokenizer)?;
-            let mut writer = this.writer_for(&handle, meta.writer_budget_mb)?;
+            let mut writer = this.writer_for(&handle, meta.writer_budget_mb, 1)?;
             writer
                 .commit()
                 .map_err(|e| FerroError::Internal(anyhow!("tantivy commit: {e}")))?;
@@ -958,7 +1029,7 @@ impl TantivyEngine {
             Ok(SearchQueryResult {
                 hits,
                 total,
-                took_ms: started.elapsed().as_secs_f64() * 1000.0,
+                took_ms: ((started.elapsed().as_secs_f64() * 1000.0) * 10.0).round() / 10.0,
                 facets,
                 tokenizer: meta.tokenizer,
             })

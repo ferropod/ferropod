@@ -647,7 +647,7 @@ impl PlatformService {
             .await
     }
 
-    /// Export consistent database snapshots (`core.db`, `kv.db`, `queue.db`, and user DBs) for off-site backup.
+    /// Export consistent database and Tantivy search snapshots (`core.db`, `kv.db`, `queue.db`, `search.db`, `search/`, and user DBs) for off-site backup.
     pub async fn create_snapshot(&self, caller: &Caller, out_dir: &Path) -> Result<usize> {
         Self::require_admin(caller)?;
         tokio::fs::create_dir_all(out_dir)
@@ -658,6 +658,9 @@ impl PlatformService {
         self.kv.snapshot_to(&out_dir.join("kv.db")).await?;
         self.queue.snapshot_to(&out_dir.join("queue.db")).await?;
         self.search.snapshot_to(&out_dir.join("search.db")).await?;
+        self.search
+            .snapshot_indexes_to(&out_dir.join("search"))
+            .await?;
         self.snapshot_user_dbs(caller, &out_dir.join("dbs")).await
     }
 
@@ -837,6 +840,48 @@ impl PlatformService {
             }
         }
 
+        let src_search = backup_dir.join("search");
+        let mut staged_search_dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+        if let Ok(search_meta) = tokio::fs::symlink_metadata(&src_search).await {
+            if search_meta.file_type().is_symlink() {
+                return Err(FerroError::InvalidArgument(
+                    "refusing to restore symlinked search directory".into(),
+                ));
+            }
+            if search_meta.is_dir() {
+                let mut rd = tokio::fs::read_dir(&src_search).await.map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("read backup search dir: {e}"))
+                })?;
+                while let Some(entry) = rd.next_entry().await.map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("iter backup search dir: {e}"))
+                })? {
+                    let src = entry.path();
+                    let entry_meta = tokio::fs::symlink_metadata(&src).await.map_err(|e| {
+                        FerroError::Internal(anyhow::anyhow!("stat backup search entry: {e}"))
+                    })?;
+                    if entry_meta.file_type().is_symlink() {
+                        return Err(FerroError::InvalidArgument(
+                            "refusing to restore symlinked search index directory".into(),
+                        ));
+                    }
+                    if !entry_meta.is_dir() {
+                        continue;
+                    }
+                    let idx_id = entry.file_name().to_string_lossy().to_string();
+                    if idx_id.is_empty()
+                        || !idx_id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        return Err(FerroError::InvalidArgument(format!(
+                            "invalid search index backup directory '{idx_id}'"
+                        )));
+                    }
+                    staged_search_dirs.push((src, idx_id));
+                }
+            }
+        }
+
         let _ = self.flush_and_checkpoint().await;
 
         let safety_dir = self.config.data_dir.join("backups").join(format!(
@@ -922,6 +967,31 @@ impl PlatformService {
             }
         }
 
+        if !staged_search_dirs.is_empty() {
+            if restart {
+                let pending_search = pending_dir.join("search");
+                tokio::fs::create_dir_all(&pending_search)
+                    .await
+                    .map_err(|e| {
+                        FerroError::Internal(anyhow::anyhow!("create pending search dir: {e}"))
+                    })?;
+                for (src, idx_id) in staged_search_dirs {
+                    copy_restore_dir(&src, &pending_search.join(&idx_id)).await?;
+                    restored.push(format!("search/{idx_id}"));
+                }
+            } else {
+                let _ = self.search.invalidate_cached_indexes().await;
+                let dest_search = self.config.search_indexes_dir();
+                tokio::fs::create_dir_all(&dest_search).await.map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("create search dir: {e}"))
+                })?;
+                for (src, idx_id) in staged_search_dirs {
+                    copy_restore_dir(&src, &dest_search.join(&idx_id)).await?;
+                    restored.push(format!("search/{idx_id}"));
+                }
+            }
+        }
+
         if !restart {
             // Refresh and invalidate in-memory caches so in-process reads reflect restored state.
             let reloaded_overrides = match self.registry.get_platform_setting("runtime").await {
@@ -948,6 +1018,7 @@ impl PlatformService {
             self.limits.app_concurrency.clear();
             self.limits.db_concurrency.clear();
             self.limits.search_concurrency.clear();
+            let _ = self.search.invalidate_cached_indexes().await;
             self.limits.queue_concurrency.clear();
             self.invalidate_db_meta_cache();
             {
@@ -1349,4 +1420,45 @@ async fn copy_restore_db_file(src: &Path, dest: &Path) -> Result<()> {
         }
     }
     crate::storage::tx::copy_db_with_sidecars(src, dest).await
+}
+
+async fn copy_restore_dir(src: &Path, dest: &Path) -> Result<()> {
+    if tokio::fs::symlink_metadata(dest).await.is_ok() {
+        tokio::fs::remove_dir_all(dest)
+            .await
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("clear restore target dir: {e}")))?;
+    }
+    tokio::fs::create_dir_all(dest)
+        .await
+        .map_err(|e| FerroError::Internal(anyhow::anyhow!("create restore target dir: {e}")))?;
+    let mut rd = tokio::fs::read_dir(src)
+        .await
+        .map_err(|e| FerroError::Internal(anyhow::anyhow!("read restore source dir: {e}")))?;
+    while let Some(entry) = rd
+        .next_entry()
+        .await
+        .map_err(|e| FerroError::Internal(anyhow::anyhow!("iter restore source dir: {e}")))?
+    {
+        let src_path = entry.path();
+        let meta = tokio::fs::symlink_metadata(&src_path)
+            .await
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("stat restore file: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(FerroError::InvalidArgument(
+                "refusing to restore symlinked search index file".into(),
+            ));
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let fname_s = fname.to_string_lossy();
+        if fname_s.ends_with(".lock") || fname_s.ends_with(".tmp") {
+            continue;
+        }
+        tokio::fs::copy(&src_path, dest.join(&fname))
+            .await
+            .map_err(|e| FerroError::Internal(anyhow::anyhow!("copy restore file: {e}")))?;
+    }
+    Ok(())
 }

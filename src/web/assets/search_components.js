@@ -1,5 +1,5 @@
 // Native HTML Web Components (Custom Elements v1 + Shadow DOM + Constructable Stylesheets + <dialog> + <search>)
-// Zero-build modular frontend for Ferropod Full-Text Search (SearchStore, Turso DB FTS, Daily Logs FTS).
+// Zero-build modular frontend for Ferropod Full-Text Search (Tantivy SearchStore, Turso DB FTS, Daily Logs FTS).
 
 const sharedSheet = new CSSStyleSheet();
 sharedSheet.replaceSync(`
