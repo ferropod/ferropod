@@ -188,10 +188,7 @@ impl TursoSearchStore {
                                 let count = batch.len();
                                 stats = self
                                     .tantivy
-                                    .upsert_docs_batch(
-                                        &migration_meta,
-                                        std::mem::take(&mut batch),
-                                    )
+                                    .upsert_docs_batch(&migration_meta, std::mem::take(&mut batch))
                                     .await?;
                                 migrated_docs += count;
                             }

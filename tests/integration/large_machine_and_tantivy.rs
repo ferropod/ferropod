@@ -259,7 +259,11 @@ async fn search_index_defaults_to_tantivy_and_rejects_turso_engine() {
         Some(json!({ "name": "legacy-turso-idx", "engine": "turso" })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "turso engine should fail: {raw:?}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "turso engine should fail: {raw:?}"
+    );
     let body = String::from_utf8_lossy(&raw);
     assert!(
         body.contains("only 'tantivy' is supported"),
@@ -450,7 +454,10 @@ async fn tantivy_search_snapshot_and_restore_honors_exclude_from_snapshot() {
         .unwrap()
         .to_string();
 
-    for (id, title) in [(&inc_id, "included document alpha"), (&exc_id, "excluded document beta")] {
+    for (id, title) in [
+        (&inc_id, "included document alpha"),
+        (&exc_id, "excluded document beta"),
+    ] {
         let (st, _) = json_req(
             &app,
             Method::POST,
@@ -487,7 +494,12 @@ async fn tantivy_search_snapshot_and_restore_honors_exclude_from_snapshot() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(serde_json::from_slice::<SearchQueryResult>(&raw).unwrap().total, 0);
+    assert_eq!(
+        serde_json::from_slice::<SearchQueryResult>(&raw)
+            .unwrap()
+            .total,
+        0
+    );
 
     let restored = h.svc.restore_snapshot(&h.admin, &snap_dir).await.unwrap();
     assert!(restored.iter().any(|p| p == &format!("search/{inc_id}")));
