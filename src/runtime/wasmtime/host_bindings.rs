@@ -110,14 +110,65 @@ impl HostState {
             .ok_or_else(|| format!("search binding '{binding}' is not configured"))
     }
 
+    fn resolve_ai<'a>(
+        &'a self,
+        requested: Option<&'a str>,
+    ) -> std::result::Result<Option<&'a str>, String> {
+        let bindings = &self.ctx.deployment.bindings.ai;
+        if bindings.is_empty() {
+            return Err("AI provider is not bound to this deployment".into());
+        }
+        match requested.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(req) => {
+                if let Some(target) = bindings.get(req) {
+                    return Ok(if target == "*" {
+                        None
+                    } else {
+                        Some(target.as_str())
+                    });
+                }
+                if bindings.values().any(|v| v == req || v == "*") {
+                    Ok(Some(req))
+                } else {
+                    Err(format!(
+                        "AI provider '{req}' is not bound to this deployment"
+                    ))
+                }
+            }
+            None => {
+                if let Some(target) = bindings.get("AI").or_else(|| bindings.get("default")) {
+                    return Ok(if target == "*" {
+                        None
+                    } else {
+                        Some(target.as_str())
+                    });
+                }
+                if bindings.len() == 1 {
+                    let target = bindings.values().next().unwrap();
+                    return Ok(if target == "*" {
+                        None
+                    } else {
+                        Some(target.as_str())
+                    });
+                }
+                Err("multiple AI bindings configured; specify provider name".into())
+            }
+        }
+    }
+
     fn consume_hostcall(&mut self, op: &str) -> std::result::Result<(), String> {
-        if self.hostcalls_used >= self.max_hostcalls {
+        self.consume_hostcall_n(op, 1)
+    }
+
+    fn consume_hostcall_n(&mut self, op: &str, cost: u32) -> std::result::Result<(), String> {
+        let next = self.hostcalls_used.saturating_add(cost);
+        if self.hostcalls_used >= self.max_hostcalls || next > self.max_hostcalls {
             return Err(format!(
                 "worker exceeded max hostcall budget ({}) during '{op}'",
                 self.max_hostcalls
             ));
         }
-        self.hostcalls_used += 1;
+        self.hostcalls_used = next;
         Ok(())
     }
 
@@ -164,6 +215,9 @@ impl wit_kv::Host for HostState {
         key: String,
     ) -> std::result::Result<Option<Vec<u8>>, String> {
         self.consume_hostcall("kv.get")?;
+        if key.len() > 1024 {
+            return Err("kv key exceeds 1 KiB limit".into());
+        }
         let ns = self.resolve_kv(&binding)?;
         self.svc
             .kv_get(&self.caller, ns, &key)
@@ -178,6 +232,9 @@ impl wit_kv::Host for HostState {
         key: String,
     ) -> std::result::Result<Option<wit_kv::Entry>, String> {
         self.consume_hostcall("kv.get_entry")?;
+        if key.len() > 1024 {
+            return Err("kv key exceeds 1 KiB limit".into());
+        }
         let ns = self.resolve_kv(&binding)?;
         self.svc
             .kv_get(&self.caller, ns, &key)
@@ -203,6 +260,15 @@ impl wit_kv::Host for HostState {
         ephemeral: bool,
     ) -> std::result::Result<(), String> {
         self.consume_hostcall("kv.put")?;
+        if key.len() > 1024 {
+            return Err("kv key exceeds 1 KiB limit".into());
+        }
+        if value.len() > 2 * 1024 * 1024 {
+            return Err("kv value exceeds 2 MiB limit".into());
+        }
+        if metadata.as_ref().is_some_and(|m| m.len() > 16 * 1024) {
+            return Err("kv metadata exceeds 16 KiB limit".into());
+        }
         let ns = self.resolve_kv(&binding)?;
         self.svc
             .kv_put(
@@ -227,6 +293,15 @@ impl wit_kv::Host for HostState {
         ttl_secs: Option<u64>,
     ) -> std::result::Result<bool, String> {
         self.consume_hostcall("kv.put_if_absent")?;
+        if key.len() > 1024 {
+            return Err("kv key exceeds 1 KiB limit".into());
+        }
+        if value.len() > 2 * 1024 * 1024 {
+            return Err("kv value exceeds 2 MiB limit".into());
+        }
+        if metadata.as_ref().is_some_and(|m| m.len() > 16 * 1024) {
+            return Err("kv metadata exceeds 16 KiB limit".into());
+        }
         let ns = self.resolve_kv(&binding)?;
         self.svc
             .kv_put_if_absent(
@@ -249,6 +324,9 @@ impl wit_kv::Host for HostState {
         ttl_secs: Option<u64>,
     ) -> std::result::Result<i64, String> {
         self.consume_hostcall("kv.incr")?;
+        if key.len() > 1024 {
+            return Err("kv key exceeds 1 KiB limit".into());
+        }
         let ns = self.resolve_kv(&binding)?;
         self.svc
             .kv_incr(&self.caller, ns, &key, delta, ttl_secs)
@@ -258,6 +336,9 @@ impl wit_kv::Host for HostState {
 
     async fn delete(&mut self, binding: String, key: String) -> std::result::Result<(), String> {
         self.consume_hostcall("kv.delete")?;
+        if key.len() > 1024 {
+            return Err("kv key exceeds 1 KiB limit".into());
+        }
         let ns = self.resolve_kv(&binding)?;
         self.svc
             .kv_delete(&self.caller, ns, &key)
@@ -338,6 +419,9 @@ impl wit_db::Host for HostState {
         params: Vec<wit_db::SqlValue>,
     ) -> std::result::Result<wit_db::QueryResult, String> {
         self.consume_hostcall("db.query")?;
+        if sql.len() > 256 * 1024 {
+            return Err("SQL statement exceeds 256 KiB limit".into());
+        }
         let db_id = self.resolve_db(&binding)?;
         let mapped: Vec<SqlValue> = params.into_iter().map(map_wit_sql_param).collect();
         let qr = self
@@ -364,6 +448,9 @@ impl wit_db::Host for HostState {
         params: Vec<wit_db::SqlValue>,
     ) -> std::result::Result<u64, String> {
         self.consume_hostcall("db.execute")?;
+        if sql.len() > 256 * 1024 {
+            return Err("SQL statement exceeds 256 KiB limit".into());
+        }
         let db_id = self.resolve_db(&binding)?;
         let mapped: Vec<SqlValue> = params.into_iter().map(map_wit_sql_param).collect();
         self.svc
@@ -377,7 +464,15 @@ impl wit_db::Host for HostState {
         binding: String,
         statements: Vec<wit_db::SqlStatement>,
     ) -> std::result::Result<u64, String> {
-        self.consume_hostcall("db.execute_batch")?;
+        if statements.len() > 100 {
+            return Err("batch exceeds 100 SQL statements limit".into());
+        }
+        self.consume_hostcall_n("db.execute_batch", statements.len().max(1) as u32)?;
+        for st in &statements {
+            if st.sql.len() > 256 * 1024 {
+                return Err("SQL statement exceeds 256 KiB limit".into());
+            }
+        }
         let db_id = self.resolve_db(&binding)?;
         let mapped: Vec<(String, Vec<SqlValue>)> = statements
             .into_iter()
@@ -403,6 +498,9 @@ impl wit_queue::Host for HostState {
         options: Option<wit_queue::EnqueueOptions>,
     ) -> std::result::Result<i64, String> {
         self.consume_hostcall("queue.enqueue")?;
+        if payload.len() > crate::core::service::MAX_QUEUE_PAYLOAD_BYTES {
+            return Err("queue payload exceeds limit".into());
+        }
         let q_name = self.resolve_queue(&binding)?;
         let opts = match options {
             Some(o) => EnqueueOpts {
@@ -522,6 +620,12 @@ impl wit_bucket::Host for HostState {
         custom_meta: Option<String>,
     ) -> std::result::Result<wit_bucket::ObjectMeta, String> {
         self.consume_hostcall("bucket.put")?;
+        if key.len() > 1024 {
+            return Err("bucket key exceeds 1 KiB limit".into());
+        }
+        if body.len() > 32 * 1024 * 1024 {
+            return Err("bucket put body exceeds 32 MiB limit".into());
+        }
         let bucket_name = self.resolve_bucket(&binding)?;
         let auth = BlobAuth::Caller(&self.caller);
         let ct = content_type
@@ -594,6 +698,9 @@ impl wit_bucket::Host for HostState {
 
 impl wit_env::Host for HostState {
     async fn get(&mut self, key: String) -> Option<String> {
+        if self.consume_hostcall("env.get").is_err() {
+            return None;
+        }
         self.ctx.deployment.bindings.env.get(&key).cloned()
     }
 
@@ -618,6 +725,9 @@ impl wit_search::Host for HostState {
         limit: u32,
     ) -> std::result::Result<wit_search::SearchResult, String> {
         self.consume_hostcall("search.query")?;
+        if query.len() > 8 * 1024 {
+            return Err("search query exceeds 8 KiB limit".into());
+        }
         let index_ref = self.resolve_search(&binding)?;
         let res = self
             .svc
@@ -627,7 +737,7 @@ impl wit_search::Host for HostState {
                 SearchQueryInput {
                     query,
                     fuzzy,
-                    limit: Some(limit as usize),
+                    limit: Some((limit as usize).clamp(1, 200)),
                     ..Default::default()
                 },
             )
@@ -665,6 +775,18 @@ impl wit_search::Host for HostState {
         limit: u32,
     ) -> std::result::Result<wit_search::SearchResult, String> {
         self.consume_hostcall("search.vector_query")?;
+        if query.len() > 8 * 1024 {
+            return Err("search query exceeds 8 KiB limit".into());
+        }
+        if vector.len() > 4096 {
+            return Err("search vector exceeds 4096 dimensions".into());
+        }
+        if vector.iter().any(|v| !v.is_finite()) {
+            return Err("search vector contains non-finite values".into());
+        }
+        if !alpha.is_finite() {
+            return Err("alpha must be finite".into());
+        }
         let index_ref = self.resolve_search(&binding)?;
         let res = self
             .svc
@@ -674,7 +796,7 @@ impl wit_search::Host for HostState {
                 SearchQueryInput {
                     query,
                     fuzzy: true,
-                    limit: Some(limit as usize),
+                    limit: Some((limit as usize).clamp(1, 200)),
                     vector: Some(vector),
                     alpha: Some(alpha),
                     ..Default::default()
@@ -711,6 +833,9 @@ impl wit_search::Host for HostState {
         doc_json: String,
     ) -> std::result::Result<String, String> {
         self.consume_hostcall("search.upsert")?;
+        if doc_json.len() > 1024 * 1024 {
+            return Err("search document exceeds 1 MiB limit".into());
+        }
         let index_ref = self.resolve_search(&binding)?;
         let parsed: serde_json::Value =
             serde_json::from_str(&doc_json).map_err(|e| format!("invalid doc json: {e}"))?;
@@ -747,16 +872,15 @@ impl wit_ai::Host for HostState {
         body_json: String,
     ) -> std::result::Result<wit_ai::ChatResponse, String> {
         self.consume_hostcall("ai.chat_completions")?;
+        if body_json.len() > 1024 * 1024 {
+            return Err("AI request body exceeds 1 MiB limit".into());
+        }
+        let resolved_provider = self.resolve_ai(provider.as_deref())?;
         let parsed: serde_json::Value =
             serde_json::from_str(&body_json).map_err(|e| format!("invalid json body: {e}"))?;
         let res = self
             .svc
-            .ai_proxy(
-                &self.caller,
-                provider.as_deref(),
-                "chat/completions",
-                parsed,
-            )
+            .ai_proxy(&self.caller, resolved_provider, "chat/completions", parsed)
             .await
             .map_err(|e| e.to_string())?;
         Ok(wit_ai::ChatResponse {
@@ -773,11 +897,15 @@ impl wit_ai::Host for HostState {
         body_json: String,
     ) -> std::result::Result<wit_ai::ChatResponse, String> {
         self.consume_hostcall("ai.embeddings")?;
+        if body_json.len() > 1024 * 1024 {
+            return Err("AI request body exceeds 1 MiB limit".into());
+        }
+        let resolved_provider = self.resolve_ai(provider.as_deref())?;
         let parsed: serde_json::Value =
             serde_json::from_str(&body_json).map_err(|e| format!("invalid json body: {e}"))?;
         let res = self
             .svc
-            .ai_proxy(&self.caller, provider.as_deref(), "embeddings", parsed)
+            .ai_proxy(&self.caller, resolved_provider, "embeddings", parsed)
             .await
             .map_err(|e| e.to_string())?;
         Ok(wit_ai::ChatResponse {

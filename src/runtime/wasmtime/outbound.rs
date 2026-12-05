@@ -10,6 +10,13 @@ use hyper::body::{Body as _, Frame};
 use wasmtime_wasi_http::{RequestOptions, WasiBody, WasiHttpHooks};
 
 const CLOUD_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+const AWS_ECS_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 170, 2);
+const ALIYUN_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+const MAX_OUTBOUND_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn is_metadata_v4(v4: Ipv4Addr) -> bool {
+    v4 == CLOUD_METADATA_IPV4 || v4 == AWS_ECS_METADATA_IPV4 || v4 == ALIYUN_METADATA_IPV4
+}
 
 fn v4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
     Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
@@ -27,9 +34,9 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 
 pub(super) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4 == CLOUD_METADATA_IPV4,
+        IpAddr::V4(v4) => is_metadata_v4(v4),
         IpAddr::V6(v6) => {
-            if v6.to_ipv4_mapped() == Some(CLOUD_METADATA_IPV4) {
+            if v6.to_ipv4_mapped().is_some_and(is_metadata_v4) {
                 return true;
             }
             let segs = v6.segments();
@@ -43,7 +50,7 @@ pub(super) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
                 (segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified())
                     || segs[..6] == [0, 0, 0, 0, 0xffff, 0]
                     || segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
-            if is_trailing_v4_prefix && trailing_v4 == CLOUD_METADATA_IPV4 {
+            if is_trailing_v4_prefix && is_metadata_v4(trailing_v4) {
                 return true;
             }
             // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215 / RFC 6052 layouts)
@@ -54,22 +61,22 @@ pub(super) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
                     (segs[4] >> 8) as u8,
                     (segs[5] >> 8) as u8,
                 );
-                if trailing_v4 == CLOUD_METADATA_IPV4
-                    || v4_from_u16_pair(segs[3], segs[4]) == CLOUD_METADATA_IPV4
-                    || rfc6052_48 == CLOUD_METADATA_IPV4
+                if is_metadata_v4(trailing_v4)
+                    || is_metadata_v4(v4_from_u16_pair(segs[3], segs[4]))
+                    || is_metadata_v4(rfc6052_48)
                 {
                     return true;
                 }
             }
             // 6to4 (2002::/16) embeds IPv4 in segments 1..=2
-            if segs[0] == 0x2002 && v4_from_u16_pair(segs[1], segs[2]) == CLOUD_METADATA_IPV4 {
+            if segs[0] == 0x2002 && is_metadata_v4(v4_from_u16_pair(segs[1], segs[2])) {
                 return true;
             }
             // Teredo (2001:0000::/32) embeds obfuscated (~ipv4) or raw IPv4 in segments 6..=7
             if segs[0] == 0x2001
                 && segs[1] == 0x0000
-                && (v4_from_u16_pair(!segs[6], !segs[7]) == CLOUD_METADATA_IPV4
-                    || trailing_v4 == CLOUD_METADATA_IPV4)
+                && (is_metadata_v4(v4_from_u16_pair(!segs[6], !segs[7]))
+                    || is_metadata_v4(trailing_v4))
             {
                 return true;
             }
@@ -149,69 +156,101 @@ pub(super) fn is_blocked_socket_addr(
         return true;
     }
     if let Some(blocked) = blocked_upstream {
-        if addr.port() == blocked.port() && canonical_ip(addr.ip()) == canonical_ip(blocked.ip()) {
+        let target_ip = canonical_ip(addr.ip());
+        let blocked_ip = canonical_ip(blocked.ip());
+        let matches_blocked_ip = target_ip == blocked_ip
+            || ((blocked_ip.is_loopback() || blocked_ip.is_unspecified())
+                && target_ip.is_loopback());
+        if addr.port() == blocked.port() && matches_blocked_ip {
             return true;
         }
     }
     !allow_private_outbound && is_prohibited_outbound_ip(addr.ip())
 }
 
-struct PinnedDnsResolver {
-    host_lower: String,
-    addrs: Vec<SocketAddr>,
+struct OutboundSsrfResolver {
+    allow_private: bool,
 }
 
-impl reqwest::dns::Resolve for PinnedDnsResolver {
+impl reqwest::dns::Resolve for OutboundSsrfResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let queried = name.as_str().trim_end_matches('.');
-        if queried.eq_ignore_ascii_case(&self.host_lower) {
-            let iter: reqwest::dns::Addrs = Box::new(self.addrs.clone().into_iter());
-            Box::pin(std::future::ready(Ok(iter)))
-        } else {
-            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "unpinned DNS lookup denied",
-            ));
-            Box::pin(std::future::ready(Err(err)))
-        }
+        let host = name.as_str().trim_end_matches('.').to_string();
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS resolution timed out",
+                ))
+            })?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS lookup returned no addresses",
+                ));
+                return Err(err);
+            }
+            if addrs.iter().any(|sa| {
+                is_cloud_metadata_ip(sa.ip())
+                    || (!allow_private && is_prohibited_outbound_ip(sa.ip()))
+            }) {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "destination IP prohibited",
+                ));
+                return Err(err);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
+}
+
+pub(super) fn build_outbound_http_client(
+    allow_private: bool,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .http1_only()
+        .pool_max_idle_per_host(16)
+        .connect_timeout(Duration::from_secs(10))
+        .dns_resolver(Arc::new(OutboundSsrfResolver { allow_private }))
+        .build()
 }
 
 type OutboundIoFuture = Box<
     dyn std::future::Future<Output = std::result::Result<(), wasmtime_wasi_http::Error>> + Send,
 >;
 
-async fn send_pinned_https_request(
+async fn send_https_request(
+    client: reqwest::Client,
     request: http::Request<WasiBody>,
     options: Option<RequestOptions>,
-    host_lower: String,
-    resolved: Vec<SocketAddr>,
+    max_timeout: Duration,
 ) -> std::result::Result<(http::Response<WasiBody>, OutboundIoFuture), wasmtime_wasi_http::Error> {
-    let connect_timeout = options
-        .and_then(|o| o.connect_timeout)
-        .unwrap_or(Duration::from_secs(600));
     let first_byte_timeout = options
         .and_then(|o| o.first_byte_timeout)
-        .unwrap_or(Duration::from_secs(600));
+        .unwrap_or(max_timeout)
+        .min(max_timeout);
     let between_bytes_timeout = options
         .and_then(|o| o.between_bytes_timeout)
-        .unwrap_or(Duration::from_secs(600));
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .http1_only()
-        .connect_timeout(connect_timeout)
-        .dns_resolver(Arc::new(PinnedDnsResolver {
-            host_lower,
-            addrs: resolved,
-        }))
-        .build()
-        .map_err(|e| wasmtime_wasi_http::Error::InternalError(Some(e.to_string())))?;
+        .unwrap_or(max_timeout)
+        .min(max_timeout);
 
     let (parts, body) = request.into_parts();
     let url_str = parts.uri.to_string();
-    let mut req_builder = client.request(parts.method, url_str).headers(parts.headers);
+    let mut req_builder = client
+        .request(parts.method, url_str)
+        .headers(parts.headers)
+        .timeout(max_timeout);
     if !body.is_end_stream() {
         let data_stream =
             BodyDataStream::new(body).map_err(|e| std::io::Error::other(e.to_string()));
@@ -277,6 +316,8 @@ pub(super) struct FerroHttpHooks {
     pub(super) allow_private_outbound: bool,
     pub(super) outbound_http_used: Arc<AtomicU32>,
     pub(super) max_outbound_http: u32,
+    pub(super) outbound_client: reqwest::Client,
+    pub(super) invocation_deadline: tokio::time::Instant,
 }
 
 impl WasiHttpHooks for FerroHttpHooks {
@@ -287,7 +328,7 @@ impl WasiHttpHooks for FerroHttpHooks {
     fn send_request(
         &mut self,
         mut request: http::Request<WasiBody>,
-        options: Option<RequestOptions>,
+        mut options: Option<RequestOptions>,
         _fut: OutboundIoFuture,
     ) -> Box<
         dyn std::future::Future<
@@ -301,7 +342,33 @@ impl WasiHttpHooks for FerroHttpHooks {
         let allow_private_outbound = self.allow_private_outbound;
         let outbound_http_used = self.outbound_http_used.clone();
         let max_outbound_http = self.max_outbound_http;
+        let outbound_client = self.outbound_client.clone();
+        let invocation_deadline = self.invocation_deadline;
         Box::new(async move {
+            let remaining =
+                invocation_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(wasmtime_wasi_http::Error::ConnectionTimeout);
+            }
+            let max_timeout = remaining.min(MAX_OUTBOUND_HTTP_TIMEOUT);
+            let opts = options.get_or_insert(RequestOptions {
+                connect_timeout: None,
+                first_byte_timeout: None,
+                between_bytes_timeout: None,
+            });
+            opts.connect_timeout =
+                Some(opts.connect_timeout.unwrap_or(max_timeout).min(max_timeout));
+            opts.first_byte_timeout = Some(
+                opts.first_byte_timeout
+                    .unwrap_or(max_timeout)
+                    .min(max_timeout),
+            );
+            opts.between_bytes_timeout = Some(
+                opts.between_bytes_timeout
+                    .unwrap_or(max_timeout)
+                    .min(max_timeout),
+            );
+
             let used = outbound_http_used.fetch_add(1, Ordering::Relaxed);
             if used >= max_outbound_http {
                 return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
@@ -347,13 +414,15 @@ impl WasiHttpHooks for FerroHttpHooks {
                 }
                 let dns_timeout = options
                     .and_then(|o| o.connect_timeout)
-                    .unwrap_or(Duration::from_secs(30));
+                    .unwrap_or(max_timeout)
+                    .min(Duration::from_secs(10))
+                    .min(max_timeout);
                 let lookup =
                     tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port)))
                         .await
                         .map_err(|_| wasmtime_wasi_http::Error::DnsTimeout)?
                         .map_err(|_| wasmtime_wasi_http::Error::DestinationNotFound)?;
-                let mut resolved: Vec<SocketAddr> = lookup.collect();
+                let resolved: Vec<SocketAddr> = lookup.collect();
                 if resolved.is_empty() {
                     return Err(wasmtime_wasi_http::Error::DestinationNotFound);
                 }
@@ -364,10 +433,8 @@ impl WasiHttpHooks for FerroHttpHooks {
                 }
 
                 if is_https {
-                    // Prefer IPv4 first while keeping validated fallback addresses pinned in memory
-                    // so TLS SNI/WebPKI verification uses the original hostname without a second OS DNS lookup.
-                    resolved.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
-                    return send_pinned_https_request(request, options, host_lower, resolved).await;
+                    return send_https_request(outbound_client, request, options, max_timeout)
+                        .await;
                 }
 
                 // For plaintext HTTP, pin the validated resolved address and fail closed if URI

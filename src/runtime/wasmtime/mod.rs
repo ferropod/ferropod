@@ -96,7 +96,10 @@ pub(super) use scheduled_wit::exports::ferropod::platform::scheduled as wit_sche
 const EPOCH_TICK_MS: u64 = 100;
 const PIPE_CAPACITY_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WASM_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WAT_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_STDIO_LOG_LINES: usize = 256;
+const MAX_STDIO_LOG_LINE_BYTES: usize = 16 * 1024;
 const DEFAULT_MAX_OUTBOUND_HTTP_PER_INVOCATION: u32 = 50;
 
 pub(super) struct AbortOnDrop<T> {
@@ -135,11 +138,15 @@ impl<T> Drop for AbortOnDrop<T> {
 struct LoadedComponent {
     component: Component,
     http_pre: Option<Arc<ProxyPre<HostState>>>,
+    queue_pre: Option<Arc<queue_wit::QueueWorkerPre<HostState>>>,
+    sched_pre: Option<Arc<scheduled_wit::ScheduledWorkerPre<HostState>>>,
 }
 
 struct CachedComponent {
     component: Component,
     http_pre: Option<Arc<ProxyPre<HostState>>>,
+    queue_pre: Option<Arc<queue_wit::QueueWorkerPre<HostState>>>,
+    sched_pre: Option<Arc<scheduled_wit::ScheduledWorkerPre<HostState>>>,
     artifact_key: Option<String>,
     last_used: u64,
 }
@@ -155,6 +162,8 @@ pub struct WasmtimeRuntime {
     cache: Mutex<HashMap<String, CachedComponent>>,
     seq: AtomicU64,
     stop_epoch: Arc<AtomicBool>,
+    outbound_client_public: reqwest::Client,
+    outbound_client_private: reqwest::Client,
 }
 
 impl Drop for WasmtimeRuntime {
@@ -201,6 +210,13 @@ impl WasmtimeRuntime {
             })
             .map_err(|e| FerroError::Internal(anyhow!("failed to spawn epoch thread: {e}")))?;
 
+        let outbound_client_public = outbound::build_outbound_http_client(false).map_err(|e| {
+            FerroError::Internal(anyhow!("failed to build public outbound client: {e}"))
+        })?;
+        let outbound_client_private = outbound::build_outbound_http_client(true).map_err(|e| {
+            FerroError::Internal(anyhow!("failed to build private outbound client: {e}"))
+        })?;
+
         Ok(Self {
             engine,
             linker,
@@ -210,6 +226,8 @@ impl WasmtimeRuntime {
             config,
             svc: OnceLock::new(),
             stop_epoch,
+            outbound_client_public,
+            outbound_client_private,
         })
     }
 
@@ -255,9 +273,31 @@ impl WasmtimeRuntime {
         }
     }
 
-    fn prelink_http(&self, component: &Component) -> Option<Arc<ProxyPre<HostState>>> {
-        let instance_pre = self.linker.instantiate_pre(component).ok()?;
-        ProxyPre::new(instance_pre).ok().map(Arc::new)
+    fn prelink_all(&self, component: &Component) -> LoadedComponent {
+        let http_pre = self
+            .linker
+            .instantiate_pre(component)
+            .ok()
+            .and_then(|ip| ProxyPre::new(ip).ok())
+            .map(Arc::new);
+        let queue_pre = self
+            .linker
+            .instantiate_pre(component)
+            .ok()
+            .and_then(|ip| queue_wit::QueueWorkerPre::new(ip).ok())
+            .map(Arc::new);
+        let sched_pre = self
+            .linker
+            .instantiate_pre(component)
+            .ok()
+            .and_then(|ip| scheduled_wit::ScheduledWorkerPre::new(ip).ok())
+            .map(Arc::new);
+        LoadedComponent {
+            component: component.clone(),
+            http_pre,
+            queue_pre,
+            sched_pre,
+        }
     }
 
     async fn insert_cached(
@@ -283,6 +323,8 @@ impl WasmtimeRuntime {
             CachedComponent {
                 component: loaded.component,
                 http_pre: loaded.http_pre,
+                queue_pre: loaded.queue_pre,
+                sched_pre: loaded.sched_pre,
                 artifact_key,
                 last_used: tick,
             },
@@ -338,6 +380,8 @@ impl WasmtimeRuntime {
             return Some(LoadedComponent {
                 component: entry.component.clone(),
                 http_pre: entry.http_pre.clone(),
+                queue_pre: entry.queue_pre.clone(),
+                sched_pre: entry.sched_pre.clone(),
             });
         }
         None
@@ -383,28 +427,40 @@ impl WasmtimeRuntime {
         Ok(())
     }
 
-    fn mmap_deserialize_component(&self, path: &Path) -> Result<Component> {
-        let meta = std::fs::symlink_metadata(path).map_err(|e| {
-            FerroError::NotFound(format!(
-                "precompiled component '{}' metadata failed: {e}",
-                path.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(FerroError::Forbidden(format!(
-                "refusing to deserialize non-regular or symlinked artifact '{}'",
-                path.display()
-            )));
-        }
-        unsafe { Component::deserialize_file(&self.engine, path) }.map_err(|e| {
-            FerroError::InvalidArgument(format!(
-                "failed to load precompiled component '{}': {e:#}",
-                path.display()
-            ))
+    async fn mmap_deserialize_component(&self, path: &Path) -> Result<Component> {
+        let engine = self.engine.clone();
+        let path_buf = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let meta = std::fs::symlink_metadata(&path_buf).map_err(|e| {
+                FerroError::NotFound(format!(
+                    "precompiled component '{}' metadata failed: {e}",
+                    path_buf.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(FerroError::Forbidden(format!(
+                    "refusing to deserialize non-regular or symlinked artifact '{}'",
+                    path_buf.display()
+                )));
+            }
+            unsafe { Component::deserialize_file(&engine, &path_buf) }.map_err(|e| {
+                FerroError::InvalidArgument(format!(
+                    "failed to load precompiled component '{}': {e:#}",
+                    path_buf.display()
+                ))
+            })
         })
+        .await
+        .map_err(|e| FerroError::Internal(anyhow!("deserialize task panicked: {e}")))?
     }
 
     async fn compile_and_write_cwasm(&self, bytes: Bytes, cwasm_dest: &Path) -> Result<Component> {
+        if bytes.len() > MAX_WASM_UPLOAD_BYTES {
+            return Err(FerroError::InvalidArgument(format!(
+                "Wasm artifact size ({} bytes) exceeds 64 MiB limit",
+                bytes.len()
+            )));
+        }
         if !bytes.starts_with(b"\0asm") && bytes.len() > MAX_WAT_SOURCE_BYTES {
             return Err(FerroError::InvalidArgument(format!(
                 "WAT text artifact size ({} bytes) exceeds 1 MiB limit",
@@ -430,7 +486,7 @@ impl WasmtimeRuntime {
         .map_err(|e| FerroError::Internal(anyhow!("compile worker panicked: {e}")))??;
 
         Self::write_file_atomic(cwasm_dest, &serialized).await?;
-        self.mmap_deserialize_component(cwasm_dest)
+        self.mmap_deserialize_component(cwasm_dest).await
     }
 
     async fn compile_or_store_artifact(
@@ -439,6 +495,12 @@ impl WasmtimeRuntime {
         rel_path: &str,
         bytes: Bytes,
     ) -> Result<(String, bool, LoadedComponent)> {
+        if bytes.len() > MAX_WASM_UPLOAD_BYTES {
+            return Err(FerroError::InvalidArgument(format!(
+                "Wasm artifact size ({} bytes) exceeds 64 MiB limit",
+                bytes.len()
+            )));
+        }
         let clean = Self::sanitize_rel_path(rel_path)?;
         let scoped_rel = if clean.starts_with(&format!("{project_id}/")) {
             clean
@@ -466,10 +528,7 @@ impl WasmtimeRuntime {
             }
         };
 
-        let loaded = LoadedComponent {
-            http_pre: self.prelink_http(&component),
-            component,
-        };
+        let loaded = self.prelink_all(&component);
         self.invalidate_artifact_cache(&cwasm_rel).await;
         self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel.clone()))
             .await;
@@ -486,13 +545,7 @@ impl WasmtimeRuntime {
         let (clean_rel, disk_path, cwasm_rel, cwasm_disk) =
             self.resolve_project_artifact_paths(&deployment.project_id, raw_path)?;
 
-        if let Some(loaded) = self.get_cached(&deployment.id).await {
-            return Ok(loaded);
-        }
-
         if let Some(loaded) = self.get_cached(&cwasm_rel).await {
-            self.insert_cached(deployment.id.clone(), loaded.clone(), Some(cwasm_rel))
-                .await;
             return Ok(loaded);
         }
 
@@ -502,14 +555,22 @@ impl WasmtimeRuntime {
                 Engine::detect_precompiled_file(&cwasm_disk),
                 Ok(Some(Precompiled::Component))
             ) {
-            self.mmap_deserialize_component(&cwasm_disk)?
+            self.mmap_deserialize_component(&cwasm_disk).await?
         } else if Self::ensure_regular_artifact_file(&disk_path).await? {
             if matches!(
                 Engine::detect_precompiled_file(&disk_path),
                 Ok(Some(Precompiled::Component))
             ) {
-                self.mmap_deserialize_component(&disk_path)?
+                self.mmap_deserialize_component(&disk_path).await?
             } else {
+                let meta = tokio::fs::metadata(&disk_path).await.map_err(|e| {
+                    FerroError::NotFound(format!("artifact '{clean_rel}' stat failed: {e}"))
+                })?;
+                if meta.len() > MAX_WASM_UPLOAD_BYTES as u64 {
+                    return Err(FerroError::InvalidArgument(format!(
+                        "artifact '{clean_rel}' exceeds 64 MiB limit"
+                    )));
+                }
                 let raw_bytes = tokio::fs::read(&disk_path).await.map_err(|e| {
                     FerroError::NotFound(format!("artifact '{clean_rel}' read failed: {e}"))
                 })?;
@@ -522,13 +583,8 @@ impl WasmtimeRuntime {
             )));
         };
 
-        let loaded = LoadedComponent {
-            http_pre: self.prelink_http(&component),
-            component,
-        };
-        self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel.clone()))
-            .await;
-        self.insert_cached(deployment.id.clone(), loaded.clone(), Some(cwasm_rel))
+        let loaded = self.prelink_all(&component);
+        self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel))
             .await;
         Ok(loaded)
     }
@@ -583,17 +639,33 @@ impl WasmtimeRuntime {
             .build();
 
         let caller = Caller::project(format!("worker:{}", ctx.project_id), ctx.project_id.clone());
+        let timeout_ms = ctx
+            .timeout_ms
+            .filter(|t| *t > 0)
+            .unwrap_or_else(|| self.default_epoch_timeout_ms())
+            .max(10);
+        let allow_private_outbound =
+            self.default_allow_private_outbound() || ctx.allow_private_outbound;
+        let outbound_client = if allow_private_outbound {
+            self.outbound_client_private.clone()
+        } else {
+            self.outbound_client_public.clone()
+        };
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(2048);
         let state = HostState {
             wasi: wasi_builder.build(),
             http: WasiHttpCtx::new(),
             hooks: FerroHttpHooks {
                 blocked_upstream: self.config.local_api.as_ref().map(|c| c.upstream),
-                allow_private_outbound: self.default_allow_private_outbound()
-                    || ctx.allow_private_outbound,
+                allow_private_outbound,
                 outbound_http_used: Arc::new(AtomicU32::new(0)),
                 max_outbound_http: DEFAULT_MAX_OUTBOUND_HTTP_PER_INVOCATION,
+                outbound_client,
+                invocation_deadline: tokio::time::Instant::now()
+                    + Duration::from_millis(timeout_ms),
             },
-            table: ResourceTable::new(),
+            table,
             limits,
             svc,
             ctx: ctx.clone(),
@@ -604,13 +676,7 @@ impl WasmtimeRuntime {
 
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
-        let timeout_ms = ctx
-            .timeout_ms
-            .filter(|t| *t > 0)
-            .unwrap_or_else(|| self.default_epoch_timeout_ms());
-        let ticks = (timeout_ms / EPOCH_TICK_MS).max(1);
-        store.set_epoch_deadline(ticks);
-        store.epoch_deadline_trap();
+        store.epoch_deadline_async_yield_and_update(1);
 
         Ok((store, stdout, stderr))
     }
@@ -625,7 +691,9 @@ impl WasmtimeRuntime {
             return;
         };
         let now = Utc::now().timestamp_millis();
-        for (level, pipe) in [("info", stdout), ("error", stderr)] {
+        let mut emitted = 0usize;
+        let mut truncated = false;
+        'outer: for (level, pipe) in [("info", stdout), ("error", stderr)] {
             let bytes = pipe.contents();
             if bytes.is_empty() {
                 continue;
@@ -636,6 +704,18 @@ impl WasmtimeRuntime {
                 if trimmed.is_empty() {
                     continue;
                 }
+                if emitted >= MAX_STDIO_LOG_LINES {
+                    truncated = true;
+                    break 'outer;
+                }
+                let mut msg = trimmed;
+                if msg.len() > MAX_STDIO_LOG_LINE_BYTES {
+                    let mut end = MAX_STDIO_LOG_LINE_BYTES;
+                    while end > 0 && !msg.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    msg = &msg[..end];
+                }
                 svc.emit_log(LogEntry {
                     id: None,
                     ts: now,
@@ -643,10 +723,23 @@ impl WasmtimeRuntime {
                     request_id: Some(ctx.request_id.clone()),
                     source: "runtime".into(),
                     level: level.into(),
-                    message: trimmed.to_string(),
+                    message: msg.to_string(),
                     meta_json: None,
                 });
+                emitted += 1;
             }
+        }
+        if truncated {
+            svc.emit_log(LogEntry {
+                id: None,
+                ts: now,
+                project_id: Some(ctx.project_id.clone()),
+                request_id: Some(ctx.request_id.clone()),
+                source: "runtime".into(),
+                level: "warn".into(),
+                message: format!("[stdio logs truncated after {MAX_STDIO_LOG_LINES} lines]"),
+                meta_json: None,
+            });
         }
     }
 
@@ -742,13 +835,20 @@ impl WasmtimeRuntime {
         let eff_timeout_ms = ctx
             .timeout_ms
             .filter(|t| *t > 0)
-            .unwrap_or_else(|| self.default_epoch_timeout_ms());
-        let timeout_dur = Duration::from_millis(eff_timeout_ms + 500);
+            .unwrap_or_else(|| self.default_epoch_timeout_ms())
+            .max(10);
+        let mem_limit = ctx
+            .wasm_max_memory_mb
+            .filter(|mb| *mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or_else(|| self.default_max_memory_bytes());
+        let max_http_body = mem_limit.min(MAX_HTTP_BODY_BYTES);
+        let timeout_dur = Duration::from_millis(eff_timeout_ms);
         let res = tokio::time::timeout(timeout_dur, async {
             let resp_opt = match rx.await {
                 Ok(Ok(resp)) => {
                     let (parts, body) = resp.into_parts();
-                    let collected = Limited::new(body, MAX_HTTP_BODY_BYTES)
+                    let collected = Limited::new(body, max_http_body)
                         .collect()
                         .await
                         .map_err(|e| {
@@ -806,7 +906,7 @@ impl WasmtimeRuntime {
         match res {
             Ok(inner) => inner,
             Err(_) => Err(FerroError::Internal(anyhow!(
-                "worker execution timed out after {}ms",
+                "worker execution timed out (epoch interrupt) after {}ms",
                 eff_timeout_ms
             ))),
         }

@@ -13,7 +13,7 @@ use crate::core::model::{
 };
 use crate::core::traits::WorkerRuntime;
 
-use super::{queue_wit, scheduled_wit, wit_qc, wit_sched, WasmtimeRuntime};
+use super::{wit_qc, wit_sched, WasmtimeRuntime};
 
 pub(super) fn parse_cron_http_target(raw_target: &str) -> (String, String) {
     let trimmed = raw_target.trim();
@@ -72,11 +72,9 @@ impl WorkerRuntime for WasmtimeRuntime {
             .artifact_path
             .as_deref()
             .unwrap_or("worker.cwasm");
-        let (cwasm_rel, _, loaded) = self
+        let _ = self
             .compile_or_store_artifact(&deployment.project_id, raw_rel, artifact)
             .await?;
-        self.insert_cached(deployment.id.clone(), loaded, Some(cwasm_rel))
-            .await;
         Ok(())
     }
 
@@ -244,14 +242,9 @@ impl WorkerRuntime for WasmtimeRuntime {
             return Ok(Vec::new());
         }
         let loaded = self.get_or_load_component(&ctx.deployment).await?;
-        let instance_pre = self
-            .linker
-            .instantiate_pre(&loaded.component)
-            .map_err(|e| FerroError::Internal(anyhow!("instantiate_pre failed: {e:#}")))?;
-
         let queue_name = jobs[0].queue.clone();
 
-        if let Ok(queue_pre) = queue_wit::QueueWorkerPre::new(instance_pre) {
+        if let Some(queue_pre) = loaded.queue_pre.clone() {
             let (mut store, stdout, stderr) = self.build_store(&ctx)?;
             let wit_jobs: Vec<wit_qc::QueueJob> = jobs
                 .iter()
@@ -269,8 +262,9 @@ impl WorkerRuntime for WasmtimeRuntime {
             let eff_timeout_ms = ctx
                 .timeout_ms
                 .filter(|t| *t > 0)
-                .unwrap_or_else(|| self.default_epoch_timeout_ms());
-            let timeout_dur = Duration::from_millis(eff_timeout_ms + 500);
+                .unwrap_or_else(|| self.default_epoch_timeout_ms())
+                .max(10);
+            let timeout_dur = Duration::from_millis(eff_timeout_ms);
             let exec = tokio::time::timeout(timeout_dur, async {
                 let worker = queue_pre
                     .instantiate_async(&mut store)
@@ -290,7 +284,8 @@ impl WorkerRuntime for WasmtimeRuntime {
                 Ok(res) => res?,
                 Err(_) => {
                     return Err(FerroError::Internal(anyhow!(
-                        "queue worker execution timed out"
+                        "queue worker execution timed out (epoch interrupt) after {}ms",
+                        eff_timeout_ms
                     )));
                 }
             };
@@ -338,13 +333,8 @@ impl WorkerRuntime for WasmtimeRuntime {
 
     async fn handle_cron(&self, ctx: RequestCtx, expr: &str) -> Result<()> {
         let loaded = self.get_or_load_component(&ctx.deployment).await?;
-        let instance_pre = self
-            .linker
-            .instantiate_pre(&loaded.component)
-            .map_err(|e| FerroError::Internal(anyhow!("instantiate_pre failed: {e:#}")))?;
-
         let cron_job = ctx.cron_job.clone();
-        if let Ok(sched_pre) = scheduled_wit::ScheduledWorkerPre::new(instance_pre) {
+        if let Some(sched_pre) = loaded.sched_pre.clone() {
             let (mut store, stdout, stderr) = self.build_store(&ctx)?;
             let event = match &cron_job {
                 Some(cj) => wit_sched::CronEvent {
@@ -366,8 +356,9 @@ impl WorkerRuntime for WasmtimeRuntime {
             let eff_timeout_ms = ctx
                 .timeout_ms
                 .filter(|t| *t > 0)
-                .unwrap_or_else(|| self.default_epoch_timeout_ms());
-            let timeout_dur = Duration::from_millis(eff_timeout_ms + 500);
+                .unwrap_or_else(|| self.default_epoch_timeout_ms())
+                .max(10);
+            let timeout_dur = Duration::from_millis(eff_timeout_ms);
             let exec = tokio::time::timeout(timeout_dur, async {
                 let worker = sched_pre
                     .instantiate_async(&mut store)
@@ -387,7 +378,8 @@ impl WorkerRuntime for WasmtimeRuntime {
                 Ok(res) => res?,
                 Err(_) => {
                     return Err(FerroError::Internal(anyhow!(
-                        "scheduled worker execution timed out"
+                        "scheduled worker execution timed out (epoch interrupt) after {}ms",
+                        eff_timeout_ms
                     )));
                 }
             };

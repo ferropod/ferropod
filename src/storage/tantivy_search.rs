@@ -578,9 +578,8 @@ impl TantivyEngine {
                 ))
             })?;
             for entry in entries {
-                let entry = entry.map_err(|e| {
-                    FerroError::Internal(anyhow!("iter tantivy index dir: {e}"))
-                })?;
+                let entry = entry
+                    .map_err(|e| FerroError::Internal(anyhow!("iter tantivy index dir: {e}")))?;
                 let fname = entry.file_name();
                 let fname_str = fname.to_string_lossy();
                 if fname_str.ends_with(".lock") || fname_str.ends_with(".tmp") {
@@ -814,6 +813,18 @@ impl TantivyEngine {
             let limit = input.limit.unwrap_or(20).clamp(1, 200);
             let offset = input.offset.unwrap_or(0);
             let query_vec = input.vector.as_deref().filter(|v| !v.is_empty());
+            if let Some(vec) = query_vec {
+                if vec.iter().any(|x| !x.is_finite()) {
+                    return Err(FerroError::InvalidArgument(
+                        "query vector contains non-finite values".into(),
+                    ));
+                }
+            }
+            if let Some(a) = input.alpha {
+                if !a.is_finite() {
+                    return Err(FerroError::InvalidArgument("alpha must be finite".into()));
+                }
+            }
             let alpha = input.alpha.unwrap_or(0.5).clamp(0.0, 1.0);
 
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
