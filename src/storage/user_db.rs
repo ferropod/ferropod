@@ -369,7 +369,17 @@ pub fn validate_user_db_write_sql(sql: &str) -> Result<()> {
     for tokens in &stmts {
         for tok in tokens {
             let w = tok.word.as_str();
-            if matches!(w, "ATTACH" | "DETACH" | "PRAGMA") {
+            if matches!(
+                w,
+                "ATTACH"
+                    | "DETACH"
+                    | "PRAGMA"
+                    | "BEGIN"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "SAVEPOINT"
+                    | "RELEASE"
+            ) {
                 return Err(FerroError::InvalidArgument(format!(
                     "control keyword '{w}' is not allowed in user database execution"
                 )));
@@ -456,10 +466,14 @@ impl DbManager for TursoUserDbManager {
 
     async fn delete_db(&self, db_id: &str) -> Result<()> {
         let path = self.db_file_path(db_id)?;
-        {
+        let ddl_lock = {
             let mut guard = self.cache.lock().await;
-            guard.remove(db_id);
-        }
+            guard.remove(db_id).map(|e| e.ddl_lock)
+        };
+        let _ddl_write_guard = match ddl_lock {
+            Some(ref lock) => Some(lock.write().await),
+            None => None,
+        };
         let sidecars = [
             path.clone(),
             PathBuf::from(format!("{}-wal", path.display())),

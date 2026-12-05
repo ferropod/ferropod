@@ -80,6 +80,7 @@ pub struct TursoKvStore {
     db: Database,
     db_path: PathBuf,
     ephemeral_kv: Arc<tokio::sync::RwLock<EphemeralKvState>>,
+    snapshot_lock: Arc<tokio::sync::RwLock<()>>,
     max_ephemeral_entries: usize,
 }
 
@@ -92,6 +93,7 @@ impl TursoKvStore {
             db,
             db_path: path.to_path_buf(),
             ephemeral_kv: Arc::new(tokio::sync::RwLock::new(EphemeralKvState::default())),
+            snapshot_lock: Arc::new(tokio::sync::RwLock::new(())),
             max_ephemeral_entries: max_ephemeral_entries.max(64),
         })
     }
@@ -293,6 +295,26 @@ impl KvStore for TursoKvStore {
             }
             state.total_bytes = state.total_bytes.saturating_add(entry_bytes);
             state.entries.insert(k, new_entry);
+            drop(state);
+
+            // Delete any shadowed persistent row so an expired ephemeral key cannot resurrect it.
+            let _snap = self.snapshot_lock.read().await;
+            let ns_s = ns.to_string();
+            let key_s = key.to_string();
+            with_retry(|| {
+                let db = self.db.clone();
+                let ns_s = ns_s.clone();
+                let key_s = key_s.clone();
+                async move {
+                    let conn = db.connect()?;
+                    conn.execute(
+                        "DELETE FROM kv_entries WHERE namespace = ?1 AND key = ?2",
+                        (ns_s, key_s),
+                    )
+                    .await
+                }
+            })
+            .await?;
             return Ok(());
         }
 
@@ -302,6 +324,7 @@ impl KvStore for TursoKvStore {
             state.remove_entry(&(ns.to_string(), key.to_string()));
         }
 
+        let _snap = self.snapshot_lock.read().await;
         let ns_s = ns.to_string();
         let key_s = key.to_string();
         let val_v = val.to_vec();
@@ -355,6 +378,7 @@ impl KvStore for TursoKvStore {
             }
         }
 
+        let _snap = self.snapshot_lock.read().await;
         let expires_at =
             ttl_secs.map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
         let ns_s = ns.to_string();
@@ -369,7 +393,7 @@ impl KvStore for TursoKvStore {
             async move {
                 let mut conn = db.connect()?;
                 let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Concurrent)
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .await?;
                 let mut rows = tx
                     .query(
@@ -434,6 +458,7 @@ impl KvStore for TursoKvStore {
             state.remove_entry(&(ns.to_string(), key.to_string()));
         }
 
+        let _snap = self.snapshot_lock.read().await;
         let ns_s = ns.to_string();
         let key_s = key.to_string();
         with_retry(|| {
@@ -526,6 +551,7 @@ impl KvStore for TursoKvStore {
             let mut state = self.ephemeral_kv.write().await;
             state.remove_entry(&(ns.to_string(), key.to_string()));
         }
+        let _snap = self.snapshot_lock.read().await;
         let ns_s = ns.to_string();
         let key_s = key.to_string();
         with_retry(|| {
@@ -551,6 +577,7 @@ impl KvStore for TursoKvStore {
             state.entries.retain(|(n, _), _| n != ns);
             state.recompute_bytes();
         }
+        let _snap = self.snapshot_lock.read().await;
         let ns_s = ns.to_string();
         with_retry(|| {
             let db = self.db.clone();
@@ -724,6 +751,7 @@ impl KvStore for TursoKvStore {
             state.recompute_bytes();
         }
 
+        let _snap = self.snapshot_lock.read().await;
         with_retry(|| {
             let db = self.db.clone();
             async move {
@@ -767,6 +795,7 @@ impl KvStore for TursoKvStore {
     }
 
     async fn snapshot_to(&self, dest_path: &Path) -> Result<()> {
+        let _snap = self.snapshot_lock.write().await;
         checkpoint_db(&self.db).await;
         copy_db_with_sidecars(&self.db_path, dest_path).await
     }

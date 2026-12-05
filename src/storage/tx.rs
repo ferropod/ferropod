@@ -143,9 +143,16 @@ where
     loop {
         match op().await {
             Ok(v) => return Ok(v),
-            Err(e) if is_retryable_turso_err(&e) && attempt < 8 => {
+            Err(e) if is_retryable_turso_err(&e) && attempt < 12 => {
                 attempt += 1;
-                let backoff_ms = (1u64 << attempt.min(4)).min(25);
+                let base = (1u64 << attempt.min(6)).min(80);
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(attempt as u64, |d| {
+                        d.subsec_nanos() as u64 ^ (attempt as u64)
+                    });
+                let jitter = seed % ((base / 2).max(1));
+                let backoff_ms = ((base / 2) + jitter).clamp(1, 80);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
             Err(e) => return Err(map_turso_err(e)),

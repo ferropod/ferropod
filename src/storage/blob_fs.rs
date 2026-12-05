@@ -186,6 +186,10 @@ impl ObjectStore for FsBlobStore {
                 .flush()
                 .await
                 .map_err(|e| FerroError::Internal(anyhow!("flush temp blob: {e}")))?;
+            tmp_file
+                .sync_data()
+                .await
+                .map_err(|e| FerroError::Internal(anyhow!("sync temp blob: {e}")))?;
             Ok(())
         }
         .await;

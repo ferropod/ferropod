@@ -34,9 +34,20 @@ impl Default for UserDbRuntimeOpts {
 
 static USER_DB_RUNTIME_OPTS: OnceLock<StdRwLock<HashMap<(PathBuf, String), UserDbRuntimeOpts>>> =
     OnceLock::new();
+static CANONICAL_DATA_DIRS: OnceLock<StdRwLock<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
 
 fn canonical_data_dir(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let cache = CANONICAL_DATA_DIRS.get_or_init(|| StdRwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(canon) = guard.get(path) {
+            return canon.clone();
+        }
+    }
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(path.to_path_buf(), canon.clone());
+    }
+    canon
 }
 
 pub(crate) fn set_cached_user_db_opts(data_dir: &Path, db_id: &str, opts: UserDbRuntimeOpts) {
@@ -179,6 +190,7 @@ CREATE TABLE IF NOT EXISTS blob_objects (
     PRIMARY KEY (bucket, key)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_sha ON blob_objects (sha256);
+CREATE INDEX IF NOT EXISTS idx_blob_path ON blob_objects (blob_path);
 
 CREATE TABLE IF NOT EXISTS blob_gc (
     blob_path TEXT PRIMARY KEY,
