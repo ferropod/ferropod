@@ -549,6 +549,79 @@ impl RegistryStore for TursoCoreStore {
         Ok(())
     }
 
+    async fn claim_cron_job(
+        &self,
+        id: &str,
+        expected_last_run_at: Option<i64>,
+        claimed_at: i64,
+    ) -> Result<bool> {
+        let id_s = id.to_string();
+        let affected = with_retry(|| {
+            let db = self.db.clone();
+            let id_s = id_s.clone();
+            async move {
+                let conn = db.connect()?;
+                conn.execute(
+                    "UPDATE cron_jobs SET last_run_at = ?1, updated_at = ?1
+                     WHERE id = ?2 AND enabled = 1 AND last_run_at IS ?3",
+                    vec![
+                        TursoValue::Integer(claimed_at),
+                        TursoValue::Text(id_s),
+                        expected_last_run_at
+                            .map(TursoValue::Integer)
+                            .unwrap_or(TursoValue::Null),
+                    ],
+                )
+                .await
+            }
+        })
+        .await?;
+        Ok(affected == 1)
+    }
+
+    async fn update_cron_run_status(
+        &self,
+        id: &str,
+        last_run_at: Option<i64>,
+        last_status: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let id_s = id.to_string();
+        let status_s = last_status.to_string();
+        with_retry(|| {
+            let db = self.db.clone();
+            let id_s = id_s.clone();
+            let status_s = status_s.clone();
+            async move {
+                let conn = db.connect()?;
+                if let Some(run_at) = last_run_at {
+                    conn.execute(
+                        "UPDATE cron_jobs SET last_run_at = ?1, last_status = ?2, updated_at = ?3 WHERE id = ?4",
+                        vec![
+                            TursoValue::Integer(run_at),
+                            TursoValue::Text(status_s),
+                            TursoValue::Integer(updated_at),
+                            TursoValue::Text(id_s),
+                        ],
+                    )
+                    .await
+                } else {
+                    conn.execute(
+                        "UPDATE cron_jobs SET last_status = ?1, updated_at = ?2 WHERE id = ?3",
+                        vec![
+                            TursoValue::Text(status_s),
+                            TursoValue::Integer(updated_at),
+                            TursoValue::Text(id_s),
+                        ],
+                    )
+                    .await
+                }
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     async fn delete_cron_job(&self, id: &str) -> Result<()> {
         let id_s = id.to_string();
         with_retry(|| {

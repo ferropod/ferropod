@@ -68,14 +68,12 @@ fn parse_cron_part(
     }
     if let Some((a, b)) = range_str.split_once('-') {
         let mut s = a.trim().parse::<u32>().ok()?;
-        let mut e = b.trim().parse::<u32>().ok()?;
-        if allow_seven_as_zero && s == 7 {
+        let e = b.trim().parse::<u32>().ok()?;
+        let eff_max = if allow_seven_as_zero { max.max(7) } else { max };
+        if allow_seven_as_zero && s == 7 && e < 7 {
             s = 0;
         }
-        if allow_seven_as_zero && e == 7 {
-            e = 0;
-        }
-        if s > e || s < min || e > max {
+        if s > e || s < min || e > eff_max {
             return None;
         }
         return Some((s, e, step));
@@ -149,7 +147,13 @@ fn match_cron_field(
         let Some((start, end, step)) = parse_cron_part(part, min, max, allow_seven_as_zero) else {
             return false;
         };
-        if norm_val >= start && norm_val <= end && (norm_val - start) % step == 0 {
+        let matches_norm = norm_val >= start && norm_val <= end && (norm_val - start) % step == 0;
+        let matches_sun_seven = allow_seven_as_zero
+            && norm_val == 0
+            && end >= 7
+            && 7 >= start
+            && (7 - start) % step == 0;
+        if matches_norm || matches_sun_seven {
             return true;
         }
     }
@@ -362,6 +366,19 @@ impl PlatformService {
             .unwrap_or("UTC")
             .to_string();
         parse_cron_timezone(&timezone)?;
+        let eff = self.effective_settings();
+        let timeout_ms = match opts.timeout_ms.filter(|t| *t >= 50) {
+            Some(t) => {
+                let clamped = t.clamp(50, 300_000);
+                if !caller.is_admin() && clamped > eff.wasm_epoch_timeout_ms {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise cron timeout_ms above platform limit".into(),
+                    ));
+                }
+                Some(clamped)
+            }
+            None => None,
+        };
         let job = CronJob {
             id: format!("cron_{}", &Uuid::new_v4().simple().to_string()[..12]),
             name: name.to_string(),
@@ -371,7 +388,7 @@ impl PlatformService {
             target: target.to_string(),
             enabled: opts.enabled.unwrap_or(true),
             timezone,
-            timeout_ms: opts.timeout_ms.filter(|t| *t >= 50),
+            timeout_ms,
             max_retries: opts.max_retries.unwrap_or(0).min(5),
             last_run_at: None,
             last_status: None,
@@ -456,7 +473,21 @@ impl PlatformService {
             }
         }
         if let Some(t) = opts.timeout_ms {
-            job.timeout_ms = if t == 0 { None } else { Some(t.max(50)) };
+            if t == 0 {
+                job.timeout_ms = None;
+            } else {
+                let clamped = t.clamp(50, 300_000);
+                let eff = self.effective_settings();
+                if !caller.is_admin()
+                    && clamped > eff.wasm_epoch_timeout_ms
+                    && job.timeout_ms != Some(clamped)
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise cron timeout_ms above platform limit".into(),
+                    ));
+                }
+                job.timeout_ms = Some(clamped);
+            }
         }
         if let Some(r) = opts.max_retries {
             job.max_retries = r.min(5);
@@ -566,10 +597,14 @@ impl PlatformService {
             );
         }
 
-        job.last_run_at = Some(now);
+        if !manual {
+            job.last_run_at = Some(now);
+        }
         job.last_status = Some(status.clone());
         job.updated_at = now;
-        self.registry.update_cron_job(&job).await?;
+        self.registry
+            .update_cron_run_status(&job.id, if manual { None } else { Some(now) }, &status, now)
+            .await?;
 
         self.logs.emit(LogEntry {
             id: None,
@@ -643,15 +678,14 @@ impl PlatformService {
             .await
     }
 
-    /// Evaluate all enabled cron jobs and execute any job that is due in the current schedule window.
-    pub async fn run_due_cron_jobs_once(&self) -> Result<usize> {
+    async fn claim_due_cron_jobs(&self) -> Result<Vec<(CronJob, CronInFlightGuard)>> {
         let jobs = self.registry.list_cron_jobs().await?;
         let now_ms = Utc::now().timestamp_millis();
         let now_secs = now_ms / 1000;
         let current_min = now_secs / 60;
         let mut due_jobs = Vec::new();
 
-        for job in jobs {
+        for mut job in jobs {
             if !job.enabled {
                 continue;
             }
@@ -682,10 +716,23 @@ impl PlatformService {
                         set: self.limits.in_flight_crons.clone(),
                         job_id: job.id.clone(),
                     };
-                    due_jobs.push((job, guard));
+                    if self
+                        .registry
+                        .claim_cron_job(&job.id, job.last_run_at, now_ms)
+                        .await?
+                    {
+                        job.last_run_at = Some(now_ms);
+                        due_jobs.push((job, guard));
+                    }
                 }
             }
         }
+        Ok(due_jobs)
+    }
+
+    /// Evaluate all enabled cron jobs and execute any job that is due in the current schedule window.
+    pub async fn run_due_cron_jobs_once(&self) -> Result<usize> {
+        let due_jobs = self.claim_due_cron_jobs().await?;
 
         let executed = AtomicUsize::new(0);
         let first_err: std::sync::Mutex<Option<FerroError>> = std::sync::Mutex::new(None);
@@ -715,5 +762,23 @@ impl PlatformService {
             return Err(err);
         }
         Ok(executed.load(Ordering::Relaxed))
+    }
+
+    /// Non-blocking cron tick for background scheduler loops: claims due jobs and spawns each
+    /// execution onto Tokio so slow targets never stall the maintenance/scheduler loop.
+    pub async fn spawn_due_cron_jobs_tick(&self) -> Result<usize> {
+        let due_jobs = self.claim_due_cron_jobs().await?;
+        let count = due_jobs.len();
+        for (job, guard) in due_jobs {
+            let svc = self.clone();
+            let cron_name = job.name.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(e) = svc.execute_cron_job_internal(job, "scheduler", false).await {
+                    tracing::warn!(cron = %cron_name, error = %e, "background cron execution error");
+                }
+            });
+        }
+        Ok(count)
     }
 }

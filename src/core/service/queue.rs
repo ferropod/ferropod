@@ -86,6 +86,10 @@ impl PlatformService {
     pub async fn queue_delete(&self, caller: &Caller, queue: &str) -> Result<()> {
         let cfg = self.require_queue_write(caller, queue).await?;
         self.queue.delete_queue(queue).await?;
+        self.limits.queue_concurrency.remove(queue);
+        if let Ok(mut buckets) = self.limits.queue_rate_buckets.lock() {
+            buckets.remove(queue);
+        }
         self.audit(
             cfg.project_id.as_deref(),
             &caller.actor,
@@ -274,11 +278,132 @@ impl PlatformService {
         Ok(purged)
     }
 
-    /// Poll all queues with a configured `consumer_project_id`, dispatch claimed batches to
-    /// the Wasmtime runtime concurrently (bounded per queue), and apply `Ack` / `Retry` / `Dead` outcomes.
-    pub async fn run_queue_dispatch_once(&self) -> Result<usize> {
+    fn take_queue_rate_budget(
+        &self,
+        queue: &str,
+        rate_limit_per_sec: Option<i64>,
+        desired: usize,
+    ) -> usize {
+        let Some(rate) = rate_limit_per_sec.filter(|r| *r > 0) else {
+            return desired;
+        };
+        let mut buckets = self
+            .limits
+            .queue_rate_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let rate_f = (rate as f64).max(1.0);
+        let (last, tokens) = buckets.entry(queue.to_string()).or_insert((now, rate_f));
+        let elapsed = now.saturating_duration_since(*last).as_secs_f64();
+        *last = now;
+        *tokens = (*tokens + elapsed * rate_f).min(rate_f);
+        let allowed = (*tokens).floor().min(desired as f64) as usize;
+        if allowed > 0 {
+            *tokens -= allowed as f64;
+        }
+        allowed
+    }
+
+    async fn execute_claimed_queue_batch(
+        svc: PlatformService,
+        q_permit: tokio::sync::OwnedSemaphorePermit,
+        cfg: QueueConfig,
+        proj: crate::core::model::Project,
+        dep: crate::core::model::Deployment,
+        batch: Vec<Job>,
+    ) -> Result<usize> {
+        let _q_permit = q_permit;
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let base_backoff = cfg.retry_backoff_secs.max(1) as u64;
+        let request_id = format!("queue_{}", Uuid::new_v4().simple());
+        let ctx =
+            RequestCtx::new(proj.id.clone(), request_id.clone(), dep).with_project_limits(&proj);
+        match svc.runtime.handle_queue(ctx, batch.clone()).await {
+            Ok(outcomes) => {
+                let mut ack_ids = Vec::new();
+                let mut first_err: Option<FerroError> = None;
+                for (idx, job) in batch.iter().enumerate() {
+                    let outcome_res: Result<()> = match outcomes.get(idx) {
+                        Some(JobOutcome::Ack) => {
+                            ack_ids.push((job.id, job.attempts));
+                            Ok(())
+                        }
+                        Some(JobOutcome::Retry { delay_secs, error }) => svc
+                            .queue
+                            .nack_fenced(job.id, job.attempts, (*delay_secs).max(1), error)
+                            .await
+                            .map(|_| ()),
+                        Some(JobOutcome::Dead { error }) => {
+                            svc.queue
+                                .mark_dead_fenced(job.id, job.attempts, error)
+                                .await
+                        }
+                        None => svc
+                            .queue
+                            .nack_fenced(
+                                job.id,
+                                job.attempts,
+                                base_backoff,
+                                "worker returned fewer outcomes than jobs",
+                            )
+                            .await
+                            .map(|_| ()),
+                    };
+                    if let Err(e) = outcome_res {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                if !ack_ids.is_empty() {
+                    svc.queue.ack_batch_fenced(&ack_ids).await?;
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(batch.len())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                svc.logs.emit(LogEntry {
+                    id: None,
+                    ts: Utc::now().timestamp_millis(),
+                    project_id: Some(proj.id.clone()),
+                    request_id: Some(request_id),
+                    source: "queue".into(),
+                    level: "error".into(),
+                    message: format!("Queue '{}' consumer failed: {msg}", cfg.name),
+                    meta_json: None,
+                });
+                for job in &batch {
+                    let exp = job.attempts.clamp(1, 6) as u32;
+                    let delay = (1u64 << exp).min(300);
+                    let _ = svc
+                        .queue
+                        .nack_fenced(job.id, job.attempts, delay, &msg)
+                        .await;
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    async fn collect_claimed_queue_batches(
+        &self,
+    ) -> Result<
+        Vec<(
+            tokio::sync::OwnedSemaphorePermit,
+            QueueConfig,
+            crate::core::model::Project,
+            crate::core::model::Deployment,
+            Vec<Job>,
+        )>,
+    > {
         let queues = self.queue.list_queues().await?;
-        let mut tasks = Vec::new();
+        let mut claimed_batches = Vec::new();
 
         for cfg in queues {
             let Some(consumer_pid) = cfg.consumer_project_id.as_deref() else {
@@ -301,77 +426,44 @@ impl PlatformService {
                 .limits
                 .queue_concurrency
                 .get_or_init(&cfg.name, max_conc);
-            let Ok(q_permit) = q_sem.try_acquire_owned() else {
-                continue;
-            };
+            let batch_cap = cfg.batch_size.clamp(1, 100) as usize;
+            let lease_secs = cfg.lease_secs.max(5);
 
-            let svc = self.clone();
-            tasks.push(async move {
-                let _q_permit = q_permit;
-                let mut limit = cfg.batch_size.clamp(1, 100) as usize;
-                if let Some(rate) = cfg.rate_limit_per_sec.filter(|r| *r > 0) {
-                    limit = limit.min(rate as usize).max(1);
+            for _ in 0..max_conc {
+                let Ok(q_permit) = q_sem.try_acquire_owned() else {
+                    break;
+                };
+                let limit =
+                    self.take_queue_rate_budget(&cfg.name, cfg.rate_limit_per_sec, batch_cap);
+                if limit == 0 {
+                    drop(q_permit);
+                    break;
                 }
-                let lease_secs = cfg.lease_secs.max(5);
-                let base_backoff = cfg.retry_backoff_secs.max(1) as u64;
-                let batch = svc.queue.claim_batch(&cfg.name, limit, lease_secs).await?;
+                let batch = self.queue.claim_batch(&cfg.name, limit, lease_secs).await?;
                 if batch.is_empty() {
-                    return Ok::<usize, FerroError>(0);
+                    drop(q_permit);
+                    break;
                 }
-
-                let request_id = format!("queue_{}", Uuid::new_v4().simple());
-                let ctx = RequestCtx::new(proj.id.clone(), request_id.clone(), dep)
-                    .with_project_limits(&proj);
-                match svc.runtime.handle_queue(ctx, batch.clone()).await {
-                    Ok(outcomes) => {
-                        let mut ack_ids = Vec::new();
-                        for (idx, job) in batch.iter().enumerate() {
-                            match outcomes.get(idx) {
-                                Some(JobOutcome::Ack) => ack_ids.push(job.id),
-                                Some(JobOutcome::Retry { delay_secs, error }) => {
-                                    svc.queue.nack(job.id, (*delay_secs).max(1), error).await?;
-                                }
-                                Some(JobOutcome::Dead { error }) => {
-                                    svc.queue.mark_dead(job.id, error).await?;
-                                }
-                                None => {
-                                    svc.queue
-                                        .nack(
-                                            job.id,
-                                            base_backoff,
-                                            "worker returned fewer outcomes than jobs",
-                                        )
-                                        .await?;
-                                }
-                            }
-                        }
-                        if !ack_ids.is_empty() {
-                            svc.queue.ack_batch(&ack_ids).await?;
-                        }
-                        Ok(batch.len())
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        svc.logs.emit(LogEntry {
-                            id: None,
-                            ts: Utc::now().timestamp_millis(),
-                            project_id: Some(proj.id.clone()),
-                            request_id: Some(request_id),
-                            source: "queue".into(),
-                            level: "error".into(),
-                            message: format!("Queue '{}' consumer failed: {msg}", cfg.name),
-                            meta_json: None,
-                        });
-                        for job in &batch {
-                            let exp = job.attempts.clamp(1, 6) as u32;
-                            let delay = (1u64 << exp).min(300);
-                            let _ = svc.queue.nack(job.id, delay, &msg).await;
-                        }
-                        Ok(0)
-                    }
+                let full_batch = batch.len() >= limit;
+                claimed_batches.push((q_permit, cfg.clone(), proj.clone(), dep.clone(), batch));
+                if !full_batch {
+                    break;
                 }
-            });
+            }
         }
+        Ok(claimed_batches)
+    }
+
+    /// Poll all queues with a configured `consumer_project_id`, dispatch claimed batches to
+    /// the Wasmtime runtime concurrently (bounded per queue), and apply `Ack` / `Retry` / `Dead` outcomes.
+    pub async fn run_queue_dispatch_once(&self) -> Result<usize> {
+        let claimed = self.collect_claimed_queue_batches().await?;
+        let tasks = claimed
+            .into_iter()
+            .map(|(q_permit, cfg, proj, dep, batch)| {
+                let svc = self.clone();
+                Self::execute_claimed_queue_batch(svc, q_permit, cfg, proj, dep, batch)
+            });
 
         let results = join_all(tasks).await;
         let mut dispatched = 0usize;
@@ -379,5 +471,25 @@ impl PlatformService {
             dispatched += res?;
         }
         Ok(dispatched)
+    }
+
+    /// Non-blocking queue dispatch tick for background loops: claims ready batches and spawns
+    /// each batch onto its own Tokio task without stalling the maintenance loop on slow workers.
+    pub async fn spawn_queue_dispatch_tick(&self) -> Result<usize> {
+        let claimed = self.collect_claimed_queue_batches().await?;
+        let mut jobs_spawned = 0usize;
+        for (q_permit, cfg, proj, dep, batch) in claimed {
+            jobs_spawned += batch.len();
+            let svc = self.clone();
+            let q_name = cfg.name.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    Self::execute_claimed_queue_batch(svc, q_permit, cfg, proj, dep, batch).await
+                {
+                    tracing::warn!(queue = %q_name, error = %e, "background queue batch dispatch error");
+                }
+            });
+        }
+        Ok(jobs_spawned)
     }
 }

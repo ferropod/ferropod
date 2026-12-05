@@ -155,6 +155,42 @@ pub trait RegistryStore: Send + Sync {
     async fn get_cron_job(&self, id: &str) -> Result<Option<CronJob>>;
     async fn list_cron_jobs(&self) -> Result<Vec<CronJob>>;
     async fn update_cron_job(&self, job: &CronJob) -> Result<()>;
+    async fn claim_cron_job(
+        &self,
+        id: &str,
+        expected_last_run_at: Option<i64>,
+        claimed_at: i64,
+    ) -> Result<bool> {
+        let mut job = self
+            .get_cron_job(id)
+            .await?
+            .ok_or_else(|| crate::core::model::FerroError::NotFound(format!("cron job {id}")))?;
+        if job.last_run_at != expected_last_run_at {
+            return Ok(false);
+        }
+        job.last_run_at = Some(claimed_at);
+        job.updated_at = claimed_at;
+        self.update_cron_job(&job).await?;
+        Ok(true)
+    }
+    async fn update_cron_run_status(
+        &self,
+        id: &str,
+        last_run_at: Option<i64>,
+        last_status: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let mut job = self
+            .get_cron_job(id)
+            .await?
+            .ok_or_else(|| crate::core::model::FerroError::NotFound(format!("cron job {id}")))?;
+        if let Some(ts) = last_run_at {
+            job.last_run_at = Some(ts);
+        }
+        job.last_status = Some(last_status.to_string());
+        job.updated_at = updated_at;
+        self.update_cron_job(&job).await
+    }
     async fn delete_cron_job(&self, id: &str) -> Result<()>;
 
     async fn create_db_fts_index(&self, meta: DbFtsIndexMeta) -> Result<DbFtsIndexMeta>;
@@ -352,13 +388,34 @@ pub trait QueueStore: Send + Sync {
     async fn enqueue(&self, queue: &str, payload: Bytes, opts: EnqueueOpts) -> Result<i64>;
     async fn claim_batch(&self, queue: &str, limit: usize, lease_secs: i64) -> Result<Vec<Job>>;
     async fn ack_batch(&self, job_ids: &[i64]) -> Result<()>;
+    async fn ack_batch_fenced(&self, job_ids: &[(i64, i32)]) -> Result<()> {
+        let ids: Vec<i64> = job_ids.iter().map(|(id, _)| *id).collect();
+        self.ack_batch(&ids).await
+    }
     async fn nack(
         &self,
         job_id: i64,
         retry_after_secs: u64,
         err: &str,
     ) -> Result<Option<JobStatus>>;
+    async fn nack_fenced(
+        &self,
+        job_id: i64,
+        expected_attempts: i32,
+        retry_after_secs: u64,
+        err: &str,
+    ) -> Result<Option<JobStatus>> {
+        let _ = expected_attempts;
+        self.nack(job_id, retry_after_secs, err).await
+    }
     async fn mark_dead(&self, job_id: i64, err: &str) -> Result<()>;
+    async fn mark_dead_fenced(&self, job_id: i64, expected_attempts: i32, err: &str) -> Result<()> {
+        let _ = expected_attempts;
+        self.mark_dead(job_id, err).await
+    }
+    async fn notified(&self) {
+        std::future::pending::<()>().await;
+    }
     async fn reap_expired(&self) -> Result<u64>;
     async fn inspect(&self, queue: &str, status: JobStatus, limit: usize) -> Result<Vec<Job>>;
     async fn dlq_replay(&self, queue: &str, job_ids: Option<&[i64]>) -> Result<u64>;

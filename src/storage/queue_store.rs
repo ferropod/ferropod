@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, RwLock};
 use turso::{transaction::TransactionBehavior, Database, Value as TursoValue};
 
 use crate::core::model::{
@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_poll
     ON jobs (queue, status, run_at, priority DESC, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_poll_prio
+    ON jobs (queue, status, priority DESC, run_at, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease
     ON jobs (status, lease_until);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedup
@@ -91,7 +93,7 @@ const MAX_JOB_DELAY_SECS: u64 = 365 * 86_400;
 const DEFAULT_EPHEMERAL_MAX_PENDING_JOBS: i64 = 10_000;
 const DEFAULT_PERSISTENT_MAX_PENDING_JOBS: i64 = 100_000;
 const MAX_EPHEMERAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
-const MEM_JOB_ID_START: i64 = 1_000_000_000;
+const MEM_JOB_ID_START: i64 = 1_000_000_000_000;
 
 fn estimate_mem_job_bytes(job: &Job) -> usize {
     128usize
@@ -103,8 +105,10 @@ fn estimate_mem_job_bytes(job: &Job) -> usize {
 
 #[derive(Default)]
 struct MemQueueState {
-    /// queue_name -> (ephemeral, max_pending_jobs, default_max_attempts)
-    configs: HashMap<String, (bool, Option<i64>, i32)>,
+    /// queue_name -> (ephemeral, max_pending_jobs, default_max_attempts, dlq_retention_secs)
+    configs: HashMap<String, (bool, Option<i64>, i32, Option<i64>)>,
+    /// Persistent queue_name -> pending + running count (updated on mutations & open)
+    pending_running_count: HashMap<String, i64>,
     next_id: i64,
     jobs: BTreeMap<i64, Job>,
     total_bytes: usize,
@@ -118,6 +122,18 @@ impl MemQueueState {
             .map(estimate_mem_job_bytes)
             .fold(0usize, usize::saturating_add);
     }
+
+    fn adjust_persistent_count(&mut self, queue: &str, delta: i64) {
+        let entry = self
+            .pending_running_count
+            .entry(queue.to_string())
+            .or_insert(0);
+        if delta >= 0 {
+            *entry = entry.saturating_add(delta);
+        } else {
+            *entry = entry.saturating_sub(delta.unsigned_abs() as i64).max(0);
+        }
+    }
 }
 
 struct IngestItem {
@@ -126,7 +142,13 @@ struct IngestItem {
     opts: EnqueueOpts,
     default_max_attempts: i32,
     created_ms: i64,
+    reserved: bool,
     reply: oneshot::Sender<Result<i64>>,
+}
+
+enum IngestCmd {
+    Enqueue(IngestItem),
+    Flush(oneshot::Sender<()>),
 }
 
 /// Turso MVCC queue reservoir (`queue.db`) with bounded micro-batch ingestion, in-memory ephemeral queues, and backpressure.
@@ -134,8 +156,9 @@ struct IngestItem {
 pub struct TursoQueueStore {
     db: Database,
     db_path: PathBuf,
-    ingest_tx: mpsc::Sender<IngestItem>,
+    ingest_tx: mpsc::Sender<IngestCmd>,
     mem: Arc<StdMutex<MemQueueState>>,
+    snapshot_lock: Arc<RwLock<()>>,
     pub notify: Arc<Notify>,
 }
 
@@ -160,6 +183,7 @@ impl TursoQueueStore {
 
         let mut mem_state = MemQueueState {
             configs: HashMap::new(),
+            pending_running_count: HashMap::new(),
             next_id: MEM_JOB_ID_START,
             jobs: BTreeMap::new(),
             total_bytes: 0,
@@ -173,85 +197,465 @@ impl TursoQueueStore {
                             cfg.ephemeral,
                             cfg.max_pending_jobs,
                             cfg.max_attempts.max(1) as i32,
+                            cfg.dlq_retention_secs.filter(|v| *v > 0),
                         ),
                     );
                 }
             }
         }
+        if let Ok(mut rows) = conn
+            .query(
+                "SELECT queue, COUNT(*) FROM jobs WHERE status IN ('pending', 'running') GROUP BY queue",
+                (),
+            )
+            .await
+        {
+            while let Ok(Some(row)) = rows.next().await {
+                if let (Ok(q), Ok(cnt)) = (row.get::<String>(0), row.get::<i64>(1)) {
+                    mem_state.pending_running_count.insert(q, cnt);
+                }
+            }
+        }
 
-        let (ingest_tx, ingest_rx) = mpsc::channel::<IngestItem>(4_096);
+        let (ingest_tx, ingest_rx) = mpsc::channel::<IngestCmd>(4_096);
+        let mem = Arc::new(StdMutex::new(mem_state));
+        let snapshot_lock = Arc::new(RwLock::new(()));
         let notify = Arc::new(Notify::new());
-        tokio::spawn(run_batch_ingestor(db.clone(), ingest_rx, notify.clone()));
+        tokio::spawn(run_batch_ingestor(
+            db.clone(),
+            ingest_rx,
+            mem.clone(),
+            snapshot_lock.clone(),
+            notify.clone(),
+        ));
 
         Ok(Self {
             db,
             db_path: path.to_path_buf(),
             ingest_tx,
-            mem: Arc::new(StdMutex::new(mem_state)),
+            mem,
+            snapshot_lock,
             notify,
         })
     }
 
-    pub async fn checkpoint(&self) {
-        checkpoint_db(&self.db).await;
+    async fn flush_ingest(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.ingest_tx.send(IngestCmd::Flush(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
     }
 
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
+    pub async fn checkpoint(&self) {
+        self.flush_ingest().await;
+        checkpoint_db(&self.db).await;
     }
 
     fn is_ephemeral_queue(&self, queue: &str) -> bool {
         self.mem
             .lock()
             .ok()
-            .and_then(|g| g.configs.get(queue).map(|(eph, _, _)| *eph))
+            .and_then(|g| g.configs.get(queue).map(|(eph, _, _, _)| *eph))
             .unwrap_or(false)
+    }
+
+    async fn ack_batch_inner(&self, job_ids: &[(i64, Option<i32>)]) -> Result<()> {
+        if job_ids.is_empty() {
+            return Ok(());
+        }
+        let mut db_ids = Vec::new();
+        if let Ok(mut guard) = self.mem.lock() {
+            for &(id, expected_attempts) in job_ids {
+                if let Some(job) = guard.jobs.get(&id) {
+                    if job.status == JobStatus::Running
+                        && expected_attempts.is_none_or(|exp| job.attempts == exp)
+                    {
+                        let removed = guard.jobs.remove(&id).unwrap();
+                        guard.total_bytes = guard
+                            .total_bytes
+                            .saturating_sub(estimate_mem_job_bytes(&removed));
+                    }
+                } else if id < MEM_JOB_ID_START {
+                    db_ids.push((id, expected_attempts));
+                }
+            }
+        } else {
+            db_ids.extend_from_slice(job_ids);
+        }
+        if db_ids.is_empty() {
+            return Ok(());
+        }
+        let _snap = self.snapshot_lock.read().await;
+        let decremented = with_retry(|| {
+            let db = self.db.clone();
+            let ids = db_ids.clone();
+            async move {
+                let mut conn = db.connect()?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Concurrent)
+                    .await?;
+                let mut removed_queues: Vec<String> = Vec::new();
+                for (id, expected_attempts) in ids {
+                    let mut rows = tx
+                        .query(
+                            "SELECT queue, status, attempts FROM jobs WHERE id = ?1",
+                            [id],
+                        )
+                        .await?;
+                    let Some(row) = rows.next().await? else {
+                        continue;
+                    };
+                    let queue: String = row.get(0)?;
+                    let status: String = row.get(1)?;
+                    let attempts: i64 = row.get(2)?;
+                    drop(rows);
+                    if status != "running"
+                        || expected_attempts.is_some_and(|exp| attempts != exp as i64)
+                    {
+                        continue;
+                    }
+                    let affected = match expected_attempts {
+                        Some(exp) => {
+                            tx.execute(
+                                "DELETE FROM jobs WHERE id = ?1 AND status = 'running' AND attempts = ?2",
+                                (id, exp as i64),
+                            )
+                            .await?
+                        }
+                        None => {
+                            tx.execute(
+                                "DELETE FROM jobs WHERE id = ?1 AND status = 'running'",
+                                [id],
+                            )
+                            .await?
+                        }
+                    };
+                    if affected > 0 {
+                        removed_queues.push(queue);
+                    }
+                }
+                tx.commit().await?;
+                Ok(removed_queues)
+            }
+        })
+        .await?;
+        if !decremented.is_empty() {
+            if let Ok(mut guard) = self.mem.lock() {
+                for q in decremented {
+                    guard.adjust_persistent_count(&q, -1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn nack_inner(
+        &self,
+        job_id: i64,
+        expected_attempts: Option<i32>,
+        retry_after_secs: u64,
+        err: &str,
+    ) -> Result<Option<JobStatus>> {
+        let now_ms = Utc::now().timestamp_millis();
+        let bounded_secs = retry_after_secs.min(MAX_JOB_DELAY_SECS) as i64;
+        let next_run_at = now_ms.saturating_add(bounded_secs * 1_000);
+        let bounded_err: String = err.chars().take(4096).collect();
+        if let Ok(mut guard) = self.mem.lock() {
+            if let Some(job) = guard.jobs.get_mut(&job_id) {
+                if job.status != JobStatus::Running
+                    || expected_attempts.is_some_and(|exp| job.attempts != exp)
+                {
+                    return Ok(None);
+                }
+                let prev_err_len = job.last_error.as_ref().map_or(0, String::len);
+                let new_err_len = bounded_err.len();
+                job.lease_until = 0;
+                job.last_error = Some(bounded_err);
+                let next_st = if job.attempts >= job.max_attempts {
+                    job.status = JobStatus::Dead;
+                    JobStatus::Dead
+                } else {
+                    job.status = JobStatus::Pending;
+                    job.run_at = next_run_at;
+                    JobStatus::Pending
+                };
+                guard.total_bytes = guard
+                    .total_bytes
+                    .saturating_sub(prev_err_len)
+                    .saturating_add(new_err_len);
+                return Ok(Some(next_st));
+            }
+            if job_id >= MEM_JOB_ID_START {
+                return Ok(None);
+            }
+        }
+        let _snap = self.snapshot_lock.read().await;
+        let (res, dead_queue) = with_retry(|| {
+            let db = self.db.clone();
+            let err_s = bounded_err.clone();
+            async move {
+                let mut conn = db.connect()?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Concurrent)
+                    .await?;
+                let mut rows = tx
+                    .query(
+                        "SELECT queue, status, attempts, max_attempts FROM jobs WHERE id = ?1",
+                        [job_id],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    tx.commit().await?;
+                    return Ok((None, None));
+                };
+                let queue: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let attempts: i64 = row.get(2)?;
+                let max_attempts: i64 = row.get(3)?;
+                drop(rows);
+                if status != "running"
+                    || expected_attempts.is_some_and(|exp| attempts != exp as i64)
+                {
+                    tx.commit().await?;
+                    return Ok((None, None));
+                }
+
+                let (next_status, dead_q) = if attempts >= max_attempts {
+                    let affected = match expected_attempts {
+                        Some(exp) => {
+                            tx.execute(
+                                "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = ?1 WHERE id = ?2 AND status = 'running' AND attempts = ?3",
+                                (err_s, job_id, exp as i64),
+                            )
+                            .await?
+                        }
+                        None => {
+                            tx.execute(
+                                "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = ?1 WHERE id = ?2 AND status = 'running'",
+                                (err_s, job_id),
+                            )
+                            .await?
+                        }
+                    };
+                    if affected == 0 {
+                        tx.commit().await?;
+                        return Ok((None, None));
+                    }
+                    (Some(JobStatus::Dead), Some(queue))
+                } else {
+                    let affected = match expected_attempts {
+                        Some(exp) => {
+                            tx.execute(
+                                "UPDATE jobs SET status = 'pending', run_at = ?1, lease_until = 0, last_error = ?2 WHERE id = ?3 AND status = 'running' AND attempts = ?4",
+                                (next_run_at, err_s, job_id, exp as i64),
+                            )
+                            .await?
+                        }
+                        None => {
+                            tx.execute(
+                                "UPDATE jobs SET status = 'pending', run_at = ?1, lease_until = 0, last_error = ?2 WHERE id = ?3 AND status = 'running'",
+                                (next_run_at, err_s, job_id),
+                            )
+                            .await?
+                        }
+                    };
+                    if affected == 0 {
+                        tx.commit().await?;
+                        return Ok((None, None));
+                    }
+                    (Some(JobStatus::Pending), None)
+                };
+                tx.commit().await?;
+                Ok((next_status, dead_q))
+            }
+        })
+        .await?;
+        if let Some(q) = dead_queue {
+            if let Ok(mut guard) = self.mem.lock() {
+                guard.adjust_persistent_count(&q, -1);
+            }
+        }
+        Ok(res)
+    }
+
+    async fn mark_dead_inner(
+        &self,
+        job_id: i64,
+        expected_attempts: Option<i32>,
+        err: &str,
+    ) -> Result<()> {
+        let bounded_err: String = err.chars().take(4096).collect();
+        if let Ok(mut guard) = self.mem.lock() {
+            if let Some(job) = guard.jobs.get_mut(&job_id) {
+                if job.status != JobStatus::Running
+                    || expected_attempts.is_some_and(|exp| job.attempts != exp)
+                {
+                    return Ok(());
+                }
+                let prev_err_len = job.last_error.as_ref().map_or(0, String::len);
+                let new_err_len = bounded_err.len();
+                job.status = JobStatus::Dead;
+                job.lease_until = 0;
+                job.last_error = Some(bounded_err);
+                guard.total_bytes = guard
+                    .total_bytes
+                    .saturating_sub(prev_err_len)
+                    .saturating_add(new_err_len);
+                return Ok(());
+            }
+            if job_id >= MEM_JOB_ID_START {
+                return Ok(());
+            }
+        }
+        let _snap = self.snapshot_lock.read().await;
+        let dead_queue = with_retry(|| {
+            let db = self.db.clone();
+            let err_s = bounded_err.clone();
+            async move {
+                let mut conn = db.connect()?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Concurrent)
+                    .await?;
+                let mut rows = tx
+                    .query(
+                        "SELECT queue, status, attempts FROM jobs WHERE id = ?1",
+                        [job_id],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    tx.commit().await?;
+                    return Ok(None);
+                };
+                let queue: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let attempts: i64 = row.get(2)?;
+                drop(rows);
+                if status != "running"
+                    || expected_attempts.is_some_and(|exp| attempts != exp as i64)
+                {
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+                let affected = match expected_attempts {
+                    Some(exp) => {
+                        tx.execute(
+                            "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = ?1 WHERE id = ?2 AND status = 'running' AND attempts = ?3",
+                            (err_s, job_id, exp as i64),
+                        )
+                        .await?
+                    }
+                    None => {
+                        tx.execute(
+                            "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = ?1 WHERE id = ?2 AND status = 'running'",
+                            (err_s, job_id),
+                        )
+                        .await?
+                    }
+                };
+                tx.commit().await?;
+                Ok(if affected > 0 { Some(queue) } else { None })
+            }
+        })
+        .await?;
+        if let Some(q) = dead_queue {
+            if let Ok(mut guard) = self.mem.lock() {
+                guard.adjust_persistent_count(&q, -1);
+            }
+        }
+        Ok(())
     }
 }
 
-async fn run_batch_ingestor(db: Database, mut rx: mpsc::Receiver<IngestItem>, notify: Arc<Notify>) {
+async fn run_batch_ingestor(
+    db: Database,
+    mut rx: mpsc::Receiver<IngestCmd>,
+    mem: Arc<StdMutex<MemQueueState>>,
+    snapshot_lock: Arc<RwLock<()>>,
+    notify: Arc<Notify>,
+) {
     const MAX_BATCH: usize = 200;
     const MAX_WAIT: Duration = Duration::from_millis(10);
 
     let mut batch: Vec<IngestItem> = Vec::with_capacity(MAX_BATCH);
+    let mut flushes: Vec<oneshot::Sender<()>> = Vec::new();
     while let Some(first) = rx.recv().await {
-        batch.push(first);
+        match first {
+            IngestCmd::Enqueue(item) => batch.push(item),
+            IngestCmd::Flush(tx) => {
+                let _ = tx.send(());
+                continue;
+            }
+        }
         let deadline = tokio::time::Instant::now() + MAX_WAIT;
 
         while batch.len() < MAX_BATCH {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(item)) => batch.push(item),
+                Ok(Some(IngestCmd::Enqueue(item))) => batch.push(item),
+                Ok(Some(IngestCmd::Flush(tx))) => {
+                    flushes.push(tx);
+                    break;
+                }
                 Ok(None) | Err(_) => break,
             }
         }
 
-        let results = insert_batch_with_retry(&db, &batch).await;
+        let results = {
+            let _snap = snapshot_lock.read().await;
+            insert_batch_with_retry(&db, &batch).await
+        };
         let mut any_ok = false;
+        let mut release_queues: Vec<String> = Vec::new();
         match results {
             Ok(ids) => {
                 for (item, id_res) in batch.drain(..).zip(ids) {
-                    if id_res.is_ok() {
-                        any_ok = true;
+                    match &id_res {
+                        Ok((_, inserted_new)) => {
+                            any_ok = true;
+                            if item.reserved && !*inserted_new {
+                                release_queues.push(item.queue.clone());
+                            }
+                        }
+                        Err(_) => {
+                            if item.reserved {
+                                release_queues.push(item.queue.clone());
+                            }
+                        }
                     }
-                    let _ = item.reply.send(id_res);
+                    let _ = item.reply.send(id_res.map(|(id, _)| id));
                 }
             }
             Err(err) => {
                 let msg = err.to_string();
                 for item in batch.drain(..) {
+                    if item.reserved {
+                        release_queues.push(item.queue.clone());
+                    }
                     let _ = item
                         .reply
                         .send(Err(FerroError::Internal(anyhow::anyhow!(msg.clone()))));
                 }
             }
         }
+        if !release_queues.is_empty() {
+            if let Ok(mut guard) = mem.lock() {
+                for q in release_queues {
+                    guard.adjust_persistent_count(&q, -1);
+                }
+            }
+        }
         if any_ok {
             notify.notify_waiters();
+        }
+        for tx in flushes.drain(..) {
+            let _ = tx.send(());
         }
     }
 }
 
-async fn insert_batch_with_retry(db: &Database, batch: &[IngestItem]) -> Result<Vec<Result<i64>>> {
+async fn insert_batch_with_retry(
+    db: &Database,
+    batch: &[IngestItem],
+) -> Result<Vec<Result<(i64, bool)>>> {
     with_retry(|| {
         let db = db.clone();
         async move {
@@ -290,7 +694,7 @@ async fn insert_batch_with_retry(db: &Database, batch: &[IngestItem]) -> Result<
 
                 match res {
                     Ok(_) => {
-                        out.push(Ok(tx.last_insert_rowid()));
+                        out.push(Ok((tx.last_insert_rowid(), true)));
                     }
                     Err(turso::Error::Constraint(_)) if dedup.is_some() => {
                         let dk = dedup.unwrap();
@@ -302,7 +706,7 @@ async fn insert_batch_with_retry(db: &Database, batch: &[IngestItem]) -> Result<
                             .await?;
                         if let Some(row) = existing.next().await? {
                             let existing_id: i64 = row.get(0)?;
-                            out.push(Ok(existing_id));
+                            out.push(Ok((existing_id, false)));
                         } else {
                             out.push(Err(FerroError::Conflict("duplicate dedup_key".into())));
                         }
@@ -325,102 +729,124 @@ impl QueueStore for TursoQueueStore {
         let eph = cfg.ephemeral;
         let max_pend = cfg.max_pending_jobs.filter(|v| *v > 0);
         let def_att = cfg.max_attempts.max(1) as i32;
-        with_retry(|| {
-            let db = self.db.clone();
-            let cfg = cfg.clone();
-            async move {
-                let conn = db.connect()?;
-                conn.execute(
-                    "INSERT INTO queues (name, project_id, consumer_project_id, max_concurrency, rate_limit_per_sec, batch_size, lease_secs, max_attempts, created_at, resource_group, description, retry_backoff_secs, dlq_retention_secs, ephemeral, max_pending_jobs)
+        let dlq_ret = cfg.dlq_retention_secs.filter(|v| *v > 0);
+        {
+            let _snap = self.snapshot_lock.read().await;
+            with_retry(|| {
+                let db = self.db.clone();
+                let cfg = cfg.clone();
+                async move {
+                    let conn = db.connect()?;
+                    conn.execute(
+                        "INSERT INTO queues (name, project_id, consumer_project_id, max_concurrency, rate_limit_per_sec, batch_size, lease_secs, max_attempts, created_at, resource_group, description, retry_backoff_secs, dlq_retention_secs, ephemeral, max_pending_jobs)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
 ",
-                    vec![
-                        TursoValue::Text(cfg.name),
-                        cfg.project_id.map(TursoValue::Text).unwrap_or(TursoValue::Null),
-                        cfg.consumer_project_id.map(TursoValue::Text).unwrap_or(TursoValue::Null),
-                        TursoValue::Integer(cfg.max_concurrency),
-                        cfg.rate_limit_per_sec.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
-                        TursoValue::Integer(cfg.batch_size),
-                        TursoValue::Integer(cfg.lease_secs),
-                        TursoValue::Integer(cfg.max_attempts),
-                        TursoValue::Integer(cfg.created_at),
-                        opt_text_param(cfg.group),
-                        opt_text_param(cfg.description),
-                        TursoValue::Integer(cfg.retry_backoff_secs.max(1)),
-                        cfg.dlq_retention_secs
-                            .map(TursoValue::Integer)
-                            .unwrap_or(TursoValue::Null),
-                        TursoValue::Integer(if cfg.ephemeral { 1 } else { 0 }),
-                        cfg.max_pending_jobs
-                            .filter(|v| *v > 0)
-                            .map(TursoValue::Integer)
-                            .unwrap_or(TursoValue::Null),
-                    ],
-                )
-                .await
-            }
-        })
-        .await?;
+                        vec![
+                            TursoValue::Text(cfg.name),
+                            cfg.project_id.map(TursoValue::Text).unwrap_or(TursoValue::Null),
+                            cfg.consumer_project_id.map(TursoValue::Text).unwrap_or(TursoValue::Null),
+                            TursoValue::Integer(cfg.max_concurrency),
+                            cfg.rate_limit_per_sec.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
+                            TursoValue::Integer(cfg.batch_size),
+                            TursoValue::Integer(cfg.lease_secs),
+                            TursoValue::Integer(cfg.max_attempts),
+                            TursoValue::Integer(cfg.created_at),
+                            opt_text_param(cfg.group),
+                            opt_text_param(cfg.description),
+                            TursoValue::Integer(cfg.retry_backoff_secs.max(1)),
+                            cfg.dlq_retention_secs
+                                .map(TursoValue::Integer)
+                                .unwrap_or(TursoValue::Null),
+                            TursoValue::Integer(if cfg.ephemeral { 1 } else { 0 }),
+                            cfg.max_pending_jobs
+                                .filter(|v| *v > 0)
+                                .map(TursoValue::Integer)
+                                .unwrap_or(TursoValue::Null),
+                        ],
+                    )
+                    .await
+                }
+            })
+            .await?;
+        }
         if let Ok(mut guard) = self.mem.lock() {
-            guard.configs.insert(name_for_mem, (eph, max_pend, def_att));
+            guard
+                .configs
+                .insert(name_for_mem, (eph, max_pend, def_att, dlq_ret));
         }
         Ok(())
     }
 
     async fn update_queue(&self, cfg: QueueConfig) -> Result<()> {
+        if let Some(prev) = self.get_queue(&cfg.name).await? {
+            if prev.ephemeral != cfg.ephemeral {
+                let st = self.stats(&cfg.name).await?;
+                if st.pending + st.running + st.dead > 0 {
+                    return Err(FerroError::Conflict(
+                        "cannot change ephemeral mode while queue has existing jobs".into(),
+                    ));
+                }
+            }
+        }
         let name_for_mem = cfg.name.clone();
         let eph = cfg.ephemeral;
         let max_pend = cfg.max_pending_jobs.filter(|v| *v > 0);
         let def_att = cfg.max_attempts.max(1) as i32;
-        let affected = with_retry(|| {
-            let db = self.db.clone();
-            let cfg = cfg.clone();
-            async move {
-                let conn = db.connect()?;
-                conn.execute(
-                    "UPDATE queues SET max_concurrency = ?1, rate_limit_per_sec = ?2,
+        let dlq_ret = cfg.dlq_retention_secs.filter(|v| *v > 0);
+        let affected = {
+            let _snap = self.snapshot_lock.read().await;
+            with_retry(|| {
+                let db = self.db.clone();
+                let cfg = cfg.clone();
+                async move {
+                    let conn = db.connect()?;
+                    conn.execute(
+                        "UPDATE queues SET max_concurrency = ?1, rate_limit_per_sec = ?2,
                      batch_size = ?3, lease_secs = ?4, max_attempts = ?5,
                      resource_group = ?6, description = ?7, consumer_project_id = ?8,
                      retry_backoff_secs = ?9, dlq_retention_secs = ?10,
                      ephemeral = ?11, max_pending_jobs = ?12
                      WHERE name = ?13 AND project_id IS ?14",
-                    vec![
-                        TursoValue::Integer(cfg.max_concurrency),
-                        cfg.rate_limit_per_sec
-                            .map(TursoValue::Integer)
-                            .unwrap_or(TursoValue::Null),
-                        TursoValue::Integer(cfg.batch_size),
-                        TursoValue::Integer(cfg.lease_secs),
-                        TursoValue::Integer(cfg.max_attempts),
-                        opt_text_param(cfg.group),
-                        opt_text_param(cfg.description),
-                        opt_text_param(cfg.consumer_project_id),
-                        TursoValue::Integer(cfg.retry_backoff_secs.max(1)),
-                        cfg.dlq_retention_secs
-                            .map(TursoValue::Integer)
-                            .unwrap_or(TursoValue::Null),
-                        TursoValue::Integer(if cfg.ephemeral { 1 } else { 0 }),
-                        cfg.max_pending_jobs
-                            .filter(|v| *v > 0)
-                            .map(TursoValue::Integer)
-                            .unwrap_or(TursoValue::Null),
-                        TursoValue::Text(cfg.name),
-                        cfg.project_id
-                            .map(TursoValue::Text)
-                            .unwrap_or(TursoValue::Null),
-                    ],
-                )
-                .await
-            }
-        })
-        .await?;
+                        vec![
+                            TursoValue::Integer(cfg.max_concurrency),
+                            cfg.rate_limit_per_sec
+                                .map(TursoValue::Integer)
+                                .unwrap_or(TursoValue::Null),
+                            TursoValue::Integer(cfg.batch_size),
+                            TursoValue::Integer(cfg.lease_secs),
+                            TursoValue::Integer(cfg.max_attempts),
+                            opt_text_param(cfg.group),
+                            opt_text_param(cfg.description),
+                            opt_text_param(cfg.consumer_project_id),
+                            TursoValue::Integer(cfg.retry_backoff_secs.max(1)),
+                            cfg.dlq_retention_secs
+                                .map(TursoValue::Integer)
+                                .unwrap_or(TursoValue::Null),
+                            TursoValue::Integer(if cfg.ephemeral { 1 } else { 0 }),
+                            cfg.max_pending_jobs
+                                .filter(|v| *v > 0)
+                                .map(TursoValue::Integer)
+                                .unwrap_or(TursoValue::Null),
+                            TursoValue::Text(cfg.name),
+                            cfg.project_id
+                                .map(TursoValue::Text)
+                                .unwrap_or(TursoValue::Null),
+                        ],
+                    )
+                    .await
+                }
+            })
+            .await?
+        };
         if affected == 0 {
             return Err(FerroError::NotFound(
                 "queue no longer exists or ownership changed".into(),
             ));
         }
         if let Ok(mut guard) = self.mem.lock() {
-            guard.configs.insert(name_for_mem, (eph, max_pend, def_att));
+            guard
+                .configs
+                .insert(name_for_mem, (eph, max_pend, def_att, dlq_ret));
         }
         Ok(())
     }
@@ -451,13 +877,22 @@ impl QueueStore for TursoQueueStore {
         Ok(out)
     }
 
-    async fn enqueue(&self, queue: &str, payload: Bytes, opts: EnqueueOpts) -> Result<i64> {
+    async fn enqueue(&self, queue: &str, payload: Bytes, mut opts: EnqueueOpts) -> Result<i64> {
+        if let Some(ref dk) = opts.dedup_key {
+            if dk.len() > 256 {
+                return Err(FerroError::InvalidArgument(
+                    "dedup_key must not exceed 256 bytes".into(),
+                ));
+            }
+        }
+        opts.dedup_key = opts.dedup_key.filter(|s| !s.trim().is_empty());
+
         let cfg_entry = self
             .mem
             .lock()
             .ok()
             .and_then(|g| g.configs.get(queue).copied());
-        if let Some((true, max_pend, def_max_att)) = cfg_entry {
+        if let Some((true, max_pend, def_max_att, _)) = cfg_entry {
             let cap = max_pend
                 .filter(|v| *v > 0)
                 .unwrap_or(DEFAULT_EPHEMERAL_MAX_PENDING_JOBS) as usize;
@@ -517,17 +952,24 @@ impl QueueStore for TursoQueueStore {
             return Ok(id);
         }
 
-        let def_max_attempts = cfg_entry.map(|(_, _, d)| d).unwrap_or(5);
-        if let Some((false, max_pend, _)) = cfg_entry {
+        let def_max_attempts = cfg_entry.map(|(_, _, d, _)| d).unwrap_or(5);
+        let mut reserved = false;
+        if let Some((false, max_pend, _, _)) = cfg_entry {
             let cap = max_pend
                 .filter(|v| *v > 0)
                 .unwrap_or(DEFAULT_PERSISTENT_MAX_PENDING_JOBS);
-            let st = self.stats(queue).await?;
-            if st.pending.saturating_add(st.running) >= cap {
+            let mut guard = self
+                .mem
+                .lock()
+                .map_err(|_| FerroError::Internal(anyhow::anyhow!("queue state lock poisoned")))?;
+            let curr = guard.pending_running_count.get(queue).copied().unwrap_or(0);
+            if curr >= cap {
                 return Err(FerroError::RateLimited(format!(
                     "queue '{queue}' reached max_pending_jobs limit ({cap})"
                 )));
             }
+            guard.adjust_persistent_count(queue, 1);
+            reserved = true;
         }
 
         let (tx, rx) = oneshot::channel();
@@ -537,16 +979,24 @@ impl QueueStore for TursoQueueStore {
             opts,
             default_max_attempts: def_max_attempts,
             created_ms: Utc::now().timestamp_millis(),
+            reserved,
             reply: tx,
         };
-        self.ingest_tx.try_send(item).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => {
-                FerroError::RateLimited("queue ingestion buffer is full".into())
+        if let Err(e) = self.ingest_tx.try_send(IngestCmd::Enqueue(item)) {
+            if reserved {
+                if let Ok(mut guard) = self.mem.lock() {
+                    guard.adjust_persistent_count(queue, -1);
+                }
             }
-            mpsc::error::TrySendError::Closed(_) => {
-                FerroError::Internal(anyhow::anyhow!("queue batch ingestor closed"))
-            }
-        })?;
+            return Err(match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    FerroError::RateLimited("queue ingestion buffer is full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    FerroError::Internal(anyhow::anyhow!("queue batch ingestor closed"))
+                }
+            });
+        }
         rx.await
             .map_err(|_| FerroError::Internal(anyhow::anyhow!("queue ingest reply dropped")))?
     }
@@ -562,23 +1012,25 @@ impl QueueStore for TursoQueueStore {
             let is_eph = guard
                 .configs
                 .get(queue)
-                .map(|(eph, _, _)| *eph)
+                .map(|(eph, _, _, _)| *eph)
                 .unwrap_or(false);
-            let mut candidate_ids: Vec<(i32, i64, i64)> = guard
-                .jobs
-                .values()
-                .filter(|j| {
-                    j.queue == queue && j.status == JobStatus::Pending && j.run_at <= now_ms
-                })
-                .map(|j| (j.priority, j.run_at, j.id))
-                .collect();
-            candidate_ids.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-            for (_, _, id) in candidate_ids.into_iter().take(limit) {
-                if let Some(job) = guard.jobs.get_mut(&id) {
-                    job.status = JobStatus::Running;
-                    job.attempts += 1;
-                    job.lease_until = lease_until;
-                    mem_claimed.push(job.clone());
+            if !guard.jobs.is_empty() {
+                let mut candidate_ids: Vec<(i32, i64, i64)> = guard
+                    .jobs
+                    .values()
+                    .filter(|j| {
+                        j.queue == queue && j.status == JobStatus::Pending && j.run_at <= now_ms
+                    })
+                    .map(|j| (j.priority, j.run_at, j.id))
+                    .collect();
+                candidate_ids.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                for (_, _, id) in candidate_ids.into_iter().take(limit) {
+                    if let Some(job) = guard.jobs.get_mut(&id) {
+                        job.status = JobStatus::Running;
+                        job.attempts += 1;
+                        job.lease_until = lease_until;
+                        mem_claimed.push(job.clone());
+                    }
                 }
             }
             is_eph
@@ -589,6 +1041,7 @@ impl QueueStore for TursoQueueStore {
 
         let rem = limit - mem_claimed.len();
         let q = queue.to_string();
+        let _snap = self.snapshot_lock.read().await;
         let mut db_claimed = with_retry(|| {
             let db = self.db.clone();
             let q = q.clone();
@@ -641,41 +1094,14 @@ impl QueueStore for TursoQueueStore {
     }
 
     async fn ack_batch(&self, job_ids: &[i64]) -> Result<()> {
-        if job_ids.is_empty() {
-            return Ok(());
-        }
-        let mut db_ids = Vec::new();
-        if let Ok(mut guard) = self.mem.lock() {
-            for &id in job_ids {
-                if let Some(removed) = guard.jobs.remove(&id) {
-                    guard.total_bytes = guard
-                        .total_bytes
-                        .saturating_sub(estimate_mem_job_bytes(&removed));
-                } else if id < MEM_JOB_ID_START {
-                    db_ids.push(id);
-                }
-            }
-        } else {
-            db_ids.extend_from_slice(job_ids);
-        }
-        if db_ids.is_empty() {
-            return Ok(());
-        }
-        with_retry(|| {
-            let db = self.db.clone();
-            let ids = db_ids.clone();
-            async move {
-                let mut conn = db.connect()?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Concurrent)
-                    .await?;
-                for id in ids {
-                    tx.execute("DELETE FROM jobs WHERE id = ?1", [id]).await?;
-                }
-                tx.commit().await
-            }
-        })
-        .await
+        let fenced: Vec<(i64, Option<i32>)> = job_ids.iter().map(|&id| (id, None)).collect();
+        self.ack_batch_inner(&fenced).await
+    }
+
+    async fn ack_batch_fenced(&self, job_ids: &[(i64, i32)]) -> Result<()> {
+        let fenced: Vec<(i64, Option<i32>)> =
+            job_ids.iter().map(|&(id, att)| (id, Some(att))).collect();
+        self.ack_batch_inner(&fenced).await
     }
 
     async fn nack(
@@ -684,113 +1110,31 @@ impl QueueStore for TursoQueueStore {
         retry_after_secs: u64,
         err: &str,
     ) -> Result<Option<JobStatus>> {
-        let now_ms = Utc::now().timestamp_millis();
-        let bounded_secs = retry_after_secs.min(MAX_JOB_DELAY_SECS) as i64;
-        let next_run_at = now_ms.saturating_add(bounded_secs * 1_000);
-        if let Ok(mut guard) = self.mem.lock() {
-            if let Some(job) = guard.jobs.get_mut(&job_id) {
-                let prev_err_len = job.last_error.as_ref().map_or(0, String::len);
-                let bounded_err: String = err.chars().take(4096).collect();
-                let new_err_len = bounded_err.len();
-                job.lease_until = 0;
-                job.last_error = Some(bounded_err);
-                let next_st = if job.attempts >= job.max_attempts {
-                    job.status = JobStatus::Dead;
-                    JobStatus::Dead
-                } else {
-                    job.status = JobStatus::Pending;
-                    job.run_at = next_run_at;
-                    JobStatus::Pending
-                };
-                guard.total_bytes = guard
-                    .total_bytes
-                    .saturating_sub(prev_err_len)
-                    .saturating_add(new_err_len);
-                return Ok(Some(next_st));
-            }
-            if job_id >= MEM_JOB_ID_START {
-                return Ok(None);
-            }
-        }
-        let err_s = err.to_string();
-        with_retry(|| {
-            let db = self.db.clone();
-            let err_s = err_s.clone();
-            async move {
-                let mut conn = db.connect()?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Concurrent)
-                    .await?;
-                let mut rows = tx
-                    .query(
-                        "SELECT attempts, max_attempts FROM jobs WHERE id = ?1",
-                        [job_id],
-                    )
-                    .await?;
-                let Some(row) = rows.next().await? else {
-                    tx.commit().await?;
-                    return Ok(None);
-                };
-                let attempts: i64 = row.get(0)?;
-                let max_attempts: i64 = row.get(1)?;
-                drop(rows);
+        self.nack_inner(job_id, None, retry_after_secs, err).await
+    }
 
-                let next_status = if attempts >= max_attempts {
-                    tx.execute(
-                        "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = ?1 WHERE id = ?2",
-                        (err_s, job_id),
-                    )
-                    .await?;
-                    JobStatus::Dead
-                } else {
-                    tx.execute(
-                        "UPDATE jobs SET status = 'pending', run_at = ?1, lease_until = 0, last_error = ?2 WHERE id = ?3",
-                        (next_run_at, err_s, job_id),
-                    )
-                    .await?;
-                    JobStatus::Pending
-                };
-                tx.commit().await?;
-                Ok(Some(next_status))
-            }
-        })
-        .await
+    async fn nack_fenced(
+        &self,
+        job_id: i64,
+        expected_attempts: i32,
+        retry_after_secs: u64,
+        err: &str,
+    ) -> Result<Option<JobStatus>> {
+        self.nack_inner(job_id, Some(expected_attempts), retry_after_secs, err)
+            .await
     }
 
     async fn mark_dead(&self, job_id: i64, err: &str) -> Result<()> {
-        if let Ok(mut guard) = self.mem.lock() {
-            if let Some(job) = guard.jobs.get_mut(&job_id) {
-                let prev_err_len = job.last_error.as_ref().map_or(0, String::len);
-                let bounded_err: String = err.chars().take(4096).collect();
-                let new_err_len = bounded_err.len();
-                job.status = JobStatus::Dead;
-                job.lease_until = 0;
-                job.last_error = Some(bounded_err);
-                guard.total_bytes = guard
-                    .total_bytes
-                    .saturating_sub(prev_err_len)
-                    .saturating_add(new_err_len);
-                return Ok(());
-            }
-            if job_id >= MEM_JOB_ID_START {
-                return Ok(());
-            }
-        }
-        let err_s = err.to_string();
-        with_retry(|| {
-            let db = self.db.clone();
-            let err_s = err_s.clone();
-            async move {
-                let conn = db.connect()?;
-                conn.execute(
-                    "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = ?1 WHERE id = ?2",
-                    (err_s, job_id),
-                )
-                .await
-            }
-        })
-        .await?;
-        Ok(())
+        self.mark_dead_inner(job_id, None, err).await
+    }
+
+    async fn mark_dead_fenced(&self, job_id: i64, expected_attempts: i32, err: &str) -> Result<()> {
+        self.mark_dead_inner(job_id, Some(expected_attempts), err)
+            .await
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
     }
 
     async fn reap_expired(&self) -> Result<u64> {
@@ -814,7 +1158,8 @@ impl QueueStore for TursoQueueStore {
                 guard.recompute_total_bytes();
             }
         }
-        let db_reaped = with_retry(|| {
+        let _snap = self.snapshot_lock.read().await;
+        let (db_reaped, dead_queues) = with_retry(|| {
             let db = self.db.clone();
             async move {
                 let mut conn = db.connect()?;
@@ -823,42 +1168,55 @@ impl QueueStore for TursoQueueStore {
                     .await?;
                 let mut rows = tx
                     .query(
-                        "SELECT id, attempts, max_attempts FROM jobs WHERE status = 'running' AND lease_until < ?1 LIMIT 500",
+                        "SELECT id, queue, attempts, max_attempts FROM jobs WHERE status = 'running' AND lease_until < ?1 LIMIT 500",
                         [now_ms],
                     )
                     .await?;
                 let mut expired = Vec::new();
                 while let Some(row) = rows.next().await? {
                     let id: i64 = row.get(0)?;
-                    let attempts: i64 = row.get(1)?;
-                    let max_attempts: i64 = row.get(2)?;
-                    expired.push((id, attempts >= max_attempts));
+                    let queue: String = row.get(1)?;
+                    let attempts: i64 = row.get(2)?;
+                    let max_attempts: i64 = row.get(3)?;
+                    expired.push((id, queue, attempts >= max_attempts));
                 }
                 drop(rows);
 
                 let mut count = 0u64;
-                for (id, dead) in expired {
+                let mut dead_queues = Vec::new();
+                for (id, queue, dead) in expired {
                     if dead {
-                        count += tx
+                        let affected = tx
                             .execute(
-                                "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = 'lease expired' WHERE id = ?1",
-                                [id],
+                                "UPDATE jobs SET status = 'dead', lease_until = 0, last_error = 'lease expired' WHERE id = ?1 AND status = 'running' AND lease_until < ?2",
+                                (id, now_ms),
                             )
                             .await?;
+                        if affected > 0 {
+                            count += affected;
+                            dead_queues.push(queue);
+                        }
                     } else {
                         count += tx
                             .execute(
-                                "UPDATE jobs SET status = 'pending', run_at = ?1, lease_until = 0, last_error = 'lease expired' WHERE id = ?2",
-                                (now_ms, id),
+                                "UPDATE jobs SET status = 'pending', run_at = ?1, lease_until = 0, last_error = 'lease expired' WHERE id = ?2 AND status = 'running' AND lease_until < ?3",
+                                (now_ms, id, now_ms),
                             )
                             .await?;
                     }
                 }
                 tx.commit().await?;
-                Ok(count)
+                Ok((count, dead_queues))
             }
         })
         .await?;
+        if !dead_queues.is_empty() {
+            if let Ok(mut guard) = self.mem.lock() {
+                for q in dead_queues {
+                    guard.adjust_persistent_count(&q, -1);
+                }
+            }
+        }
         Ok(mem_reaped + db_reaped)
     }
 
@@ -878,7 +1236,7 @@ impl QueueStore for TursoQueueStore {
                 guard
                     .configs
                     .get(queue)
-                    .map(|(eph, _, _)| *eph)
+                    .map(|(eph, _, _, _)| *eph)
                     .unwrap_or(false)
             } else {
                 false
@@ -907,11 +1265,22 @@ impl QueueStore for TursoQueueStore {
         let now_ms = Utc::now().timestamp_millis();
         let mut mem_replayed = 0u64;
         if let Ok(mut guard) = self.mem.lock() {
+            let mut active_dedups: HashSet<String> = guard
+                .jobs
+                .values()
+                .filter(|j| j.queue == queue && j.status != JobStatus::Dead)
+                .filter_map(|j| j.dedup_key.clone())
+                .collect();
             for job in guard.jobs.values_mut() {
                 if job.queue == queue
                     && job.status == JobStatus::Dead
                     && job_ids.map(|ids| ids.contains(&job.id)).unwrap_or(true)
                 {
+                    if let Some(ref dk) = job.dedup_key {
+                        if !active_dedups.insert(dk.clone()) {
+                            continue;
+                        }
+                    }
                     job.status = JobStatus::Pending;
                     job.attempts = 0;
                     job.run_at = now_ms;
@@ -928,6 +1297,7 @@ impl QueueStore for TursoQueueStore {
         }
         let q = queue.to_string();
         let ids_owned = job_ids.map(|s| s.to_vec());
+        let _snap = self.snapshot_lock.read().await;
         let db_replayed = with_retry(|| {
             let db = self.db.clone();
             let q = q.clone();
@@ -937,25 +1307,36 @@ impl QueueStore for TursoQueueStore {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Concurrent)
                     .await?;
-                let mut updated = 0u64;
-                match ids_owned {
-                    Some(ids) => {
-                        for id in ids {
-                            updated += tx
-                                .execute(
-                                    "UPDATE jobs SET status = 'pending', attempts = 0, run_at = ?1, lease_until = 0 WHERE queue = ?2 AND id = ?3 AND status = 'dead'",
-                                    (now_ms, q.as_str(), id),
-                                )
-                                .await?;
-                        }
-                    }
+                let candidate_ids: Vec<i64> = match ids_owned {
+                    Some(ids) => ids,
                     None => {
-                        updated += tx
-                            .execute(
-                                "UPDATE jobs SET status = 'pending', attempts = 0, run_at = ?1, lease_until = 0 WHERE queue = ?2 AND status = 'dead'",
-                                (now_ms, q.as_str()),
+                        let mut rows = tx
+                            .query(
+                                "SELECT id FROM jobs WHERE queue = ?1 AND status = 'dead' ORDER BY id ASC",
+                                [q.as_str()],
                             )
                             .await?;
+                        let mut out = Vec::new();
+                        while let Some(row) = rows.next().await? {
+                            out.push(row.get(0)?);
+                        }
+                        out
+                    }
+                };
+                let mut updated = 0u64;
+                for id in candidate_ids {
+                    match tx
+                        .execute(
+                            "UPDATE jobs SET status = 'pending', attempts = 0, run_at = ?1, lease_until = 0 WHERE queue = ?2 AND id = ?3 AND status = 'dead'",
+                            (now_ms, q.as_str(), id),
+                        )
+                        .await
+                    {
+                        Ok(n) => updated += n,
+                        Err(turso::Error::Constraint(_)) => {
+                            // A live job with the same dedup_key already exists; skip conflicting row.
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 tx.commit().await?;
@@ -963,6 +1344,12 @@ impl QueueStore for TursoQueueStore {
             }
         })
         .await?;
+        if db_replayed > 0 {
+            if let Ok(mut guard) = self.mem.lock() {
+                guard.adjust_persistent_count(queue, db_replayed as i64);
+            }
+            self.notify.notify_waiters();
+        }
         Ok(mem_replayed + db_replayed)
     }
 
@@ -988,6 +1375,7 @@ impl QueueStore for TursoQueueStore {
             return Ok(mem_purged);
         }
         let q = queue.to_string();
+        let _snap = self.snapshot_lock.read().await;
         let db_purged = with_retry(|| {
             let db = self.db.clone();
             let q = q.clone();
@@ -997,16 +1385,21 @@ impl QueueStore for TursoQueueStore {
             }
         })
         .await?;
+        if let Ok(mut guard) = self.mem.lock() {
+            guard.pending_running_count.insert(queue.to_string(), 0);
+        }
         Ok(mem_purged + db_purged)
     }
 
     async fn delete_queue(&self, name: &str) -> Result<()> {
         if let Ok(mut guard) = self.mem.lock() {
             guard.configs.remove(name);
+            guard.pending_running_count.remove(name);
             guard.jobs.retain(|_, j| j.queue != name);
             guard.recompute_total_bytes();
         }
         let q = name.to_string();
+        let _snap = self.snapshot_lock.read().await;
         with_retry(|| {
             let db = self.db.clone();
             let q = q.clone();
@@ -1030,20 +1423,34 @@ impl QueueStore for TursoQueueStore {
     ) -> Result<u64> {
         let now_ms = Utc::now().timestamp_millis();
         let pending_cutoff = now_ms - pending_max_age_secs * 1_000;
-        let dlq_cutoff = now_ms - dlq_max_age_secs * 1_000;
         let mut mem_deleted = 0u64;
         if let Ok(mut guard) = self.mem.lock() {
             let before = guard.jobs.len();
-            guard.jobs.retain(|_, j| {
-                !((j.status == JobStatus::Pending && j.created_at < pending_cutoff)
-                    || (j.status == JobStatus::Dead && j.created_at < dlq_cutoff))
-            });
+            let mut to_remove = Vec::new();
+            for (&id, j) in &guard.jobs {
+                let eff_dlq_secs = guard
+                    .configs
+                    .get(&j.queue)
+                    .and_then(|(_, _, _, dlq)| *dlq)
+                    .filter(|v| *v > 0)
+                    .unwrap_or(dlq_max_age_secs);
+                let dlq_cutoff = now_ms - eff_dlq_secs * 1_000;
+                if (j.status == JobStatus::Pending && j.created_at < pending_cutoff)
+                    || (j.status == JobStatus::Dead && j.created_at < dlq_cutoff)
+                {
+                    to_remove.push(id);
+                }
+            }
+            for id in to_remove {
+                guard.jobs.remove(&id);
+            }
             mem_deleted = (before - guard.jobs.len()) as u64;
             if mem_deleted > 0 {
                 guard.recompute_total_bytes();
             }
         }
-        let db_deleted = with_retry(|| {
+        let _snap = self.snapshot_lock.read().await;
+        let (db_deleted, removed_pending_queues) = with_retry(|| {
             let db = self.db.clone();
             async move {
                 let mut conn = db.connect()?;
@@ -1052,28 +1459,46 @@ impl QueueStore for TursoQueueStore {
                     .await?;
                 let mut rows = tx
                     .query(
-                        "SELECT id FROM jobs
-                         WHERE (status = 'pending' AND created_at < ?1)
-                            OR (status = 'dead' AND created_at < ?2)
-                         LIMIT ?3",
-                        (pending_cutoff, dlq_cutoff, batch_limit as i64),
+                        "SELECT j.id, j.queue, j.status FROM jobs j
+                         LEFT JOIN queues q ON q.name = j.queue
+                         WHERE (j.status = 'pending' AND j.created_at < ?1)
+                            OR (j.status = 'dead' AND j.created_at < (?2 - (CASE WHEN q.dlq_retention_secs IS NOT NULL AND q.dlq_retention_secs > 0 THEN q.dlq_retention_secs ELSE ?3 END) * 1000))
+                         LIMIT ?4",
+                        (pending_cutoff, now_ms, dlq_max_age_secs, batch_limit as i64),
                     )
                     .await?;
-                let mut ids = Vec::new();
+                let mut rows_to_del = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    ids.push(row.get::<i64>(0)?);
+                    let id: i64 = row.get(0)?;
+                    let queue: String = row.get(1)?;
+                    let status: String = row.get(2)?;
+                    rows_to_del.push((id, queue, status));
                 }
                 drop(rows);
 
                 let mut deleted = 0u64;
-                for id in ids {
-                    deleted += tx.execute("DELETE FROM jobs WHERE id = ?1", [id]).await?;
+                let mut pending_queues = Vec::new();
+                for (id, queue, status) in rows_to_del {
+                    let n = tx.execute("DELETE FROM jobs WHERE id = ?1", [id]).await?;
+                    if n > 0 {
+                        deleted += n;
+                        if status == "pending" {
+                            pending_queues.push(queue);
+                        }
+                    }
                 }
                 tx.commit().await?;
-                Ok(deleted)
+                Ok((deleted, pending_queues))
             }
         })
         .await?;
+        if !removed_pending_queues.is_empty() {
+            if let Ok(mut guard) = self.mem.lock() {
+                for q in removed_pending_queues {
+                    guard.adjust_persistent_count(&q, -1);
+                }
+            }
+        }
         Ok(mem_deleted + db_deleted)
     }
 
@@ -1096,7 +1521,7 @@ impl QueueStore for TursoQueueStore {
                 guard
                     .configs
                     .get(queue)
-                    .map(|(eph, _, _)| *eph)
+                    .map(|(eph, _, _, _)| *eph)
                     .unwrap_or(false)
             } else {
                 false
@@ -1123,15 +1548,24 @@ impl QueueStore for TursoQueueStore {
                 _ => {}
             }
         }
+        if let Ok(mut guard) = self.mem.lock() {
+            guard.pending_running_count.insert(
+                queue.to_string(),
+                stats.pending.saturating_add(stats.running),
+            );
+        }
         Ok(stats)
     }
 
     async fn checkpoint(&self) -> Result<()> {
+        self.flush_ingest().await;
         checkpoint_db(&self.db).await;
         Ok(())
     }
 
     async fn snapshot_to(&self, dest_path: &Path) -> Result<()> {
+        self.flush_ingest().await;
+        let _snap = self.snapshot_lock.write().await;
         checkpoint_db(&self.db).await;
         copy_db_with_sidecars(&self.db_path, dest_path).await
     }

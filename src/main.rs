@@ -1191,7 +1191,7 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
     serve_http_and_https(&cfg, &svc, app, stop_fut).await?;
 
     let _ = shutdown_tx.send(true);
-    let _ = maint_handle.await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(15), maint_handle).await;
     let _ = svc.flush_and_checkpoint().await;
     info!("ferropod shutdown complete");
 
