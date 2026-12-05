@@ -1,4 +1,5 @@
 mod ai_realtime_alerts;
+mod audit_remediation;
 mod common;
 mod kv_store_split;
 mod large_machine_and_tantivy;
