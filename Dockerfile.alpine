@@ -16,7 +16,7 @@ RUN touch src/lib.rs src/main.rs \
     && cargo build --release \
     && strip target/release/ferropod
 
-FROM alpine:3.21
+FROM alpine:3.24
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -S -g 10001 ferropod \
