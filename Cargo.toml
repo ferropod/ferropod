@@ -1,6 +1,6 @@
 [package]
 name = "ferropod"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "AI-Native lightweight self-hosted PaaS in Pure Rust (Wasmtime + Turso MVCC + Blob + Queue + KV + MCP)"
