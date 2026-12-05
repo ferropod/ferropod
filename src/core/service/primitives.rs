@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::core::model::{RouteEntry, UserDbMeta};
 use crate::gateway::guard::SlidingWindowRateLimiter;
@@ -53,7 +54,24 @@ impl<V: Clone> TtlCache<V> {
 
 /// Dynamic per-resource semaphore map bounded lazily on resource deletion.
 pub(crate) struct KeyedSemaphores {
-    map: Mutex<HashMap<String, (usize, Arc<Semaphore>)>>,
+    map: Mutex<HashMap<String, Arc<DynamicSemaphore>>>,
+}
+
+pub(crate) struct DynamicSemaphore {
+    cap: AtomicUsize,
+    sem: Arc<Semaphore>,
+}
+
+impl DynamicSemaphore {
+    pub(crate) fn semaphore(&self) -> Arc<Semaphore> {
+        self.sem.clone()
+    }
+
+    pub(crate) fn try_acquire_owned(
+        &self,
+    ) -> std::result::Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        self.sem.clone().try_acquire_owned()
+    }
 }
 
 impl KeyedSemaphores {
@@ -63,17 +81,24 @@ impl KeyedSemaphores {
         }
     }
 
-    pub(crate) fn get_or_init(&self, key: &str, cap: usize) -> Arc<Semaphore> {
+    pub(crate) fn get_or_init(&self, key: &str, cap: usize) -> Arc<DynamicSemaphore> {
         let cap = cap.max(1);
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((existing_cap, sem)) = guard.get(key) {
-            if *existing_cap == cap {
-                return sem.clone();
+        if let Some(entry) = guard.get(key) {
+            let old_cap = entry.cap.swap(cap, Ordering::SeqCst);
+            if cap > old_cap {
+                entry.sem.add_permits(cap - old_cap);
+            } else if cap < old_cap {
+                let _ = entry.sem.forget_permits(old_cap - cap);
             }
+            return entry.clone();
         }
-        let sem = Arc::new(Semaphore::new(cap));
-        guard.insert(key.to_string(), (cap, sem.clone()));
-        sem
+        let entry = Arc::new(DynamicSemaphore {
+            cap: AtomicUsize::new(cap),
+            sem: Arc::new(Semaphore::new(cap)),
+        });
+        guard.insert(key.to_string(), entry.clone());
+        entry
     }
 
     pub(crate) fn remove(&self, key: &str) {
@@ -96,16 +121,20 @@ pub(crate) struct PlatformLimits {
     pub(crate) search_concurrency: KeyedSemaphores,
     pub(crate) queue_concurrency: KeyedSemaphores,
     pub(crate) ai_concurrency: Arc<Semaphore>,
+    pub(crate) ai_inflight_tokens: Mutex<HashMap<String, u64>>,
+    pub(crate) queue_rate_buckets: Mutex<HashMap<String, (Instant, f64)>>,
     pub(crate) alert_concurrency: Arc<Semaphore>,
     pub(crate) alert_cooldowns: Mutex<HashMap<String, Instant>>,
     pub(crate) in_flight_crons: Arc<Mutex<HashSet<String>>>,
     pub(crate) rate_limiter: Arc<SlidingWindowRateLimiter>,
+    pub(crate) auth_fail_limiter: Arc<SlidingWindowRateLimiter>,
+    pub(crate) log_sse_slots: Arc<Semaphore>,
 }
 
 /// Hot in-memory lookup caches for routing, AI responses, bucket headers, and user DB metadata.
 pub(crate) struct PlatformCaches {
     pub(crate) routes: RwLock<HashMap<String, RouteEntry>>,
-    pub(crate) ai_cache: RwLock<HashMap<String, (i64, serde_json::Value)>>,
+    pub(crate) ai_cache: RwLock<HashMap<String, (i64, String, serde_json::Value)>>,
     pub(crate) bucket_cache_control: StdRwLock<HashMap<String, Option<String>>>,
     pub(crate) project_max_concurrency: StdRwLock<HashMap<String, usize>>,
     pub(crate) db_meta: TtlCache<UserDbMeta>,

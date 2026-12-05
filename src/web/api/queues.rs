@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::IntoResponse,
     Json,
 };
@@ -10,7 +10,9 @@ use serde::Deserialize;
 
 use crate::core::model::{EnqueueOpts, FerroError, JobStatus, QueueConfig};
 use crate::core::service::PlatformService;
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
+
+use super::AuthCaller;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateQueueReq {
@@ -53,18 +55,16 @@ pub(super) struct ReplayDlqReq {
 
 pub(super) async fn queue_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.queue_list(&caller).await.map_err(ApiError)?))
 }
 
 pub(super) async fn queue_create(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateQueueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let max_pending_jobs = req
         .max_pending_jobs
         .filter(|v| *v > 0)
@@ -92,10 +92,9 @@ pub(super) async fn queue_create(
 
 pub(super) async fn queue_delete(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.queue_delete(&caller, &name).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -122,11 +121,10 @@ pub(super) struct UpdateQueueReq {
 
 pub(super) async fn queue_update(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Json(req): Json<UpdateQueueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let rate_opt = if req.clear_rate_limit.unwrap_or(false) {
         Some(None)
     } else {
@@ -171,11 +169,10 @@ pub(super) async fn queue_update(
 
 pub(super) async fn queue_enqueue(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Json(req): Json<EnqueueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let payload_bytes = serde_json::to_vec(&req.payload)
         .map_err(|e| ApiError(FerroError::InvalidArgument(e.to_string())))?;
     let job_id = svc
@@ -200,10 +197,9 @@ pub(super) async fn queue_enqueue(
 
 pub(super) async fn queue_stats(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.queue_stats(&caller, &name).await.map_err(ApiError)?,
     ))
@@ -211,11 +207,10 @@ pub(super) async fn queue_stats(
 
 pub(super) async fn queue_inspect(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Query(q): Query<InspectQueueQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let status = JobStatus::parse(q.status.as_deref().unwrap_or("dead")).map_err(ApiError)?;
     Ok(Json(
         svc.queue_inspect(&caller, &name, status, q.limit.unwrap_or(50))
@@ -226,11 +221,10 @@ pub(super) async fn queue_inspect(
 
 pub(super) async fn queue_dlq_replay(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Json(req): Json<ReplayDlqReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let count = svc
         .queue_dlq_replay(&caller, &name, req.job_ids.as_deref())
         .await
@@ -240,10 +234,9 @@ pub(super) async fn queue_dlq_replay(
 
 pub(super) async fn queue_purge(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let count = svc.queue_purge(&caller, &name).await.map_err(ApiError)?;
     Ok(Json(serde_json::json!({ "purged": count })))
 }

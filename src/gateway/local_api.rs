@@ -179,18 +179,6 @@ pub(super) fn strip_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn dynamic_proxy_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("valid reqwest dynamic proxy client")
-    })
-}
-
 fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return Some(mapped);
@@ -230,10 +218,17 @@ fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
 
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
-        IpAddr::V4(v4) => v4 == Ipv4Addr::new(169, 254, 169, 254),
+        IpAddr::V4(v4) => {
+            v4 == Ipv4Addr::new(169, 254, 169, 254)
+                || v4 == Ipv4Addr::new(169, 254, 170, 2)
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
         IpAddr::V6(v6) => {
             if let Some(v4) = embedded_ipv4(v6) {
-                if v4 == Ipv4Addr::new(169, 254, 169, 254) {
+                if v4 == Ipv4Addr::new(169, 254, 169, 254)
+                    || v4 == Ipv4Addr::new(169, 254, 170, 2)
+                    || v4 == Ipv4Addr::new(100, 100, 100, 200)
+                {
                     return true;
                 }
             }
@@ -297,11 +292,19 @@ fn is_blocked_dynamic_upstream_addr(
     allow_private: bool,
 ) -> bool {
     let ip = canonical_ip(addr.ip());
+    let is_loopback_ip = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    };
     if is_cloud_metadata_ip(ip) {
         return true;
     }
     if let Some(local_up) = blocked_local_api {
-        if addr.port() == local_up.port() && ip == canonical_ip(local_up.ip()) {
+        if addr.port() == local_up.port()
+            && (ip == canonical_ip(local_up.ip())
+                || ((local_up.ip().is_unspecified() || local_up.ip().is_loopback())
+                    && is_loopback_ip))
+        {
             return true;
         }
     }
@@ -309,39 +312,35 @@ fn is_blocked_dynamic_upstream_addr(
         listener.port() != 0
             && listener.port() == addr.port()
             && (canonical_ip(listener.ip()) == ip
-                || (listener.ip().is_unspecified() && is_prohibited_private_ip(ip)))
+                || (listener.ip().is_unspecified() && is_prohibited_private_ip(ip))
+                || (listener.ip().is_loopback() && is_loopback_ip))
     }) {
         return true;
     }
     !allow_private && is_prohibited_private_ip(ip)
 }
 
-fn collect_own_listeners(svc: &PlatformService) -> Vec<SocketAddr> {
-    let mut listeners = vec![svc.config().bind_addr];
-    if let Some(https_bind) = svc.config().tls.https_bind {
-        listeners.push(https_bind);
-    }
-    if let Some(rt_https) = svc
-        .tls_runtime_snapshot()
-        .https_bind
-        .as_deref()
-        .and_then(|s| s.parse::<SocketAddr>().ok())
-    {
-        if !listeners.contains(&rt_https) {
-            listeners.push(rt_https);
-        }
-    }
-    listeners
-}
+const PROXY_HOP_HEADER: &str = "x-ferropod-proxy-hop";
 
 /// Forward an HTTP request matching a dynamic per-route reverse proxy (`http://` or `https://`).
 pub(super) async fn forward_dynamic_upstream(
     svc: &PlatformService,
     upstream_base: &str,
+    project_allow_private: bool,
     max_body_bytes: usize,
     req: Request<Body>,
 ) -> Response {
     use axum::body::HttpBody as _;
+
+    if req
+        .headers()
+        .get(PROXY_HOP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|hops| hops >= 1)
+    {
+        return (StatusCode::LOOP_DETECTED, "reverse proxy loop detected").into_response();
+    }
 
     if req.method() == Method::CONNECT || req.headers().contains_key(header::UPGRADE) {
         return (
@@ -392,9 +391,8 @@ pub(super) async fn forward_dynamic_upstream(
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw_host);
 
-    let allow_private =
-        svc.config().wasm_allow_private_outbound || svc.effective_wasm_allow_private_outbound();
-    let own_listeners = collect_own_listeners(svc);
+    let allow_private = svc.effective_wasm_allow_private_outbound() || project_allow_private;
+    let own_listeners = svc.collect_own_listeners();
     let blocked_local_api = svc.config().local_api.as_ref().map(|c| c.upstream);
 
     let (resolved_addrs, is_ip_literal) = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -466,32 +464,28 @@ pub(super) async fn forward_dynamic_upstream(
             .copied()
             .unwrap_or(resolved_addrs[0]);
         let target_url = format!("http://{pinned}{base_path}{path_and_query}");
-        let b = dynamic_proxy_client().request(parsed_method, target_url);
+        let b = svc
+            .proxy_http_client(allow_private)
+            .request(parsed_method, target_url);
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(authority.as_str()) {
             b.header(reqwest::header::HOST, hv)
         } else {
             b
         }
     } else if is_https && !is_ip_literal {
-        let Ok(client) = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(host, &resolved_addrs)
-            .build()
-        else {
-            return (StatusCode::BAD_GATEWAY, "upstream proxy unavailable").into_response();
-        };
         let target_url = format!("https://{}{base_path}{path_and_query}", authority.as_str());
-        client.request(parsed_method, target_url)
+        svc.proxy_http_client(allow_private)
+            .request(parsed_method, target_url)
     } else {
         let scheme = if is_https { "https" } else { "http" };
         let target_url = format!(
             "{scheme}://{}{base_path}{path_and_query}",
             authority.as_str()
         );
-        dynamic_proxy_client().request(parsed_method, target_url)
+        svc.proxy_http_client(allow_private)
+            .request(parsed_method, target_url)
     };
+    builder = builder.header(PROXY_HOP_HEADER, "1");
     if body.size_hint().exact() != Some(0) {
         let limited_stream = Body::new(Limited::new(body, max_body_bytes)).into_data_stream();
         builder = builder.body(reqwest::Body::wrap_stream(limited_stream));

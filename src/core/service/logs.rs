@@ -1,5 +1,5 @@
 use futures_util::stream::Stream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, OwnedSemaphorePermit};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
@@ -11,6 +11,7 @@ use super::PlatformService;
 pub struct LogSubscription {
     rx: broadcast::Receiver<LogEntry>,
     project_filter: Option<String>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl LogSubscription {
@@ -39,9 +40,13 @@ impl LogSubscription {
     /// Convert into an async stream for SSE live tailing.
     pub fn into_stream(self) -> impl Stream<Item = LogEntry> {
         let filter = self.project_filter;
-        BroadcastStream::new(self.rx).filter_map(move |item| match item {
-            Ok(entry) if Self::matches(&entry, filter.as_deref()) => Some(entry),
-            _ => None,
+        let permit = self.permit;
+        BroadcastStream::new(self.rx).filter_map(move |item| {
+            let _keep_permit = &permit;
+            match item {
+                Ok(entry) if Self::matches(&entry, filter.as_deref()) => Some(entry),
+                _ => None,
+            }
         })
     }
 }
@@ -67,6 +72,22 @@ impl PlatformService {
         LogSubscription {
             rx: self.logs.subscribe(),
             project_filter,
+            permit: None,
         }
+    }
+
+    pub fn try_subscribe_logs(&self, caller: &Caller) -> Result<LogSubscription> {
+        let permit = self
+            .limits
+            .log_sse_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FerroError::RateLimited("live log SSE connection limit reached".into()))?;
+        let project_filter = caller.project_id().map(str::to_string);
+        Ok(LogSubscription {
+            rx: self.logs.subscribe(),
+            project_filter,
+            permit: Some(permit),
+        })
     }
 }

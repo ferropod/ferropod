@@ -42,6 +42,7 @@ impl RealtimeHub {
     async fn get_or_create_sender(
         &self,
         channel: &str,
+        owner_prefix: Option<&str>,
     ) -> Result<broadcast::Sender<RealtimeMessage>> {
         {
             let guard = self.channels.read().await;
@@ -53,16 +54,43 @@ impl RealtimeHub {
         if let Some(entry) = guard.get(channel) {
             return Ok(entry.tx.clone());
         }
+        let max_per_project = (self.max_channels / 4).max(16);
+        if let Some(pid) = owner_prefix {
+            let pfx = format!("{pid}:");
+            let proj_count = guard
+                .keys()
+                .filter(|k| k.as_str() == pid || k.starts_with(&pfx))
+                .count();
+            if proj_count >= max_per_project {
+                guard.retain(|k, entry| {
+                    !(k.as_str() == pid || k.starts_with(&pfx)) || entry.tx.receiver_count() > 0
+                });
+                let proj_count_after = guard
+                    .keys()
+                    .filter(|k| k.as_str() == pid || k.starts_with(&pfx))
+                    .count();
+                if proj_count_after >= max_per_project {
+                    return Err(FerroError::RateLimited(format!(
+                        "realtime per-project channel limit ({max_per_project}) reached"
+                    )));
+                }
+            }
+        }
         if guard.len() >= self.max_channels {
             guard.retain(|_, entry| entry.tx.receiver_count() > 0);
         }
         if guard.len() >= self.max_channels {
-            if let Some(oldest_key) = guard
+            if let Some(oldest_idle) = guard
                 .iter()
+                .filter(|(_, entry)| entry.tx.receiver_count() == 0)
                 .min_by_key(|(_, entry)| entry.last_published_at_ms.unwrap_or(0))
                 .map(|(k, _)| k.clone())
             {
-                guard.remove(&oldest_key);
+                guard.remove(&oldest_idle);
+            } else {
+                return Err(FerroError::RateLimited(
+                    "realtime channel capacity reached".into(),
+                ));
             }
         }
         let (tx, _) = broadcast::channel(CHANNEL_BUFFER_CAPACITY);
@@ -81,10 +109,18 @@ impl RealtimeHub {
         &self,
         channel: &str,
     ) -> Result<(broadcast::Receiver<RealtimeMessage>, OwnedSemaphorePermit)> {
+        self.subscribe_for_project(channel, None).await
+    }
+
+    pub async fn subscribe_for_project(
+        &self,
+        channel: &str,
+        owner_prefix: Option<&str>,
+    ) -> Result<(broadcast::Receiver<RealtimeMessage>, OwnedSemaphorePermit)> {
         let permit = self.sse_slots.clone().try_acquire_owned().map_err(|_| {
             FerroError::RateLimited("realtime global SSE connection limit reached".into())
         })?;
-        let tx = self.get_or_create_sender(channel).await?;
+        let tx = self.get_or_create_sender(channel, owner_prefix).await?;
         if tx.receiver_count() >= MAX_REALTIME_SSE_PER_CHANNEL {
             return Err(FerroError::RateLimited(format!(
                 "realtime channel '{channel}' subscriber limit ({MAX_REALTIME_SSE_PER_CHANNEL}) reached"
@@ -99,6 +135,16 @@ impl RealtimeHub {
         event: &str,
         data: serde_json::Value,
     ) -> Result<RealtimeMessage> {
+        self.publish_for_project(channel, event, data, None).await
+    }
+
+    pub async fn publish_for_project(
+        &self,
+        channel: &str,
+        event: &str,
+        data: serde_json::Value,
+        owner_prefix: Option<&str>,
+    ) -> Result<RealtimeMessage> {
         let now_ms = Utc::now().timestamp_millis();
         let msg = RealtimeMessage {
             id: format!("rt_{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -107,7 +153,7 @@ impl RealtimeHub {
             data,
             ts: now_ms,
         };
-        let tx = self.get_or_create_sender(channel).await?;
+        let tx = self.get_or_create_sender(channel, owner_prefix).await?;
         let mut guard = self.channels.write().await;
         if let Some(entry) = guard.get_mut(channel) {
             entry.published_total = entry.published_total.saturating_add(1);
@@ -180,7 +226,9 @@ impl PlatformService {
     ) -> Result<(broadcast::Receiver<RealtimeMessage>, OwnedSemaphorePermit)> {
         let clean = validate_channel_name(channel)?;
         ensure_channel_scope(caller, &clean)?;
-        self.realtime.subscribe(&clean).await
+        self.realtime
+            .subscribe_for_project(&clean, caller.project_id())
+            .await
     }
 
     pub async fn realtime_publish(
@@ -198,7 +246,11 @@ impl PlatformService {
         let clean = validate_channel_name(channel)?;
         ensure_channel_scope(caller, &clean)?;
         self.enforce_service_rate_limit(
-            &format!("rt-pub:{clean}:{}", caller.actor),
+            &format!(
+                "rt-pub:{}:{}",
+                caller.project_id().unwrap_or("admin"),
+                caller.actor
+            ),
             None,
             DEFAULT_REALTIME_PUBLISH_RPM,
             &format!("realtime channel '{clean}'"),
@@ -213,7 +265,9 @@ impl PlatformService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("message");
-        self.realtime.publish(&clean, ev_name, data).await
+        self.realtime
+            .publish_for_project(&clean, ev_name, data, caller.project_id())
+            .await
     }
 
     pub async fn realtime_list_channels(

@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::IntoResponse,
     Json,
 };
@@ -8,7 +8,9 @@ use serde::Deserialize;
 
 use crate::core::model::{SqlValue, UserDbOpts};
 use crate::core::service::PlatformService;
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
+
+use super::AuthCaller;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateDbReq {
@@ -64,19 +66,17 @@ pub(super) struct DbStatementItem {
 
 pub(super) async fn db_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let items = svc.list_user_dbs(&caller).await.map_err(ApiError)?;
     Ok(Json(items))
 }
 
 pub(super) async fn db_create(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateDbReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let meta = svc
         .create_user_db_with_opts(
             &caller,
@@ -104,11 +104,10 @@ pub(super) async fn db_create(
 
 pub(super) async fn db_update(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<UpdateDbReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let updated = svc
         .update_user_db(
             &caller,
@@ -136,31 +135,28 @@ pub(super) async fn db_update(
 
 pub(super) async fn db_delete(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_user_db(&caller, &id).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn db_schema(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let schema = svc.schema_user_db(&caller, &id).await.map_err(ApiError)?;
     Ok(Json(serde_json::json!({ "schema": schema })))
 }
 
 pub(super) async fn db_query(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<DbQueryReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let res = svc
         .query_user_db(&caller, &id, &req.sql, req.params)
         .await
@@ -170,11 +166,10 @@ pub(super) async fn db_query(
 
 pub(super) async fn db_execute(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<DbExecuteReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let stmts = req
         .statements
         .into_iter()
@@ -203,21 +198,19 @@ pub(super) struct DbFtsQueryReq {
 
 pub(super) async fn db_fts_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let items = svc.list_user_db_fts(&caller, &id).await.map_err(ApiError)?;
     Ok(Json(items))
 }
 
 pub(super) async fn db_fts_create(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<CreateDbFtsReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let created = svc
         .create_user_db_fts(
             &caller,
@@ -234,10 +227,9 @@ pub(super) async fn db_fts_create(
 
 pub(super) async fn db_fts_drop(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.drop_user_db_fts(&caller, &id, &name)
         .await
         .map_err(ApiError)?;
@@ -246,11 +238,10 @@ pub(super) async fn db_fts_drop(
 
 pub(super) async fn db_fts_query(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((id, name)): Path<(String, String)>,
     Json(req): Json<DbFtsQueryReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let res = svc
         .query_user_db_fts(&caller, &id, &name, &req.query)
         .await

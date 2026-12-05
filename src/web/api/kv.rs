@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::IntoResponse,
     Json,
 };
@@ -9,7 +9,9 @@ use serde::Deserialize;
 
 use crate::core::model::{FerroError, KvNamespaceOpts, DEFAULT_KV_TTL_SECS};
 use crate::core::service::PlatformService;
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
+
+use super::AuthCaller;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateKvNamespaceReq {
@@ -59,10 +61,9 @@ pub(super) struct KvListQuery {
 
 pub(super) async fn kv_create_namespace(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateKvNamespaceReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if req.default_ttl_secs == Some(0) {
         return Err(ApiError(FerroError::InvalidArgument(
             "kv default_ttl_secs must be greater than 0 (KV entries must have an expiration)"
@@ -91,11 +92,10 @@ pub(super) async fn kv_create_namespace(
 
 pub(super) async fn kv_update_namespace(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(ns): Path<String>,
     Json(req): Json<UpdateKvNamespaceReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let updated = svc
         .update_kv_namespace(
             &caller,
@@ -118,10 +118,9 @@ pub(super) async fn kv_update_namespace(
 
 pub(super) async fn kv_delete_namespace(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(ns): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_kv_namespace(&caller, &ns)
         .await
         .map_err(ApiError)?;
@@ -130,9 +129,8 @@ pub(super) async fn kv_delete_namespace(
 
 pub(super) async fn kv_list_namespaces(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.list_kv_namespaces(&caller).await.map_err(ApiError)?,
     ))
@@ -140,11 +138,10 @@ pub(super) async fn kv_list_namespaces(
 
 pub(super) async fn kv_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(ns): Path<String>,
     Query(q): Query<KvListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.kv_list(&caller, &ns, q.prefix.as_deref(), q.limit.unwrap_or(100))
             .await
@@ -154,10 +151,9 @@ pub(super) async fn kv_list(
 
 pub(super) async fn kv_get(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((ns, key)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let val = svc
         .kv_get(&caller, &ns, &key)
         .await
@@ -173,11 +169,10 @@ pub(super) async fn kv_get(
 
 pub(super) async fn kv_put(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((ns, key)): Path<(String, String)>,
     Json(req): Json<KvPutReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if req.ttl_secs == Some(0) {
         return Err(ApiError(FerroError::InvalidArgument(
             "kv ttl_secs must be greater than 0 (KV entries must have an expiration)".into(),
@@ -199,11 +194,10 @@ pub(super) async fn kv_put(
 
 pub(super) async fn kv_incr(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((ns, key)): Path<(String, String)>,
     Json(req): Json<KvIncrReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if req.ttl_secs == Some(0) {
         return Err(ApiError(FerroError::InvalidArgument(
             "kv ttl_secs must be greater than 0 (KV entries must have an expiration)".into(),
@@ -218,10 +212,9 @@ pub(super) async fn kv_incr(
 
 pub(super) async fn kv_delete(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((ns, key)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.kv_delete(&caller, &ns, &key).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }

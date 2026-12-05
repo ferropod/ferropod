@@ -640,11 +640,11 @@ impl ProjectStore for TursoCoreStore {
             .await
             .map_err(map_turso_err)?;
 
-        let mut proj_deps: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        let mut proj_deps: HashMap<String, (Option<String>, Option<String>, bool)> = HashMap::new();
         {
             let mut rows = tx
                 .query(
-                    "SELECT id, active_deployment_id, preview_deployment_id FROM projects",
+                    "SELECT id, active_deployment_id, preview_deployment_id, allow_private_outbound FROM projects",
                     (),
                 )
                 .await
@@ -653,7 +653,8 @@ impl ProjectStore for TursoCoreStore {
                 let id: String = row.get(0).map_err(map_turso_err)?;
                 let active_id = opt_text(&row, 1)?;
                 let preview_id = opt_text(&row, 2)?;
-                proj_deps.insert(id, (active_id, preview_id));
+                let allow_priv = opt_i64(&row, 3)?.unwrap_or(0) != 0;
+                proj_deps.insert(id, (active_id, preview_id, allow_priv));
             }
         }
 
@@ -673,7 +674,7 @@ impl ProjectStore for TursoCoreStore {
 
         let mut needed_ids: HashSet<String> = HashSet::new();
         for r in &routes {
-            if let Some((active_id, preview_id)) = proj_deps.get(&r.project_id) {
+            if let Some((active_id, preview_id, _)) = proj_deps.get(&r.project_id) {
                 let dep_id = match r.target_env {
                     TargetEnv::Prod => active_id.as_deref(),
                     TargetEnv::Preview => preview_id.as_deref(),
@@ -708,13 +709,16 @@ impl ProjectStore for TursoCoreStore {
 
         let mut entries = Vec::with_capacity(routes.len());
         for r in routes {
-            let active_deployment = proj_deps.get(&r.project_id).and_then(|(active, preview)| {
+            let proj_info = proj_deps.get(&r.project_id);
+            let active_deployment = proj_info.and_then(|(active, preview, _)| {
                 let dep_id = match r.target_env {
                     TargetEnv::Prod => active.as_deref(),
                     TargetEnv::Preview => preview.as_deref(),
                 };
                 dep_id.and_then(|id| dep_map.get(id).cloned())
             });
+            let project_allow_private_outbound =
+                proj_info.is_some_and(|(_, _, priv_out)| *priv_out);
             let canary_deployment = r
                 .canary_deployment_id
                 .as_deref()
@@ -722,6 +726,7 @@ impl ProjectStore for TursoCoreStore {
             entries.push(RouteEntry {
                 host: r.host.to_ascii_lowercase(),
                 project_id: r.project_id,
+                project_allow_private_outbound,
                 target_env: r.target_env,
                 active_deployment,
                 proxy_prefix: r.proxy_prefix,

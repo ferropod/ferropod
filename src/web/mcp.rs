@@ -600,14 +600,27 @@ async fn run_tool(
                 .invoke_project_http(caller, project, target_env, method, path, hdrs, body)
                 .await?;
             use futures_util::TryStreamExt;
+            const MAX_MCP_INVOKE_BODY_BYTES: usize = 4 * 1024 * 1024;
             let raw = resp
                 .body
                 .try_fold(Vec::new(), |mut acc, chunk| async move {
+                    if acc.len().saturating_add(chunk.len()) > MAX_MCP_INVOKE_BODY_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "response body exceeded 4 MiB invoke limit",
+                        ));
+                    }
                     acc.extend_from_slice(&chunk);
                     Ok(acc)
                 })
                 .await
-                .map_err(|e| FerroError::Internal(anyhow::anyhow!("read worker response: {e}")))?;
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        FerroError::InvalidArgument(e.to_string())
+                    } else {
+                        FerroError::Internal(anyhow::anyhow!("read worker response: {e}"))
+                    }
+                })?;
             let resp_headers: HashMap<String, String> = resp
                 .headers
                 .into_iter()

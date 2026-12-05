@@ -1,6 +1,6 @@
 use axum::{
     extract::{FromRequestParts, Query, Request, State},
-    http::Method,
+    http::{request::Parts, Method},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -8,8 +8,9 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::core::model::Caller;
 use crate::core::service::PlatformService;
-use crate::gateway::guard::authenticate_caller;
+use crate::gateway::guard::{authenticate_caller, ApiError};
 
 mod ai_realtime;
 mod blobs;
@@ -27,6 +28,29 @@ pub use ai_realtime::{
 #[derive(Debug, Deserialize)]
 pub struct AuthQuery {
     pub(super) token: Option<String>,
+}
+
+/// Request-parts extractor reusing the `Caller` already authenticated by middleware,
+/// falling back to `authenticate_caller` only if middleware was bypassed (e.g. unit tests).
+pub struct AuthCaller(pub Caller);
+
+impl FromRequestParts<PlatformService> for AuthCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &PlatformService,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(caller) = parts.extensions.get::<Caller>() {
+            return Ok(Self(caller.clone()));
+        }
+        let query_token = Query::<AuthQuery>::from_request_parts(parts, state)
+            .await
+            .ok()
+            .and_then(|Query(q)| q.token);
+        let caller = authenticate_caller(state, &parts.headers, query_token.as_deref()).await?;
+        Ok(Self(caller))
+    }
 }
 
 /// Pre-authentication middleware for `/_api/v1` that rejects unauthenticated requests

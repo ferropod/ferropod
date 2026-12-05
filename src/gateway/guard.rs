@@ -1,6 +1,6 @@
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -61,22 +61,22 @@ impl WindowSlot {
 /// Sharded O(1)-memory sliding-window per-key rate limiter (60-second window).
 #[derive(Debug)]
 pub struct SlidingWindowRateLimiter {
+    hash_builder: RandomState,
     shards: [Mutex<HashMap<String, WindowSlot>>; RATE_LIMITER_SHARDS],
 }
 
 impl Default for SlidingWindowRateLimiter {
     fn default() -> Self {
         Self {
+            hash_builder: RandomState::new(),
             shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         }
     }
 }
 
 impl SlidingWindowRateLimiter {
-    fn shard_index(key: &str) -> usize {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        (hasher.finish() as usize) % RATE_LIMITER_SHARDS
+    fn shard_index(&self, key: &str) -> usize {
+        (self.hash_builder.hash_one(key) as usize) % RATE_LIMITER_SHARDS
     }
 
     pub fn is_limited(&self, key: &str, max_per_min: u32) -> (bool, u64) {
@@ -84,7 +84,7 @@ impl SlidingWindowRateLimiter {
             return (false, 0);
         }
         let now = Instant::now();
-        let shard = &self.shards[Self::shard_index(key)];
+        let shard = &self.shards[self.shard_index(key)];
         let map = shard.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&slot_copy) = map.get(key) else {
             return (false, 0);
@@ -99,14 +99,18 @@ impl SlidingWindowRateLimiter {
             return (true, 0, 0);
         }
         let now = Instant::now();
-        let shard = &self.shards[Self::shard_index(key)];
+        let shard = &self.shards[self.shard_index(key)];
         let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= MAX_KEYS_PER_SHARD && !map.contains_key(key) {
             let expiry = RATE_WINDOW * 2;
             map.retain(|_, slot| now.saturating_duration_since(slot.window_start) < expiry);
             if map.len() >= MAX_KEYS_PER_SHARD {
-                if let Some(first_key) = map.keys().next().cloned() {
-                    map.remove(&first_key);
+                if let Some(evict_key) = map
+                    .iter()
+                    .min_by_key(|(_, s)| (s.window_start, s.curr_count))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&evict_key);
                 }
             }
         }
@@ -162,11 +166,22 @@ pub fn client_ip_from_headers(
         let xff_headers: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
         for val in xff_headers.into_iter().rev() {
             if let Ok(xff) = val.to_str() {
-                if xff.len() <= 2048 {
-                    for entry in xff.rsplit(',') {
-                        if let Some(ip) = parse_valid_ip(entry) {
-                            return ip.to_string();
-                        }
+                let tail = if xff.len() > 256 {
+                    let mut start = xff.len() - 256;
+                    while start < xff.len() && !xff.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    let slice = &xff[start..];
+                    match slice.find(',') {
+                        Some(comma) => &slice[comma + 1..],
+                        None => slice,
+                    }
+                } else {
+                    xff
+                };
+                for entry in tail.rsplit(',') {
+                    if let Some(ip) = parse_valid_ip(entry) {
+                        return ip.to_string();
                     }
                 }
             }
@@ -182,9 +197,17 @@ pub fn client_ip_from_headers(
         .unwrap_or_else(|| "anon".to_string())
 }
 
+pub fn sanitize_request_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(128)
+        .collect()
+}
+
 pub fn is_auth_locked_out(svc: &PlatformService, client_ip: &str) -> Option<u64> {
     let key = format!("auth_fail:{client_ip}");
-    let (limited, retry_after) = svc.rate_limiter().is_limited(&key, AUTH_FAIL_RPM);
+    let (limited, retry_after) = svc.auth_fail_limiter().is_limited(&key, AUTH_FAIL_RPM);
     if limited {
         Some(retry_after)
     } else {
@@ -194,7 +217,8 @@ pub fn is_auth_locked_out(svc: &PlatformService, client_ip: &str) -> Option<u64>
 
 pub fn record_auth_failure(svc: &PlatformService, client_ip: &str) {
     let key = format!("auth_fail:{client_ip}");
-    svc.rate_limiter().check_and_record(&key, AUTH_FAIL_RPM);
+    svc.auth_fail_limiter()
+        .check_and_record(&key, AUTH_FAIL_RPM);
 }
 
 #[derive(Debug, Serialize)]
@@ -233,8 +257,30 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Hash a route Basic Auth credential pair using domain-separated SHA-256.
-pub fn hash_basic_auth(user: &str, password: &str) -> String {
+const BASIC_AUTH_ROUNDS: usize = 10_000;
+
+fn compute_basic_auth_v2_digest(salt_bytes: &[u8], user: &str, password: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(salt_bytes).expect("HMAC accepts arbitrary salt");
+    mac.update(b"ferropod:basic-auth:v2:");
+    mac.update(user.as_bytes());
+    mac.update(b":");
+    mac.update(password.as_bytes());
+    let mut state = mac.finalize().into_bytes();
+    for _ in 1..BASIC_AUTH_ROUNDS {
+        let mut iter_mac =
+            <HmacSha256 as Mac>::new_from_slice(salt_bytes).expect("HMAC accepts arbitrary salt");
+        iter_mac.update(&state);
+        state = iter_mac.finalize().into_bytes();
+    }
+    hex::encode(state)
+}
+
+fn legacy_basic_auth_hash(user: &str, password: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(b"ferropod:basic-auth:v1:");
@@ -242,6 +288,15 @@ pub fn hash_basic_auth(user: &str, password: &str) -> String {
     hasher.update(b":");
     hasher.update(password.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// Hash a route Basic Auth credential pair using salted iterated HMAC-SHA256.
+pub fn hash_basic_auth(user: &str, password: &str) -> String {
+    use rand::RngCore;
+    let mut salt = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let digest = compute_basic_auth_v2_digest(&salt, user, password);
+    format!("v2:{}:{digest}", hex::encode(salt))
 }
 
 /// Verify HTTP `Authorization: Basic ...` header in constant time against stored credential hash.
@@ -276,7 +331,33 @@ pub fn verify_basic_auth(
     };
 
     // Always compute password hash and fixed-length username digests to prevent username timing leaks.
-    let actual_hash = hash_basic_auth(user, pass);
+    let (actual_cmp, expected_cmp) = if let Some(rest) = expected_hash.strip_prefix("v2:") {
+        if let Some((salt_hex, expected_hex)) = rest.split_once(':') {
+            let salt_bytes = hex::decode(salt_hex).unwrap_or_default();
+            if salt_bytes.len() == 16 && expected_hex.len() == 64 {
+                (
+                    compute_basic_auth_v2_digest(&salt_bytes, user, pass),
+                    expected_hex.to_string(),
+                )
+            } else {
+                (
+                    compute_basic_auth_v2_digest(&[0u8; 16], user, pass),
+                    String::new(),
+                )
+            }
+        } else {
+            (
+                compute_basic_auth_v2_digest(&[0u8; 16], user, pass),
+                String::new(),
+            )
+        }
+    } else {
+        (
+            legacy_basic_auth_hash(user, pass),
+            expected_hash.to_string(),
+        )
+    };
+
     let user_digest = Sha256::digest(user.as_bytes());
     let expected_user_digest = Sha256::digest(expected_user.as_bytes());
     let mut diff = 0u8;
@@ -285,12 +366,13 @@ pub fn verify_basic_auth(
     }
 
     let dummy_hash = [0u8; 64];
-    let (cmp_slice, len_mismatch) = if expected_hash.len() == actual_hash.len() {
-        (expected_hash.as_bytes(), 0u8)
-    } else {
-        (&dummy_hash[..], 1u8)
-    };
-    for (&a, &b) in actual_hash.as_bytes().iter().zip(cmp_slice.iter()) {
+    let (cmp_slice, len_mismatch) =
+        if expected_cmp.len() == actual_cmp.len() && !expected_cmp.is_empty() {
+            (expected_cmp.as_bytes(), 0u8)
+        } else {
+            (&dummy_hash[..], 1u8)
+        };
+    for (&a, &b) in actual_cmp.as_bytes().iter().zip(cmp_slice.iter()) {
         diff |= a ^ b;
     }
     (diff | len_mismatch) == 0
@@ -438,7 +520,8 @@ pub async fn access_log_middleware(
         .headers()
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+        .map(sanitize_request_id)
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("req_{}", Uuid::new_v4().simple()));
 
     if let Ok(hv) = HeaderValue::from_str(&req_id) {

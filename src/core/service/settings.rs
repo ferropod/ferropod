@@ -343,9 +343,9 @@ impl PlatformService {
             }
         }
 
-        let overrides = self.settings_overrides();
+        let mut overrides = self.settings_overrides();
         let defaults = self.default_platform_settings();
-        let effective = self.merge_settings(
+        let mut effective = self.merge_settings(
             &overrides,
             self.has_alert_webhook_secret.load(Ordering::Relaxed),
         );
@@ -361,6 +361,12 @@ impl PlatformService {
         let restart_required_for_tls =
             !rt.tls_active && effective.acme_enabled && self.config.tls.cert_path.is_none();
 
+        let is_readonly = matches!(caller.scope, TokenScope::Readonly);
+        if is_readonly {
+            overrides.alert_webhook_url = None;
+            effective.alert_webhook_url = None;
+        }
+
         let runtime = PlatformRuntimeInfo {
             version: crate::update::CURRENT_VERSION.to_string(),
             profile: format!("{:?}", self.config.profile),
@@ -368,29 +374,41 @@ impl PlatformService {
             https_bind: rt
                 .https_bind
                 .or_else(|| self.config.tls.https_bind.map(|a| a.to_string())),
-            data_dir: self.config.data_dir.to_string_lossy().to_string(),
+            data_dir: if is_readonly {
+                "[redacted]".to_string()
+            } else {
+                self.config.data_dir.to_string_lossy().to_string()
+            },
             tls_mode: rt.tls_mode,
             tls_active: rt.tls_active,
             tls_domains,
-            tls_cert_cache_dir: self.config.certs_dir().to_string_lossy().to_string(),
+            tls_cert_cache_dir: if is_readonly {
+                "[redacted]".to_string()
+            } else {
+                self.config.certs_dir().to_string_lossy().to_string()
+            },
             tls_reload_generation: rt.reload_generation,
             last_acme_event: rt.last_acme_event,
             last_acme_error: rt.last_acme_error,
             restart_required_for_tls,
             local_api_host: self.config.local_api.as_ref().map(|c| c.host.clone()),
             local_api_prefix: self.config.local_api.as_ref().map(|c| c.prefix.clone()),
-            local_api_upstream: self
-                .config
-                .local_api
-                .as_ref()
-                .map(|c| c.upstream.to_string()),
+            local_api_upstream: if is_readonly {
+                None
+            } else {
+                self.config
+                    .local_api
+                    .as_ref()
+                    .map(|c| c.upstream.to_string())
+            },
             tokio_worker_threads: self.config.tokio_worker_threads,
             max_concurrency: self.config.max_concurrency,
             queue_concurrency: self.config.queue_concurrency,
             max_open_user_dbs: self.config.max_open_user_dbs,
             max_blob_upload_bytes: self.config.max_blob_upload_bytes,
             wasm_cache_max_compiled: self.config.wasm_cache_max_compiled,
-            insecure_default_master_key: is_insecure_master_key(&self.config.master_key),
+            insecure_default_master_key: !is_readonly
+                && is_insecure_master_key(&self.config.master_key),
             memory_budget_bytes: detect_system_memory_bytes(),
             cpu_cores: detect_cpu_cores(),
         };

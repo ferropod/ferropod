@@ -230,7 +230,16 @@ impl PlatformService {
                     "max_concurrency must be at least 1".into(),
                 ));
             }
-            proj.max_concurrency = mc.clamp(1, 1024);
+            let clamped = mc.clamp(1, 1024);
+            if !caller.is_admin()
+                && clamped > self.config.max_concurrency as i64
+                && proj.max_concurrency != clamped
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise max_concurrency above platform limit".into(),
+                ));
+            }
+            proj.max_concurrency = clamped;
         }
         if let Some(t) = opts.timeout_ms {
             if t == 0 {
@@ -875,6 +884,16 @@ impl PlatformService {
             }
         }
         if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > crate::core::service::DEFAULT_ROUTE_IP_RPM)
+                && crate::core::service::DEFAULT_ROUTE_IP_RPM > 0
+                && route.rate_limit_rpm != Some(rpm)
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable route rate_limit_rpm above platform default"
+                        .into(),
+                ));
+            }
             route.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
         }
         if opts.clear_basic_auth == Some(true) {
@@ -962,9 +981,46 @@ impl PlatformService {
         let proj = self.get_project_internal(project_id_or_name).await?;
         Self::require_project_write(caller, &proj.id)?;
 
+        let eff = self.effective_settings();
+        let panel_domain = eff
+            .panel_domain
+            .as_deref()
+            .map(normalize_host)
+            .filter(|s| !s.is_empty());
+        let local_api_host = self
+            .config
+            .local_api
+            .as_ref()
+            .map(|c| normalize_host(&c.host))
+            .filter(|s| !s.is_empty());
+
+        if panel_domain.as_deref() == Some(norm_host.as_str())
+            && (matches!(caller.scope, TokenScope::Project(_)) || eff.restrict_panel_to_domain)
+        {
+            return Err(FerroError::Forbidden(format!(
+                "route host '{norm_host}' is reserved for panel_domain"
+            )));
+        }
+
         if matches!(caller.scope, TokenScope::Project(_)) {
-            if let Some(base_domain) = self
-                .effective_settings()
+            if local_api_host.as_deref() == Some(norm_host.as_str()) {
+                return Err(FerroError::Forbidden(format!(
+                    "route host '{norm_host}' is reserved for local_api"
+                )));
+            }
+            let bare_ip_host = norm_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&norm_host);
+            if norm_host == "localhost"
+                || norm_host.ends_with(".localhost")
+                || bare_ip_host.parse::<std::net::IpAddr>().is_ok()
+            {
+                return Err(FerroError::Forbidden(format!(
+                    "project token cannot bind localhost or IP literal host '{norm_host}'"
+                )));
+            }
+            if let Some(base_domain) = eff
                 .base_domain
                 .as_deref()
                 .map(normalize_host)
@@ -978,6 +1034,26 @@ impl PlatformService {
                 if !is_subdomain {
                     return Err(FerroError::Forbidden(format!(
                         "project route host '{norm_host}' must be a subdomain of base_domain '{base_domain}'"
+                    )));
+                }
+            }
+            let existing_routes = self.projects.list_routes().await?;
+            if !existing_routes.iter().any(|r| r.host == norm_host) {
+                const MAX_PROJECT_ROUTES: usize = 32;
+                const MAX_GLOBAL_ROUTES: usize = 256;
+                let proj_route_count = existing_routes
+                    .iter()
+                    .filter(|r| r.project_id == proj.id)
+                    .count();
+                if proj_route_count >= MAX_PROJECT_ROUTES {
+                    return Err(FerroError::RateLimited(format!(
+                        "project '{}' reached maximum route limit ({MAX_PROJECT_ROUTES})",
+                        proj.name
+                    )));
+                }
+                if existing_routes.len() >= MAX_GLOBAL_ROUTES {
+                    return Err(FerroError::RateLimited(format!(
+                        "platform reached maximum route limit ({MAX_GLOBAL_ROUTES})"
                     )));
                 }
             }
@@ -1026,6 +1102,10 @@ impl PlatformService {
         let proj = if let Some(pid_or_name) = project_id_or_name {
             let p = self.get_project_internal(pid_or_name).await?;
             Self::require_project_write(caller, &p.id)?;
+            if p.id != existing.project_id {
+                existing.canary_deployment_id = None;
+                existing.canary_weight = 0;
+            }
             existing.project_id = p.id.clone();
             p
         } else {
@@ -1253,14 +1333,25 @@ impl PlatformService {
                         drop(stream);
                         Box::pin(futures_util::stream::empty())
                     } else {
+                        const MAX_INVOKE_STATIC_BYTES: usize = 4 * 1024 * 1024;
                         let bytes = stream
                             .try_fold(Vec::new(), |mut acc, chunk| async move {
+                                if acc.len().saturating_add(chunk.len()) > MAX_INVOKE_STATIC_BYTES {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "static asset exceeded 4 MiB invoke limit",
+                                    ));
+                                }
                                 acc.extend_from_slice(&chunk);
                                 Ok(acc)
                             })
                             .await
                             .map_err(|e| {
-                                FerroError::Internal(anyhow::anyhow!("read static asset: {e}"))
+                                if e.kind() == std::io::ErrorKind::InvalidData {
+                                    FerroError::InvalidArgument(e.to_string())
+                                } else {
+                                    FerroError::Internal(anyhow::anyhow!("read static asset: {e}"))
+                                }
                             })?;
                         Box::pin(futures_util::stream::once(async move {
                             Ok::<_, std::io::Error>(Bytes::from(bytes))

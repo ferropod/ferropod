@@ -12,11 +12,11 @@ use axum::{
 use futures_util::stream::Stream;
 use serde::Deserialize;
 
-use crate::core::model::{AiProviderOpts, AlertWebhookOpts};
+use crate::core::model::{AiProviderOpts, AlertWebhookOpts, Caller};
 use crate::core::service::{AiProxyResult, PlatformService};
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
 
-use super::AuthQuery;
+use super::AuthCaller;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateAiProviderReq {
@@ -53,9 +53,8 @@ pub(super) struct AiUsageQuery {
 
 pub(super) async fn ai_list_providers(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.list_ai_providers(&caller).await.map_err(ApiError)?,
     ))
@@ -63,10 +62,9 @@ pub(super) async fn ai_list_providers(
 
 pub(super) async fn ai_create_provider(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateAiProviderReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let saved = svc
         .create_ai_provider(
             &caller,
@@ -91,11 +89,10 @@ pub(super) async fn ai_create_provider(
 
 pub(super) async fn ai_update_provider(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Json(req): Json<UpdateAiProviderReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let updated = svc
         .update_ai_provider(
             &caller,
@@ -120,10 +117,9 @@ pub(super) async fn ai_update_provider(
 
 pub(super) async fn ai_delete_provider(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_ai_provider(&caller, &name)
         .await
         .map_err(ApiError)?;
@@ -132,10 +128,9 @@ pub(super) async fn ai_delete_provider(
 
 pub(super) async fn ai_usage_summary(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Query(q): Query<AiUsageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let summary = svc
         .list_ai_usage(&caller, q.provider.as_deref(), q.limit.unwrap_or(50))
         .await
@@ -145,29 +140,27 @@ pub(super) async fn ai_usage_summary(
 
 pub(super) async fn ai_clear_cache(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let evicted = svc.clear_ai_cache(&caller).await.map_err(ApiError)?;
     Ok(Json(serde_json::json!({ "evicted": evicted })))
 }
 
 pub async fn ai_list_models(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let models = svc.list_ai_models(&caller).await.map_err(ApiError)?;
     Ok(Json(models))
 }
 
 async fn ai_proxy_inner(
     svc: PlatformService,
+    caller: Caller,
     headers: HeaderMap,
     subpath: &str,
     body: serde_json::Value,
 ) -> Result<axum::response::Response, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let requested = headers
         .get("x-ferropod-provider")
         .and_then(|v| v.to_str().ok())
@@ -211,25 +204,26 @@ async fn ai_proxy_inner(
 
 pub async fn ai_chat_completions(
     State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<axum::response::Response, ApiError> {
-    ai_proxy_inner(svc, headers, "chat/completions", body).await
+    ai_proxy_inner(svc, caller, headers, "chat/completions", body).await
 }
 
 pub async fn ai_embeddings(
     State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<axum::response::Response, ApiError> {
-    ai_proxy_inner(svc, headers, "embeddings", body).await
+    ai_proxy_inner(svc, caller, headers, "embeddings", body).await
 }
 
 pub(super) async fn alert_webhooks_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.list_alert_webhooks(&caller).await.map_err(ApiError)?,
     ))
@@ -237,10 +231,9 @@ pub(super) async fn alert_webhooks_list(
 
 pub(super) async fn alert_webhooks_create(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<AlertWebhookOpts>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let saved = svc
         .create_alert_webhook(&caller, req)
         .await
@@ -250,11 +243,10 @@ pub(super) async fn alert_webhooks_create(
 
 pub(super) async fn alert_webhooks_update(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<AlertWebhookOpts>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let updated = svc
         .update_alert_webhook(&caller, &id, req)
         .await
@@ -264,10 +256,9 @@ pub(super) async fn alert_webhooks_update(
 
 pub(super) async fn alert_webhooks_delete(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_alert_webhook(&caller, &id)
         .await
         .map_err(ApiError)?;
@@ -276,10 +267,9 @@ pub(super) async fn alert_webhooks_delete(
 
 pub(super) async fn alert_webhooks_test(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let res = svc
         .test_alert_webhook_by_id(&caller, &id)
         .await
@@ -289,9 +279,8 @@ pub(super) async fn alert_webhooks_test(
 
 pub(super) async fn realtime_list_channels(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let channels = svc
         .realtime_list_channels(&caller)
         .await
@@ -301,11 +290,9 @@ pub(super) async fn realtime_list_channels(
 
 pub async fn realtime_sse(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(channel): Path<String>,
-    Query(q): Query<AuthQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, q.token.as_deref()).await?;
     let (rx, permit) = svc
         .realtime_subscribe(&caller, &channel)
         .await
@@ -338,11 +325,10 @@ pub async fn realtime_sse(
 
 pub async fn realtime_publish(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(channel): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let (event, data) = if let Some(obj) = body.as_object() {
         if obj.contains_key("data") {
             (

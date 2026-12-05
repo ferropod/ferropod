@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
@@ -18,7 +18,9 @@ use crate::core::model::{
     Bindings, CronJobOpts, FerroError, ProjectOpts, RouteOpts, TargetEnv, TokenScope,
 };
 use crate::core::service::{CreateDeploymentInput, PlatformService};
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
+
+use super::AuthCaller;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateProjectReq {
@@ -170,18 +172,16 @@ pub(super) fn runtime_routes(prefix: &str) -> Router<PlatformService> {
 
 pub(super) async fn list_projects(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.list_projects(&caller).await.map_err(ApiError)?))
 }
 
 pub(super) async fn create_project(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateProjectReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let proj = svc
         .create_project_with_opts(
             &caller,
@@ -203,11 +203,10 @@ pub(super) async fn create_project(
 
 pub(super) async fn update_project(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<UpdateProjectReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let proj = svc
         .update_project(
             &caller,
@@ -229,29 +228,26 @@ pub(super) async fn update_project(
 
 pub(super) async fn get_project(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.get_project(&caller, &id).await.map_err(ApiError)?))
 }
 
 pub(super) async fn delete_project(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_project(&caller, &id).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn list_deployments(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.list_deployments(&caller, &id).await.map_err(ApiError)?,
     ))
@@ -259,11 +255,10 @@ pub(super) async fn list_deployments(
 
 pub(super) async fn create_deployment(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<CreateDeploymentReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let artifact_bytes = match req.artifact_base64 {
         Some(b64) if !b64.trim().is_empty() => {
             let decoded = base64::engine::general_purpose::STANDARD
@@ -304,11 +299,10 @@ pub(super) struct DeploymentEnvReq {
 
 pub(super) async fn create_deployment_with_env(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((id, deployment_id)): Path<(String, String)>,
     Json(req): Json<DeploymentEnvReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let deployment = svc
         .create_deployment_with_env(&caller, &id, &deployment_id, req.env)
         .await
@@ -318,11 +312,10 @@ pub(super) async fn create_deployment_with_env(
 
 pub(super) async fn upload_artifact(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((id, path)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let (artifact_path, precompiled, size) = svc
         .upload_project_artifact(&caller, &id, &path, body)
         .await
@@ -339,11 +332,10 @@ pub(super) async fn upload_artifact(
 
 pub(super) async fn invoke_project(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<InvokeProjectReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let started = Instant::now();
     let method = req.method.unwrap_or_else(|| "GET".to_string());
     let req_headers: Vec<(String, Vec<u8>)> = req
@@ -365,17 +357,28 @@ pub(super) async fn invoke_project(
         .await
         .map_err(ApiError)?;
 
+    const MAX_INVOKE_BODY_BYTES: usize = 4 * 1024 * 1024;
     let body_bytes = resp
         .body
         .try_fold(Vec::new(), |mut acc, chunk| async move {
+            if acc.len().saturating_add(chunk.len()) > MAX_INVOKE_BODY_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "response body exceeded 4 MiB invoke limit",
+                ));
+            }
             acc.extend_from_slice(&chunk);
             Ok(acc)
         })
         .await
         .map_err(|e| {
-            ApiError(FerroError::Internal(anyhow::anyhow!(
-                "read response body: {e}"
-            )))
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                ApiError(FerroError::InvalidArgument(e.to_string()))
+            } else {
+                ApiError(FerroError::Internal(anyhow::anyhow!(
+                    "read response body: {e}"
+                )))
+            }
         })?;
 
     let mut resp_headers = serde_json::Map::new();
@@ -397,11 +400,10 @@ pub(super) async fn invoke_project(
 
 pub(super) async fn promote_deployment(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<PromoteReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let dep = svc
         .promote_deployment_with_health(
             &caller,
@@ -416,11 +418,10 @@ pub(super) async fn promote_deployment(
 
 pub(super) async fn rollback_deployment(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<PromoteReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let dep = svc
         .rollback_deployment(&caller, &id, req.deployment_id.as_deref())
         .await
@@ -430,10 +431,9 @@ pub(super) async fn rollback_deployment(
 
 pub(super) async fn list_secrets(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(
         svc.list_secret_keys(&caller, &id).await.map_err(ApiError)?,
     ))
@@ -441,11 +441,10 @@ pub(super) async fn list_secrets(
 
 pub(super) async fn set_secret(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<SetSecretReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.set_secret(&caller, &id, &req.key, &req.value)
         .await
         .map_err(ApiError)?;
@@ -454,10 +453,9 @@ pub(super) async fn set_secret(
 
 pub(super) async fn delete_secret(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path((id, key)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_secret(&caller, &id, &key)
         .await
         .map_err(ApiError)?;
@@ -466,18 +464,16 @@ pub(super) async fn delete_secret(
 
 pub(super) async fn list_routes(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.list_routes(&caller).await.map_err(ApiError)?))
 }
 
 pub(super) async fn upsert_route(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<UpsertRouteReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let r = svc
         .upsert_route_with_opts(
             &caller,
@@ -502,11 +498,10 @@ pub(super) async fn upsert_route(
 
 pub(super) async fn update_route(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(host): Path<String>,
     Json(req): Json<UpdateRouteReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let r = svc
         .update_route_opts(
             &caller,
@@ -531,28 +526,25 @@ pub(super) async fn update_route(
 
 pub(super) async fn delete_route(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(host): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_route(&caller, &host).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn list_tokens(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.list_tokens(&caller).await.map_err(ApiError)?))
 }
 
 pub(super) async fn create_token(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateTokenReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let scope = TokenScope::parse(&req.scope).map_err(ApiError)?;
     let expires_at = match req.expires_in_days {
         Some(days) => {
@@ -577,10 +569,9 @@ pub(super) async fn create_token(
 
 pub(super) async fn revoke_token(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.revoke_token(&caller, &id).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -611,18 +602,16 @@ pub(super) struct UpdateCronReq {
 
 pub(super) async fn cron_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.list_cron_jobs(&caller).await.map_err(ApiError)?))
 }
 
 pub(super) async fn cron_create(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateCronReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let saved = svc
         .create_cron_job_with_opts(
             &caller,
@@ -645,11 +634,10 @@ pub(super) async fn cron_create(
 
 pub(super) async fn cron_update(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
     Json(req): Json<UpdateCronReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let updated = svc
         .update_cron_job_with_opts(
             &caller,
@@ -672,20 +660,18 @@ pub(super) async fn cron_update(
 
 pub(super) async fn cron_delete(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_cron_job(&caller, &id).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn cron_run(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let ran = svc.trigger_cron_job(&caller, &id).await.map_err(ApiError)?;
     Ok(Json(ran))
 }

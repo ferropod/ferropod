@@ -16,7 +16,7 @@ use tower_http::compression::CompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use uuid::Uuid;
 
-use crate::core::model::{RequestCtx, TargetEnv, WorkerHttpRequest};
+use crate::core::model::{FerroError, RequestCtx, TargetEnv, WorkerHttpRequest};
 use crate::core::service::{PlatformService, DEFAULT_ROUTE_IP_RPM};
 use crate::gateway::{
     blob_api::{self, etag_matches},
@@ -133,6 +133,20 @@ async fn host_route_handler(
     }
 
     let host = crate::gateway::extract_request_host(&req).unwrap_or("");
+    let norm_req_host = crate::core::service::normalize_host(host);
+    let eff_panel = svc.effective_settings();
+    if eff_panel.restrict_panel_to_domain {
+        if let Some(pd) = eff_panel
+            .panel_domain
+            .as_deref()
+            .map(crate::core::service::normalize_host)
+            .filter(|s| !s.is_empty())
+        {
+            if norm_req_host == pd {
+                return (StatusCode::NOT_FOUND, "route not found").into_response();
+            }
+        }
+    }
 
     let Some(route) = svc.lookup_route(host).await else {
         return (StatusCode::NOT_FOUND, "route not found").into_response();
@@ -233,9 +247,14 @@ async fn host_route_handler(
                 )
                     .into_response();
             };
-            let mut resp =
-                forward_dynamic_upstream(&svc, upstream, svc.config().max_blob_upload_bytes, req)
-                    .await;
+            let mut resp = forward_dynamic_upstream(
+                &svc,
+                upstream,
+                route.project_allow_private_outbound,
+                svc.config().max_blob_upload_bytes,
+                req,
+            )
+            .await;
             attach_rate_limit_headers(&mut resp, rate_info);
             return resp;
         }
@@ -355,9 +374,8 @@ async fn host_route_handler(
         let request_id = headers
             .get("x-request-id")
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
+            .map(crate::gateway::guard::sanitize_request_id)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
             .unwrap_or_else(|| format!("req_{}", Uuid::new_v4().simple()));
         let ctx = RequestCtx::new(route.project_id.clone(), request_id, dep.clone());
         let resp = match svc.invoke_worker_http(ctx, worker_req).await {
@@ -416,6 +434,9 @@ async fn host_route_handler(
                         (StatusCode::BAD_GATEWAY, "invalid worker response").into_response()
                     })
             }
+            Err(FerroError::RateLimited(msg)) => {
+                (StatusCode::TOO_MANY_REQUESTS, msg).into_response()
+            }
             Err(err) => {
                 let msg = err.to_string();
                 let code = if msg.contains("timed out") || msg.contains("interrupt") {
@@ -428,7 +449,10 @@ async fn host_route_handler(
         };
 
         let out = finalize_resp(resp);
-        if !is_canary && route.target_env == TargetEnv::Prod {
+        if !is_canary
+            && route.target_env == TargetEnv::Prod
+            && out.status() != StatusCode::TOO_MANY_REQUESTS
+        {
             let is_5xx = out.status().as_u16() >= 500;
             let eff = svc.effective_settings();
             if svc.health_tracker().record_outcome_with_policy(

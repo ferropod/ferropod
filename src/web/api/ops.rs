@@ -10,7 +10,6 @@ use axum::{
     },
     Json,
 };
-use bytes::Bytes;
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
@@ -19,10 +18,10 @@ use crate::core::model::{
     AutoBackupConfig, FerroError, LogQuery, PlatformSettingsPatch, TokenScope,
 };
 use crate::core::service::PlatformService;
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
 use crate::update;
 
-use super::AuthQuery;
+use super::AuthCaller;
 
 #[derive(Debug, Serialize)]
 pub(super) struct StatusResp {
@@ -47,9 +46,8 @@ pub(super) struct StatusResp {
 
 pub(super) async fn list_resource_groups(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let (runtimes, dbs, namespaces, queues, buckets, search_indexes) = tokio::try_join!(
         svc.list_projects(&caller),
         svc.list_user_dbs(&caller),
@@ -88,9 +86,8 @@ pub(super) async fn api_llms_txt() -> impl IntoResponse {
 
 pub(super) async fn status(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let (projects, routes, queues, buckets, dbs, kv_namespaces, search_indexes, ai_providers) =
         tokio::try_join!(
             svc.list_projects(&caller),
@@ -235,9 +232,13 @@ fn read_proc_open_fds() -> usize {
 
 pub(super) async fn metrics(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = authenticate_caller(&svc, &headers, None).await?;
+    if matches!(caller.scope, TokenScope::Project(_)) {
+        return Err(ApiError(FerroError::Forbidden(
+            "admin or readonly scope required for host metrics".into(),
+        )));
+    }
     let profile = format!("{:?}", svc.config().profile);
     let rss_bytes = read_proc_rss_bytes();
     let (mem_total_bytes, mem_avail_bytes) = read_proc_meminfo();
@@ -311,12 +312,16 @@ pub(super) async fn metrics(
 
 pub(super) async fn metrics_prometheus(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
     use std::fmt::Write as _;
     use std::sync::atomic::Ordering;
 
-    let caller = authenticate_caller(&svc, &headers, None).await?;
+    if matches!(caller.scope, TokenScope::Project(_)) {
+        return Err(ApiError(FerroError::Forbidden(
+            "admin or readonly scope required for host metrics".into(),
+        )));
+    }
     let uptime = process_start_instant().elapsed().as_secs();
     let rss = read_proc_rss_bytes();
     let open_fds = read_proc_open_fds();
@@ -493,9 +498,8 @@ fn scan_backup_dir(root: &std::path::Path, name: String) -> Option<BackupInfo> {
 
 pub(super) async fn list_backups(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -517,10 +521,9 @@ pub(super) async fn list_backups(
 
 pub(super) async fn create_backup(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateBackupReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -557,10 +560,9 @@ pub(super) async fn create_backup(
 
 pub(super) async fn delete_backup(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -608,11 +610,9 @@ async fn validate_backup_dir(
 
 pub(super) async fn download_backup(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
-    Query(q): Query<AuthQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, q.token.as_deref()).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -620,21 +620,52 @@ pub(super) async fn download_backup(
     }
     let target = validate_backup_dir(&svc, &name).await?;
     let archive_root = name.clone();
-    let gz_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let mut buf = Vec::new();
+    let tmp_dir = svc.config().data_dir.join(".tmp");
+    let tmp_path = tmp_dir.join(format!("backup_{}.tar.gz", uuid::Uuid::new_v4().simple()));
+    let tmp_path_clone = tmp_path.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        std::fs::create_dir_all(&tmp_dir)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let encoder = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path_clone)?;
+        let res = (|| -> anyhow::Result<()> {
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
             let mut builder = tar::Builder::new(encoder);
             builder.follow_symlinks(false);
             builder.append_dir_all(&archive_root, &target)?;
             let encoder = builder.into_inner()?;
-            encoder.finish()?;
+            let _file = encoder.finish()?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path_clone);
         }
-        Ok(buf)
+        res
     })
     .await
     .map_err(|e| ApiError(FerroError::Internal(anyhow::anyhow!("archive join: {e}"))))?
     .map_err(|e| ApiError(FerroError::Internal(anyhow::anyhow!("archive backup: {e}"))))?;
+
+    let file = match tokio::fs::File::open(&tmp_path).await {
+        Ok(f) => {
+            #[cfg(unix)]
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            f
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(ApiError(FerroError::Internal(anyhow::anyhow!(
+                "open backup archive: {e}"
+            ))));
+        }
+    };
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+    let body = axum::body::Body::from_stream(stream);
 
     let disposition = format!("attachment; filename=\"{name}.tar.gz\"");
     Ok((
@@ -646,7 +677,7 @@ pub(super) async fn download_backup(
             (axum::http::header::CONTENT_DISPOSITION, disposition),
             (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
         ],
-        Bytes::from(gz_bytes),
+        body,
     )
         .into_response())
 }
@@ -666,11 +697,10 @@ pub(super) struct RestoreBackupResp {
 
 pub(super) async fn restore_backup(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     req: Option<Json<RestoreBackupReq>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -697,9 +727,8 @@ pub(super) async fn restore_backup(
 
 pub(super) async fn get_backup_schedule(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let cfg = svc
         .get_auto_backup_config(&caller)
         .await
@@ -709,10 +738,9 @@ pub(super) async fn get_backup_schedule(
 
 pub(super) async fn update_backup_schedule(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<AutoBackupConfig>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let saved = svc
         .update_auto_backup_config(&caller, req)
         .await
@@ -722,23 +750,24 @@ pub(super) async fn update_backup_schedule(
 
 pub(super) async fn logs_query(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Query(q): Query<LogQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.query_logs(&caller, q).await.map_err(ApiError)?))
 }
 
 pub(super) async fn logs_stream(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
-    Query(q): Query<AuthQuery>,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, q.token.as_deref()).await?;
-    let stream = svc.subscribe_logs(&caller).into_stream().map(|entry| {
-        let json = serde_json::to_string(&entry).unwrap_or_default();
-        Ok(Event::default().data(json))
-    });
+    let stream = svc
+        .try_subscribe_logs(&caller)
+        .map_err(ApiError)?
+        .into_stream()
+        .map(|entry| {
+            let json = serde_json::to_string(&entry).unwrap_or_default();
+            Ok(Event::default().data(json))
+        });
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -765,10 +794,9 @@ fn default_true() -> bool {
 }
 
 pub(super) async fn system_info(
-    State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    State(_svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if matches!(caller.scope, TokenScope::Project(_)) {
         return Err(ApiError(FerroError::Forbidden(
             "admin or readonly scope required".into(),
@@ -783,10 +811,9 @@ pub(super) async fn system_info(
 }
 
 pub(super) async fn system_update_check(
-    State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    State(_svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -799,11 +826,10 @@ pub(super) async fn system_update_check(
 }
 
 pub(super) async fn system_releases(
-    State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    State(_svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
     Query(q): Query<ReleasesQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -816,11 +842,10 @@ pub(super) async fn system_releases(
 }
 
 pub(super) async fn system_update_apply(
-    State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    State(_svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<ApplyUpdateReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     if !caller.scope.allows_admin() {
         return Err(ApiError(FerroError::Forbidden(
             "admin scope required".into(),
@@ -860,19 +885,18 @@ pub(super) struct DnsCheckReq {
 
 pub(super) async fn get_platform_settings(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let bundle = svc.get_platform_settings(&caller).await.map_err(ApiError)?;
     Ok(Json(bundle))
 }
 
 pub(super) async fn update_platform_settings(
     State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
     headers: HeaderMap,
     Json(patch): Json<PlatformSettingsPatch>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let request_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -887,10 +911,9 @@ pub(super) async fn update_platform_settings(
 
 pub(super) async fn reset_platform_settings(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     body: Option<Json<ResetSettingsReq>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let section = body.and_then(|Json(r)| r.section);
     let bundle = svc
         .reset_platform_settings(&caller, section.as_deref())
@@ -901,10 +924,9 @@ pub(super) async fn reset_platform_settings(
 
 pub(super) async fn settings_dns_check(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<DnsCheckReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let res = svc
         .check_domain_dns(&caller, &req.domain, req.check_wildcard)
         .await
@@ -914,9 +936,8 @@ pub(super) async fn settings_dns_check(
 
 pub(super) async fn settings_test_alert(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let res = svc.test_alert_webhook(&caller).await.map_err(ApiError)?;
     Ok(Json(res))
 }

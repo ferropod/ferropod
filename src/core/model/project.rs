@@ -18,6 +18,8 @@ pub struct Bindings {
     #[serde(default)]
     pub search: HashMap<String, String>,
     #[serde(default)]
+    pub ai: HashMap<String, String>,
+    #[serde(default)]
     pub env: HashMap<String, String>,
 }
 
@@ -142,6 +144,7 @@ pub struct RouteOpts {
 pub struct RouteEntry {
     pub host: String,
     pub project_id: String,
+    pub project_allow_private_outbound: bool,
     pub target_env: TargetEnv,
     pub active_deployment: Option<Deployment>,
     pub proxy_prefix: Option<String>,

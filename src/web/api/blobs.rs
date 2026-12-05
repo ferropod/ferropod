@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::IntoResponse,
     Json,
 };
@@ -8,7 +8,9 @@ use serde::Deserialize;
 
 use crate::core::model::BucketOpts;
 use crate::core::service::PlatformService;
-use crate::gateway::guard::{authenticate_caller, ApiError};
+use crate::gateway::guard::ApiError;
+
+use super::AuthCaller;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateBucketReq {
@@ -64,18 +66,16 @@ fn default_presign_ttl() -> u64 {
 
 pub(super) async fn bucket_list(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     Ok(Json(svc.list_buckets(&caller).await.map_err(ApiError)?))
 }
 
 pub(super) async fn bucket_create(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Json(req): Json<CreateBucketReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let b = svc
         .create_bucket_with_opts(
             &caller,
@@ -100,11 +100,10 @@ pub(super) async fn bucket_create(
 
 pub(super) async fn bucket_update(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Json(req): Json<UpdateBucketReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let updated = svc
         .update_bucket_with_opts(
             &caller,
@@ -129,21 +128,19 @@ pub(super) async fn bucket_update(
 
 pub(super) async fn bucket_delete(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     svc.delete_bucket(&caller, &name).await.map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn bucket_presign(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Json(req): Json<PresignReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let (url, expires_at) = svc
         .presign_blob_url(&caller, &req.op, &name, &req.key, req.expires_secs)
         .await
@@ -155,11 +152,10 @@ pub(super) async fn bucket_presign(
 
 pub(super) async fn bucket_browse(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Query(q): Query<BrowseBucketQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let res = svc
         .browse_bucket(
             &caller,
@@ -175,11 +171,10 @@ pub(super) async fn bucket_browse(
 
 pub(super) async fn bucket_delete_prefix(
     State(svc): State<PlatformService>,
-    headers: HeaderMap,
+    AuthCaller(caller): AuthCaller,
     Path(name): Path<String>,
     Query(q): Query<DeleteBucketPrefixQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = authenticate_caller(&svc, &headers, None).await?;
     let (prefix, deleted) = svc
         .delete_objects_by_prefix(&caller, &name, &q.prefix)
         .await

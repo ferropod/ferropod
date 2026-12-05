@@ -190,6 +190,49 @@ impl Deref for PlatformService {
     }
 }
 
+pub(crate) struct OutboundSsrfResolver {
+    allow_private: bool,
+}
+
+impl reqwest::dns::Resolve for OutboundSsrfResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_end_matches('.').to_string();
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let host_lower = host.to_ascii_lowercase();
+            if !allow_private
+                && (host_lower == "localhost"
+                    || host_lower.ends_with(".localhost")
+                    || host_lower.ends_with(".internal")
+                    || host_lower.ends_with(".local"))
+            {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "outbound host prohibited",
+                ));
+                return Err(err);
+            }
+            let iter = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let mut addrs: Vec<std::net::SocketAddr> = iter
+                .filter(|sa| {
+                    !is_cloud_metadata_ip(sa.ip())
+                        && (allow_private || !is_prohibited_outbound_ip(sa.ip()))
+                })
+                .collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "no permitted outbound addresses",
+                ));
+                return Err(err);
+            }
+            addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+            let out: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(out)
+        })
+    }
+}
+
 /// Shared inner state backing [`PlatformService`].
 pub struct PlatformServiceInner {
     pub(crate) config: Config,
@@ -214,7 +257,10 @@ pub struct PlatformServiceInner {
     pub(crate) tls_runtime: Arc<std::sync::RwLock<TlsRuntimeState>>,
     pub(crate) tls_reload_tx: watch::Sender<u64>,
     pub(crate) realtime: Arc<RealtimeHub>,
-    pub(crate) ai_http_client: reqwest::Client,
+    pub(crate) ai_http_client_public: reqwest::Client,
+    pub(crate) ai_http_client_private: reqwest::Client,
+    pub(crate) proxy_http_client_public: reqwest::Client,
+    pub(crate) proxy_http_client_private: reqwest::Client,
     pub(crate) limits: PlatformLimits,
     pub(crate) caches: PlatformCaches,
 }
@@ -225,12 +271,33 @@ impl PlatformService {
         let http_concurrency = Arc::new(Semaphore::new(config.max_concurrency));
         let admin_concurrency =
             Arc::new(Semaphore::new((config.max_concurrency / 2).clamp(16, 256)));
-        let ai_http_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(16)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| FerroError::Internal(anyhow::anyhow!("failed to build AI client: {e}")))?;
+        let build_ai_client = |allow_private: bool| -> Result<reqwest::Client> {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(16)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(OutboundSsrfResolver { allow_private }))
+                .build()
+                .map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("failed to build AI client: {e}"))
+                })
+        };
+        let build_proxy_client = |allow_private: bool| -> Result<reqwest::Client> {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(Duration::from_secs(60))
+                .pool_max_idle_per_host(16)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(OutboundSsrfResolver { allow_private }))
+                .build()
+                .map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("failed to build proxy client: {e}"))
+                })
+        };
+        let ai_http_client_public = build_ai_client(false)?;
+        let ai_http_client_private = build_ai_client(true)?;
+        let proxy_http_client_public = build_proxy_client(false)?;
+        let proxy_http_client_private = build_proxy_client(true)?;
         let (max_open_readers, search_writer_threads) = match config.profile.resolve() {
             Profile::LowMem => (4usize, 1usize),
             Profile::Standard | Profile::Auto => (16usize, 2usize),
@@ -315,7 +382,10 @@ impl PlatformService {
             tls_runtime: Arc::new(std::sync::RwLock::new(initial_tls_state)),
             tls_reload_tx,
             realtime,
-            ai_http_client,
+            ai_http_client_public,
+            ai_http_client_private,
+            proxy_http_client_public,
+            proxy_http_client_private,
             limits: PlatformLimits {
                 http_concurrency,
                 admin_concurrency,
@@ -324,10 +394,16 @@ impl PlatformService {
                 search_concurrency: KeyedSemaphores::new(),
                 queue_concurrency: KeyedSemaphores::new(),
                 ai_concurrency: Arc::new(Semaphore::new(DEFAULT_AI_MAX_CONCURRENCY)),
+                ai_inflight_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
+                queue_rate_buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
                 alert_concurrency: Arc::new(Semaphore::new(8)),
                 alert_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
                 in_flight_crons: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 rate_limiter: Arc::new(crate::gateway::guard::SlidingWindowRateLimiter::default()),
+                auth_fail_limiter: Arc::new(
+                    crate::gateway::guard::SlidingWindowRateLimiter::default(),
+                ),
+                log_sse_slots: Arc::new(Semaphore::new(128)),
             },
             caches: PlatformCaches {
                 routes: RwLock::new(std::collections::HashMap::new()),
@@ -351,6 +427,26 @@ impl PlatformService {
 
     pub fn rate_limiter(&self) -> &Arc<crate::gateway::guard::SlidingWindowRateLimiter> {
         &self.limits.rate_limiter
+    }
+
+    pub fn auth_fail_limiter(&self) -> &Arc<crate::gateway::guard::SlidingWindowRateLimiter> {
+        &self.limits.auth_fail_limiter
+    }
+
+    pub fn proxy_http_client(&self, allow_private: bool) -> &reqwest::Client {
+        if allow_private {
+            &self.proxy_http_client_private
+        } else {
+            &self.proxy_http_client_public
+        }
+    }
+
+    pub fn ai_http_client(&self, allow_private: bool) -> &reqwest::Client {
+        if allow_private {
+            &self.ai_http_client_private
+        } else {
+            &self.ai_http_client_public
+        }
     }
 
     pub(crate) fn enforce_service_rate_limit(
@@ -403,7 +499,7 @@ impl PlatformService {
         let max_conc = self.config.db_max_concurrency.max(1);
         let sem = self.limits.db_concurrency.get_or_init(db_id, max_conc);
         self.acquire_timed_permit(
-            sem,
+            sem.semaphore(),
             format!("database '{db_name}' is busy (max concurrency {max_conc} reached)"),
         )
         .await
@@ -497,7 +593,7 @@ impl PlatformService {
             .search_concurrency
             .get_or_init(index_id, max_conc);
         self.acquire_timed_permit(
-            sem,
+            sem.semaphore(),
             format!("search index '{index_name}' is busy (max concurrency {max_conc} reached)"),
         )
         .await
@@ -580,8 +676,15 @@ impl PlatformService {
             }
         }
 
-        if let Err(e) = self.queue.reap_expired().await {
-            warn!(error = %e, "queue lease reaper error");
+        loop {
+            match self.queue.reap_expired().await {
+                Ok(n) if n >= 500 => tokio::time::sleep(Duration::from_millis(50)).await,
+                Ok(_) => break,
+                Err(e) => {
+                    warn!(error = %e, "queue lease reaper error");
+                    break;
+                }
+            }
         }
 
         loop {
@@ -982,9 +1085,9 @@ impl PlatformService {
             } else {
                 let _ = self.search.invalidate_cached_indexes().await;
                 let dest_search = self.config.search_indexes_dir();
-                tokio::fs::create_dir_all(&dest_search).await.map_err(|e| {
-                    FerroError::Internal(anyhow::anyhow!("create search dir: {e}"))
-                })?;
+                tokio::fs::create_dir_all(&dest_search)
+                    .await
+                    .map_err(|e| FerroError::Internal(anyhow::anyhow!("create search dir: {e}")))?;
                 for (src, idx_id) in staged_search_dirs {
                     copy_restore_dir(&src, &dest_search.join(&idx_id)).await?;
                     restored.push(format!("search/{idx_id}"));
@@ -1178,6 +1281,7 @@ impl PlatformService {
         let port = parsed.port_or_known_default().unwrap_or(80);
         let allow_private = self.effective_wasm_allow_private_outbound();
         let blocked_local_upstream = self.config.local_api.as_ref().map(|c| c.upstream);
+        let own_listeners = self.collect_own_listeners();
 
         if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
             if is_cloud_metadata_ip(ip) {
@@ -1185,14 +1289,15 @@ impl PlatformService {
                     "outbound requests to cloud metadata endpoints are prohibited".into(),
                 ));
             }
-            if let Some(blocked) = blocked_local_upstream {
-                if port == blocked.port()
-                    && canonical_outbound_ip(ip) == canonical_outbound_ip(blocked.ip())
-                {
-                    return Err(FerroError::Forbidden(
-                        "outbound requests to local_api upstream are prohibited".into(),
-                    ));
-                }
+            if is_blocked_listener_addr(
+                std::net::SocketAddr::new(ip, port),
+                &own_listeners,
+                blocked_local_upstream,
+            ) {
+                return Err(FerroError::Forbidden(
+                    "outbound requests to local platform or local_api listeners are prohibited"
+                        .into(),
+                ));
             }
             if !allow_private && is_prohibited_outbound_ip(ip) {
                 return Err(FerroError::Forbidden(format!(
@@ -1243,14 +1348,11 @@ impl PlatformService {
                     "outbound requests to cloud metadata endpoints are prohibited".into(),
                 ));
             }
-            if let Some(blocked) = blocked_local_upstream {
-                if addr.port() == blocked.port()
-                    && canonical_outbound_ip(addr.ip()) == canonical_outbound_ip(blocked.ip())
-                {
-                    return Err(FerroError::Forbidden(
-                        "outbound requests to local_api upstream are prohibited".into(),
-                    ));
-                }
+            if is_blocked_listener_addr(*addr, &own_listeners, blocked_local_upstream) {
+                return Err(FerroError::Forbidden(
+                    "outbound requests to local platform or local_api listeners are prohibited"
+                        .into(),
+                ));
             }
             if !allow_private && is_prohibited_outbound_ip(addr.ip()) {
                 return Err(FerroError::Forbidden(format!(
@@ -1266,6 +1368,51 @@ impl PlatformService {
             .unwrap_or(addrs[0]);
         Ok((parsed, Some((bare_host, pinned))))
     }
+    pub(crate) fn collect_own_listeners(&self) -> Vec<std::net::SocketAddr> {
+        let mut listeners = vec![self.config.bind_addr];
+        if let Some(https_bind) = self.config.tls.https_bind {
+            listeners.push(https_bind);
+        }
+        if let Some(rt_https) = self
+            .tls_runtime_snapshot()
+            .https_bind
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        {
+            if !listeners.contains(&rt_https) {
+                listeners.push(rt_https);
+            }
+        }
+        listeners
+    }
+}
+
+pub(crate) fn is_blocked_listener_addr(
+    addr: std::net::SocketAddr,
+    own_listeners: &[std::net::SocketAddr],
+    blocked_local_api: Option<std::net::SocketAddr>,
+) -> bool {
+    let ip = canonical_outbound_ip(addr.ip());
+    let is_loopback_ip = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    if let Some(blocked) = blocked_local_api {
+        if addr.port() == blocked.port()
+            && (ip == canonical_outbound_ip(blocked.ip())
+                || ((blocked.ip().is_unspecified() || blocked.ip().is_loopback())
+                    && is_loopback_ip))
+        {
+            return true;
+        }
+    }
+    own_listeners.iter().any(|listener| {
+        listener.port() != 0
+            && listener.port() == addr.port()
+            && (canonical_outbound_ip(listener.ip()) == ip
+                || (listener.ip().is_unspecified() && is_prohibited_outbound_ip(ip))
+                || (listener.ip().is_loopback() && is_loopback_ip))
+    })
 }
 
 pub(super) fn canonical_outbound_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
@@ -1283,6 +1430,35 @@ pub(super) fn canonical_outbound_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
                 let b7 = segs[7].to_be_bytes();
                 return std::net::IpAddr::V4(std::net::Ipv4Addr::new(b6[0], b6[1], b7[0], b7[1]));
             }
+            // 6to4 2002::/16
+            if segs[0] == 0x2002 {
+                return std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                ));
+            }
+            // Teredo 2001:0000::/32
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                return std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    !(segs[6] >> 8) as u8,
+                    !(segs[6] as u8),
+                    !(segs[7] >> 8) as u8,
+                    !(segs[7] as u8),
+                ));
+            }
+            // SIIT ::ffff:0:0:0/96 or IPv4-compatible ::/96
+            if segs[..6] == [0, 0, 0, 0, 0xffff, 0]
+                || (segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified())
+            {
+                return std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                ));
+            }
             std::net::IpAddr::V6(v6)
         }
         v4 @ std::net::IpAddr::V4(_) => v4,
@@ -1292,7 +1468,9 @@ pub(super) fn canonical_outbound_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
 pub(super) fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
     match canonical_outbound_ip(ip) {
         std::net::IpAddr::V4(v4) => {
-            v4.octets() == [169, 254, 169, 254] || v4.octets() == [100, 100, 100, 200]
+            v4.octets() == [169, 254, 169, 254]
+                || v4.octets() == [169, 254, 170, 2]
+                || v4.octets() == [100, 100, 100, 200]
         }
         std::net::IpAddr::V6(v6) => {
             // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
