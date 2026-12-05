@@ -50,6 +50,31 @@ fn cache_key_for(project_scope: &str, provider: &str, subpath: &str, body: &Valu
     hex::encode(hasher.finalize())
 }
 
+struct AiTokenReservation {
+    svc: PlatformService,
+    provider_name: String,
+    reserved: u64,
+}
+
+impl Drop for AiTokenReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let mut map = self
+                .svc
+                .limits
+                .ai_inflight_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = map.get_mut(&self.provider_name) {
+                *val = val.saturating_sub(self.reserved);
+                if *val == 0 {
+                    map.remove(&self.provider_name);
+                }
+            }
+        }
+    }
+}
+
 pub struct AiProxyResponse {
     pub status: u16,
     pub body: Value,
@@ -246,6 +271,7 @@ impl PlatformService {
         rec.provider.updated_at = Utc::now().timestamp_millis();
 
         let saved = self.registry.upsert_ai_provider(rec).await?;
+        self.caches.ai_cache.write().await.clear();
         self.audit(
             None,
             &caller.actor,
@@ -280,6 +306,7 @@ impl PlatformService {
         if !deleted {
             return Err(FerroError::NotFound(format!("ai provider '{name}'")));
         }
+        self.caches.ai_cache.write().await.clear();
         self.audit(
             None,
             &caller.actor,
@@ -397,6 +424,7 @@ impl PlatformService {
 
     async fn build_provider_request(
         &self,
+        caller: &Caller,
         rec: &AiProviderRecord,
         subpath: &str,
         body: &Value,
@@ -407,6 +435,14 @@ impl PlatformService {
                 if let Some(ref m) = rec.provider.default_model {
                     obj.insert("model".into(), Value::String(m.clone()));
                 }
+            }
+            if obj.get("stream").and_then(|v| v.as_bool()) == Some(true)
+                && !obj.contains_key("stream_options")
+            {
+                obj.insert(
+                    "stream_options".into(),
+                    serde_json::json!({ "include_usage": true }),
+                );
             }
         }
         let clean_subpath = subpath.trim_start_matches('/');
@@ -423,20 +459,14 @@ impl PlatformService {
             rec.provider.base_url.trim_end_matches('/'),
             clean_subpath
         );
-        let (validated_url, pinned_dns) = self.validate_outbound_request_url(&target_url).await?;
+        let (validated_url, _pinned_dns) = self
+            .validate_outbound_request_url(&target_url)
+            .await
+            .map_err(|e| Self::sanitize_ai_upstream_err(caller, e))?;
         let timeout_secs = rec.provider.timeout_secs.clamp(5, 600);
-        let client = if let Some((ref domain, addr)) = pinned_dns {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve(domain, addr)
-                .build()
-                .map_err(|e| {
-                    FerroError::Internal(anyhow::anyhow!("failed to build pinned AI client: {e}"))
-                })?
-        } else {
-            self.ai_http_client.clone()
-        };
+        let client = self
+            .ai_http_client(self.effective_wasm_allow_private_outbound())
+            .clone();
         let mut req = client
             .post(validated_url)
             .timeout(Duration::from_secs(timeout_secs))
@@ -451,18 +481,39 @@ impl PlatformService {
         Ok(req)
     }
 
+    fn sanitize_ai_upstream_err(caller: &Caller, err: FerroError) -> FerroError {
+        if caller.is_admin() {
+            return err;
+        }
+        match err {
+            FerroError::Forbidden(_) => {
+                FerroError::Forbidden("AI provider upstream destination prohibited".into())
+            }
+            FerroError::Internal(_) => {
+                FerroError::Internal(anyhow::anyhow!("AI provider upstream request failed"))
+            }
+            other => other,
+        }
+    }
+
     async fn invoke_single_ai_provider(
         &self,
+        caller: &Caller,
         rec: &AiProviderRecord,
         subpath: &str,
         body: &Value,
     ) -> Result<(u16, Value)> {
         let mut resp = self
-            .build_provider_request(rec, subpath, body)
+            .build_provider_request(caller, rec, subpath, body)
             .await?
             .send()
             .await
-            .map_err(|e| FerroError::Internal(anyhow::anyhow!("upstream connect failed: {e}")))?;
+            .map_err(|e| {
+                Self::sanitize_ai_upstream_err(
+                    caller,
+                    FerroError::Internal(anyhow::anyhow!("upstream connect failed: {e}")),
+                )
+            })?;
         if let Some(cl) = resp.content_length() {
             if cl > MAX_AI_RESPONSE_BYTES as u64 {
                 return Err(FerroError::Internal(anyhow::anyhow!(
@@ -472,11 +523,12 @@ impl PlatformService {
         }
         let status = resp.status().as_u16();
         let mut raw_body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| FerroError::Internal(anyhow::anyhow!("read upstream body failed: {e}")))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            Self::sanitize_ai_upstream_err(
+                caller,
+                FerroError::Internal(anyhow::anyhow!("read upstream body failed: {e}")),
+            )
+        })? {
             if raw_body.len().saturating_add(chunk.len()) > MAX_AI_RESPONSE_BYTES {
                 return Err(FerroError::Internal(anyhow::anyhow!(
                     "upstream AI response exceeded 16 MiB limit"
@@ -492,18 +544,28 @@ impl PlatformService {
 
     async fn send_streaming_ai_provider(
         &self,
+        caller: &Caller,
         rec: &AiProviderRecord,
         subpath: &str,
         body: &Value,
     ) -> Result<reqwest::Response> {
-        self.build_provider_request(rec, subpath, body)
+        self.build_provider_request(caller, rec, subpath, body)
             .await?
             .send()
             .await
-            .map_err(|e| FerroError::Internal(anyhow::anyhow!("upstream connect failed: {e}")))
+            .map_err(|e| {
+                Self::sanitize_ai_upstream_err(
+                    caller,
+                    FerroError::Internal(anyhow::anyhow!("upstream connect failed: {e}")),
+                )
+            })
     }
 
-    async fn enforce_ai_limits(&self, primary: &AiProviderRecord) -> Result<()> {
+    async fn enforce_ai_limits(
+        &self,
+        primary: &AiProviderRecord,
+        body: &Value,
+    ) -> Result<AiTokenReservation> {
         self.enforce_service_rate_limit(
             &format!("ai:{}", primary.provider.name),
             primary.provider.rate_limit_rpm,
@@ -516,7 +578,22 @@ impl PlatformService {
                 .registry
                 .sum_ai_tokens_since(&primary.provider.name, month_start_ms())
                 .await?;
-            if used >= budget {
+            let est = body
+                .get("max_tokens")
+                .or_else(|| body.get("max_completion_tokens"))
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .unwrap_or(1024)
+                .min(128_000);
+            let mut map = self
+                .limits
+                .ai_inflight_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let inflight = map.get(&primary.provider.name).copied().unwrap_or(0);
+            let committed = used.saturating_add(inflight);
+            if committed >= budget {
+                drop(map);
                 self.fire_alert(
                     "ai_budget_exceeded",
                     format!(
@@ -526,6 +603,7 @@ impl PlatformService {
                     serde_json::json!({
                         "provider": primary.provider.name,
                         "used_tokens": used,
+                        "inflight_tokens": inflight,
                         "monthly_token_budget": budget,
                     }),
                 );
@@ -534,8 +612,19 @@ impl PlatformService {
                     primary.provider.name
                 )));
             }
+            let reserve = est.min(budget.saturating_sub(committed)).max(1);
+            *map.entry(primary.provider.name.clone()).or_insert(0) += reserve;
+            return Ok(AiTokenReservation {
+                svc: self.clone(),
+                provider_name: primary.provider.name.clone(),
+                reserved: reserve,
+            });
         }
-        Ok(())
+        Ok(AiTokenReservation {
+            svc: self.clone(),
+            provider_name: primary.provider.name.clone(),
+            reserved: 0,
+        })
     }
 
     pub async fn ai_proxy(
@@ -572,7 +661,6 @@ impl PlatformService {
             ));
         }
         let primary = self.resolve_provider_record(requested_provider).await?;
-        self.enforce_ai_limits(&primary).await?;
         let _ai_permit = self
             .acquire_timed_permit(
                 self.limits.ai_concurrency.clone(),
@@ -582,6 +670,7 @@ impl PlatformService {
                 ),
             )
             .await?;
+        let _budget_guard = self.enforce_ai_limits(&primary, &body).await?;
 
         let is_stream = body
             .get("stream")
@@ -589,55 +678,68 @@ impl PlatformService {
             .unwrap_or(false);
         if is_stream {
             return self
-                .ai_proxy_stream(caller, primary, subpath, body, _ai_permit)
+                .ai_proxy_stream(caller, primary, subpath, body, _ai_permit, _budget_guard)
                 .await
                 .map(AiProxyResult::Stream);
         }
 
         let cache_enabled = primary.provider.cache_ttl_secs > 0;
-        let project_scope = caller.project_id().unwrap_or("global");
-        let ckey = cache_key_for(project_scope, &primary.provider.name, subpath, &body);
+        let project_scope = match caller.project_id() {
+            Some(pid) => format!("proj:{pid}"),
+            None => "admin:global".to_string(),
+        };
+        let ckey = cache_key_for(&project_scope, &primary.provider.name, subpath, &body);
         let now_ms = Utc::now().timestamp_millis();
 
         if cache_enabled {
-            let cache = self.caches.ai_cache.read().await;
-            if let Some((exp_ms, cached_val)) = cache.get(&ckey) {
-                if now_ms < *exp_ms {
-                    let model = cached_val
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                        .or_else(|| primary.provider.default_model.clone());
-                    let _ = self
-                        .registry
-                        .record_ai_usage(&AiUsageRecord {
-                            id: 0,
-                            provider_name: primary.provider.name.clone(),
-                            project_id: caller.project_id().map(str::to_string),
-                            model,
-                            prompt_tokens: 0,
-                            completion_tokens: 0,
-                            total_tokens: 0,
-                            cached: true,
-                            status: 200,
-                            latency_ms: 0,
-                            created_at: now_ms,
-                        })
-                        .await;
-                    return Ok(AiProxyResult::Json(AiProxyResponse {
-                        status: 200,
-                        body: cached_val.clone(),
-                        provider_name: primary.provider.name,
+            let cached_hit = {
+                let cache = self.caches.ai_cache.read().await;
+                cache
+                    .get(&ckey)
+                    .and_then(|(exp_ms, cached_prov, cached_val)| {
+                        if now_ms < *exp_ms {
+                            Some((cached_prov.clone(), cached_val.clone()))
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some((cached_prov, cached_val)) = cached_hit {
+                let model = cached_val
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| primary.provider.default_model.clone());
+                let _ = self
+                    .registry
+                    .record_ai_usage(&AiUsageRecord {
+                        id: 0,
+                        provider_name: cached_prov.clone(),
+                        project_id: caller.project_id().map(str::to_string),
+                        model,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
                         cached: true,
-                    }));
-                }
+                        status: 200,
+                        latency_ms: 0,
+                        created_at: now_ms,
+                    })
+                    .await;
+                return Ok(AiProxyResult::Json(AiProxyResponse {
+                    status: 200,
+                    body: cached_val,
+                    provider_name: cached_prov,
+                    cached: true,
+                }));
             }
         }
 
         let started = Instant::now();
         let mut active = primary.clone();
+        let mut _fb_budget_guard: Option<AiTokenReservation> = None;
         let (status, resp_val) = match self
-            .invoke_single_ai_provider(&primary, subpath, &body)
+            .invoke_single_ai_provider(caller, &primary, subpath, &body)
             .await
         {
             Ok((st, val)) if st < 500 => (st, val),
@@ -645,9 +747,9 @@ impl PlatformService {
                 if let Some(ref fb_name) = primary.provider.fallback_provider {
                     if let Ok(Some(fb_rec)) = self.registry.get_ai_provider(fb_name).await {
                         if fb_rec.provider.enabled {
-                            self.enforce_ai_limits(&fb_rec).await?;
+                            _fb_budget_guard = Some(self.enforce_ai_limits(&fb_rec, &body).await?);
                             match self
-                                .invoke_single_ai_provider(&fb_rec, subpath, &body)
+                                .invoke_single_ai_provider(caller, &fb_rec, subpath, &body)
                                 .await
                             {
                                 Ok((st2, val2)) => {
@@ -661,9 +763,12 @@ impl PlatformService {
                                     return Err(FerroError::InvalidArgument(msg));
                                 }
                                 Err(e2) => {
-                                    return Err(FerroError::Internal(anyhow::anyhow!(
-                                        "primary and fallback AI providers failed: {e2}"
-                                    )));
+                                    return Err(Self::sanitize_ai_upstream_err(
+                                        caller,
+                                        FerroError::Internal(anyhow::anyhow!(
+                                            "primary and fallback AI providers failed: {e2}"
+                                        )),
+                                    ));
                                 }
                             }
                         } else {
@@ -724,7 +829,7 @@ impl PlatformService {
             let mut cache = self.caches.ai_cache.write().await;
             if cache.len() >= 512 {
                 let cutoff = Utc::now().timestamp_millis();
-                cache.retain(|_, (exp, _)| *exp > cutoff);
+                cache.retain(|_, (exp, _, _)| *exp > cutoff);
                 if cache.len() >= 512 {
                     if let Some(first_k) = cache.keys().next().cloned() {
                         cache.remove(&first_k);
@@ -733,7 +838,7 @@ impl PlatformService {
             }
             let exp =
                 Utc::now().timestamp_millis() + (primary.provider.cache_ttl_secs as i64 * 1000);
-            cache.insert(ckey, (exp, resp_val.clone()));
+            cache.insert(ckey, (exp, active.provider.name.clone(), resp_val.clone()));
         }
 
         Ok(AiProxyResult::Json(AiProxyResponse {
@@ -751,12 +856,14 @@ impl PlatformService {
         subpath: &str,
         body: Value,
         _ai_permit: OwnedSemaphorePermit,
+        budget_guard: AiTokenReservation,
     ) -> Result<AiProxyStreamResponse> {
         let started = Instant::now();
         let mut active = primary.clone();
+        let mut fb_budget_guard: Option<AiTokenReservation> = None;
 
         let upstream = match self
-            .send_streaming_ai_provider(&primary, subpath, &body)
+            .send_streaming_ai_provider(caller, &primary, subpath, &body)
             .await
         {
             Ok(resp) if resp.status().as_u16() < 500 => resp,
@@ -764,9 +871,9 @@ impl PlatformService {
                 if let Some(ref fb_name) = primary.provider.fallback_provider {
                     if let Ok(Some(fb_rec)) = self.registry.get_ai_provider(fb_name).await {
                         if fb_rec.provider.enabled {
-                            self.enforce_ai_limits(&fb_rec).await?;
+                            fb_budget_guard = Some(self.enforce_ai_limits(&fb_rec, &body).await?);
                             match self
-                                .send_streaming_ai_provider(&fb_rec, subpath, &body)
+                                .send_streaming_ai_provider(caller, &fb_rec, subpath, &body)
                                 .await
                             {
                                 Ok(resp2) => {
@@ -780,9 +887,12 @@ impl PlatformService {
                                     return Err(FerroError::InvalidArgument(msg));
                                 }
                                 Err(e2) => {
-                                    return Err(FerroError::Internal(anyhow::anyhow!(
-                                        "primary and fallback AI providers failed: {e2}"
-                                    )));
+                                    return Err(Self::sanitize_ai_upstream_err(
+                                        caller,
+                                        FerroError::Internal(anyhow::anyhow!(
+                                            "primary and fallback AI providers failed: {e2}"
+                                        )),
+                                    ));
                                 }
                             }
                         } else {
@@ -812,6 +922,7 @@ impl PlatformService {
             .map(str::to_owned)
             .or_else(|| active.provider.default_model.clone());
         let project_id = caller.project_id().map(str::to_string);
+        let prompt_chars = body.to_string().len() as u64;
         let svc = self.clone();
 
         let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(32);
@@ -819,16 +930,34 @@ impl PlatformService {
         let provider_for_task = provider_name.clone();
         tokio::spawn(async move {
             let _permit = _ai_permit;
+            let _budget_guard = budget_guard;
+            let _fb_budget_guard = fb_budget_guard;
             let mut sse_buf = String::new();
             let mut discard_until_newline = false;
             let mut prompt_tokens = 0u64;
             let mut completion_tokens = 0u64;
             let mut total_tokens = 0u64;
+            let mut completion_bytes = 0u64;
             let mut model_seen: Option<String> = None;
+            let mut client_disconnected = false;
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
 
             loop {
-                match resp.chunk().await {
+                let next_chunk = if let Some(deadline) = drain_deadline {
+                    match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                        Ok(res) => res,
+                        Err(_) => break,
+                    }
+                } else {
+                    resp.chunk().await
+                };
+
+                match next_chunk {
                     Ok(Some(chunk)) => {
+                        completion_bytes = completion_bytes.saturating_add(chunk.len() as u64);
+                        if completion_bytes > MAX_AI_RESPONSE_BYTES as u64 {
+                            break;
+                        }
                         if let Ok(mut text) = std::str::from_utf8(&chunk) {
                             if discard_until_newline {
                                 match text.find('\n') {
@@ -874,7 +1003,12 @@ impl PlatformService {
                                 }
                             }
                         }
-                        if tx.send(Ok(chunk)).await.is_err() {
+                        if !client_disconnected && tx.send(Ok(chunk)).await.is_err() {
+                            client_disconnected = true;
+                            drain_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                        }
+                        if client_disconnected && total_tokens > 0 {
                             break;
                         }
                     }
@@ -894,10 +1028,20 @@ impl PlatformService {
                         break;
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                        if !client_disconnected {
+                            let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                        }
                         break;
                     }
                 }
+            }
+
+            if (200..300).contains(&status) && total_tokens == 0 {
+                let est_prompt = (prompt_chars / 4).max(1);
+                let est_completion = (completion_bytes / 4).max(1);
+                prompt_tokens = est_prompt;
+                completion_tokens = est_completion;
+                total_tokens = est_prompt.saturating_add(est_completion);
             }
 
             let latency_ms = started.elapsed().as_millis() as u64;

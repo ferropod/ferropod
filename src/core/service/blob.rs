@@ -244,6 +244,16 @@ impl PlatformService {
             .resolve_resource_owner(caller, opts.project_id.as_deref(), "buckets")
             .await?;
         opts.project_id = resolved_pid.clone();
+        if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_BLOB_RATE_LIMIT_RPM)
+                && super::DEFAULT_BLOB_RATE_LIMIT_RPM > 0
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable bucket rate_limit_rpm".into(),
+                ));
+            }
+        }
         opts.rate_limit_rpm = opts.rate_limit_rpm.filter(|v| *v > 0);
         opts.cache_control = validate_bucket_header_opt(opts.cache_control, "cache_control")?;
         opts.cors_origins = validate_bucket_header_opt(opts.cors_origins, "cors_origins")?;
@@ -286,10 +296,38 @@ impl PlatformService {
             };
         }
         if let Some(mos) = opts.max_object_size_mb {
-            meta.max_object_size_mb = if mos == 0 { None } else { Some(mos) };
+            if mos == 0 {
+                if !caller.is_admin() && meta.max_object_size_mb.is_some() {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to clear bucket max_object_size_mb".into(),
+                    ));
+                }
+                meta.max_object_size_mb = None;
+            } else {
+                if !caller.is_admin() && meta.max_object_size_mb.is_some_and(|prev| mos > prev) {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise bucket max_object_size_mb".into(),
+                    ));
+                }
+                meta.max_object_size_mb = Some(mos);
+            }
         }
         if let Some(q) = opts.quota_mb {
-            meta.quota_mb = if q == 0 { None } else { Some(q) };
+            if q == 0 {
+                if !caller.is_admin() && meta.quota_mb.is_some() {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to clear bucket quota_mb".into(),
+                    ));
+                }
+                meta.quota_mb = None;
+            } else {
+                if !caller.is_admin() && meta.quota_mb.is_some_and(|prev| q > prev) {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise bucket quota_mb".into(),
+                    ));
+                }
+                meta.quota_mb = Some(q);
+            }
         }
         if let Some(act) = opts.allowed_content_types {
             let trimmed = act.trim();
@@ -306,6 +344,15 @@ impl PlatformService {
             meta.cors_origins = validate_bucket_header_opt(Some(cors), "cors_origins")?;
         }
         if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_BLOB_RATE_LIMIT_RPM)
+                && super::DEFAULT_BLOB_RATE_LIMIT_RPM > 0
+                && meta.rate_limit_rpm != Some(rpm)
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable bucket rate_limit_rpm".into(),
+                ));
+            }
             meta.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
         }
         self.objects.update_bucket(&meta).await?;

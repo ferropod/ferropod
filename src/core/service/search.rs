@@ -110,8 +110,30 @@ impl PlatformService {
             .resolve_resource_owner(caller, opts.project_id.as_deref(), "search indexes")
             .await?;
         opts.project_id = resolved_pid.clone();
-        if opts.writer_budget_mb.is_none() {
-            opts.writer_budget_mb = Some(self.config.search_default_writer_budget_mb);
+        match opts.writer_budget_mb {
+            Some(wb) if wb > 0 => {
+                let clamped = wb.clamp(1, 512);
+                if !caller.is_admin() && clamped > self.config.search_default_writer_budget_mb {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise writer_budget_mb above platform limit"
+                            .into(),
+                    ));
+                }
+                opts.writer_budget_mb = Some(clamped);
+            }
+            _ => {
+                opts.writer_budget_mb = Some(self.config.search_default_writer_budget_mb);
+            }
+        }
+        if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_SERVICE_RATE_LIMIT_RPM)
+                && super::DEFAULT_SERVICE_RATE_LIMIT_RPM > 0
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable search rate_limit_rpm".into(),
+                ));
+            }
         }
 
         let meta = self.search.create_index_with_opts(name, opts).await?;
@@ -160,7 +182,17 @@ impl PlatformService {
         }
         if let Some(wb) = opts.writer_budget_mb {
             if wb > 0 {
-                meta.writer_budget_mb = wb.clamp(1, 512);
+                let clamped = wb.clamp(1, 512);
+                if !caller.is_admin()
+                    && clamped > self.config.search_default_writer_budget_mb
+                    && meta.writer_budget_mb != clamped
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise writer_budget_mb above platform limit"
+                            .into(),
+                    ));
+                }
+                meta.writer_budget_mb = clamped;
             }
         }
         if let Some(excl) = opts.exclude_from_snapshot {
@@ -170,6 +202,15 @@ impl PlatformService {
             meta.max_docs = if md == 0 { None } else { Some(md) };
         }
         if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_SERVICE_RATE_LIMIT_RPM)
+                && super::DEFAULT_SERVICE_RATE_LIMIT_RPM > 0
+                && meta.rate_limit_rpm != Some(rpm)
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable search rate_limit_rpm".into(),
+                ));
+            }
             meta.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
         }
         if let Some(schema) = opts.schema {

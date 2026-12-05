@@ -82,6 +82,16 @@ impl PlatformService {
                 "kv namespace name cannot be empty".into(),
             ));
         }
+        if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_KV_RATE_LIMIT_RPM)
+                && super::DEFAULT_KV_RATE_LIMIT_RPM > 0
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable kv rate_limit_rpm".into(),
+                ));
+            }
+        }
         let resolved_pid = self
             .resolve_resource_owner(caller, opts.project_id.as_deref(), "kv namespaces")
             .await?;
@@ -138,12 +148,49 @@ impl PlatformService {
             meta.default_ephemeral = eph;
         }
         if let Some(mvb) = opts.max_value_bytes {
-            meta.max_value_bytes = if mvb == 0 { None } else { Some(mvb) };
+            if mvb == 0 {
+                if !caller.is_admin() && meta.max_value_bytes.is_some() {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to clear kv max_value_bytes".into(),
+                    ));
+                }
+                meta.max_value_bytes = None;
+            } else {
+                if !caller.is_admin() && meta.max_value_bytes.is_some_and(|prev| mvb > prev) {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise kv max_value_bytes".into(),
+                    ));
+                }
+                meta.max_value_bytes = Some(mvb);
+            }
         }
         if let Some(mk) = opts.max_keys {
-            meta.max_keys = if mk == 0 { None } else { Some(mk) };
+            if mk == 0 {
+                if !caller.is_admin() && meta.max_keys.is_some() {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to clear kv max_keys".into(),
+                    ));
+                }
+                meta.max_keys = None;
+            } else {
+                if !caller.is_admin() && meta.max_keys.is_some_and(|prev| mk > prev) {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise kv max_keys".into(),
+                    ));
+                }
+                meta.max_keys = Some(mk);
+            }
         }
         if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_KV_RATE_LIMIT_RPM)
+                && super::DEFAULT_KV_RATE_LIMIT_RPM > 0
+                && meta.rate_limit_rpm != Some(rpm)
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable kv rate_limit_rpm".into(),
+                ));
+            }
             meta.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
         }
         self.registry.update_kv_namespace(&meta).await?;

@@ -283,11 +283,70 @@ impl PlatformService {
         if let Some(ref jm) = opts.journal_mode {
             opts.journal_mode = Some(normalize_user_db_journal_mode(jm)?);
         }
+        if let Some(cs) = opts.cache_size_kb.filter(|v| *v > 0) {
+            let clamped = cs.clamp(1024, 262_144);
+            if !caller.is_admin() && clamped > self.config.db_cache_size_kb {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise cache_size_kb above platform limit".into(),
+                ));
+            }
+            opts.cache_size_kb = Some(clamped);
+        }
+        if let Some(ms) = opts.max_size_mb.filter(|v| *v > 0) {
+            let clamped = ms.clamp(1, 10_240);
+            if !caller.is_admin()
+                && self.config.db_default_max_size_mb > 0
+                && clamped > self.config.db_default_max_size_mb
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise max_size_mb above platform limit".into(),
+                ));
+            }
+            opts.max_size_mb = Some(clamped);
+        }
+        if let Some(qt) = opts.query_timeout_ms.filter(|v| *v > 0) {
+            let clamped = qt.clamp(100, 300_000);
+            if !caller.is_admin() && clamped > 15_000 {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise query_timeout_ms above platform limit".into(),
+                ));
+            }
+            opts.query_timeout_ms = Some(clamped);
+        }
+        if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_SERVICE_RATE_LIMIT_RPM)
+                && super::DEFAULT_SERVICE_RATE_LIMIT_RPM > 0
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable database rate_limit_rpm".into(),
+                ));
+            }
+        }
         let init_sql = opts
             .init_sql
             .take()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+
+        let init_stmts: Vec<(String, Vec<SqlValue>)> = if let Some(sql) = init_sql {
+            let stmts: Vec<(String, Vec<SqlValue>)> = sql
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.to_owned(), Vec::new()))
+                .collect();
+            let max_stmts = self.config.db_max_batch_statements.max(1);
+            if stmts.len() > max_stmts {
+                return Err(FerroError::InvalidArgument(format!(
+                    "init_sql has {} statements (max {max_stmts})",
+                    stmts.len()
+                )));
+            }
+            stmts
+        } else {
+            Vec::new()
+        };
 
         let id = format!("db_{}", Uuid::new_v4().simple());
         self.registry
@@ -297,19 +356,22 @@ impl PlatformService {
             let _ = self.registry.delete_user_db(&id).await;
             return Err(e);
         }
-        if let Some(sql) = init_sql {
-            let stmts: Vec<String> = sql
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            for stmt in stmts {
-                if let Err(e) = self.db.execute_batch(&id, vec![(stmt, Vec::new())]).await {
-                    let _ = self.db.delete_db(&id).await;
-                    let _ = self.registry.delete_user_db(&id).await;
-                    return Err(e);
-                }
+        if !init_stmts.is_empty() {
+            let _permit = self.acquire_db_permit(&id, name).await;
+            let exec_res = match _permit {
+                Ok(_p) => tokio::time::timeout(
+                    Duration::from_millis(15_000),
+                    self.db.execute_batch(&id, init_stmts),
+                )
+                .await
+                .map_err(|_| FerroError::InvalidArgument("init_sql execution timed out".into()))
+                .and_then(|r| r),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = exec_res {
+                let _ = self.db.delete_db(&id).await;
+                let _ = self.registry.delete_user_db(&id).await;
+                return Err(e);
             }
         }
         self.invalidate_db_meta_cache();
@@ -350,18 +412,66 @@ impl PlatformService {
             meta.max_rows = if mr == 0 { None } else { Some(mr) };
         }
         if let Some(ms) = opts.max_size_mb {
-            meta.max_size_mb = if ms == 0 { None } else { Some(ms) };
+            if ms == 0 {
+                if !caller.is_admin()
+                    && meta.max_size_mb.is_some()
+                    && self.config.db_default_max_size_mb > 0
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to clear database max_size_mb".into(),
+                    ));
+                }
+                meta.max_size_mb = None;
+            } else {
+                let clamped = ms.clamp(1, 10_240);
+                if !caller.is_admin()
+                    && self.config.db_default_max_size_mb > 0
+                    && clamped > self.config.db_default_max_size_mb
+                    && meta.max_size_mb != Some(clamped)
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise max_size_mb above platform limit".into(),
+                    ));
+                }
+                meta.max_size_mb = Some(clamped);
+            }
         }
         if let Some(fk) = opts.foreign_keys {
             meta.foreign_keys = fk;
         }
         if let Some(ro) = opts.read_only {
+            if !ro && meta.read_only && !caller.is_admin() {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to disable read_only on a database".into(),
+                ));
+            }
             meta.read_only = ro;
         }
         if let Some(qt) = opts.query_timeout_ms {
-            meta.query_timeout_ms = if qt == 0 { None } else { Some(qt) };
+            if qt == 0 {
+                meta.query_timeout_ms = None;
+            } else {
+                let clamped = qt.clamp(100, 300_000);
+                if !caller.is_admin() && clamped > 15_000 && meta.query_timeout_ms != Some(clamped)
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise query_timeout_ms above platform limit"
+                            .into(),
+                    ));
+                }
+                meta.query_timeout_ms = Some(clamped);
+            }
         }
         if let Some(rpm) = opts.rate_limit_rpm {
+            if !caller.is_admin()
+                && (rpm == 0 || rpm > super::DEFAULT_SERVICE_RATE_LIMIT_RPM)
+                && super::DEFAULT_SERVICE_RATE_LIMIT_RPM > 0
+                && meta.rate_limit_rpm != Some(rpm)
+            {
+                return Err(FerroError::Forbidden(
+                    "admin scope required to raise or disable database rate_limit_rpm".into(),
+                ));
+            }
             meta.rate_limit_rpm = if rpm == 0 { None } else { Some(rpm) };
         }
         let mut runtime_opts_changed = false;
@@ -373,7 +483,20 @@ impl PlatformService {
             }
         }
         if let Some(cs) = opts.cache_size_kb {
-            let next_cs = if cs == 0 { None } else { Some(cs) };
+            let next_cs = if cs == 0 {
+                None
+            } else {
+                let clamped = cs.clamp(1024, 262_144);
+                if !caller.is_admin()
+                    && clamped > self.config.db_cache_size_kb
+                    && meta.cache_size_kb != Some(clamped)
+                {
+                    return Err(FerroError::Forbidden(
+                        "admin scope required to raise cache_size_kb above platform limit".into(),
+                    ));
+                }
+                Some(clamped)
+            };
             if meta.cache_size_kb != next_cs {
                 meta.cache_size_kb = next_cs;
                 runtime_opts_changed = true;
@@ -647,11 +770,18 @@ impl PlatformService {
             meta.project_id.as_deref(),
             &format!("database '{}'", meta.name),
         )?;
+        let _permit = self.acquire_db_permit(&meta.id, &meta.name).await?;
+        let timeout_ms = meta.query_timeout_ms.filter(|t| *t > 0).unwrap_or(15_000);
         let mut indexes = self.registry.list_db_fts_indexes(&meta.id).await?;
         for idx in &mut indexes {
             if valid_sql_ident(&idx.table) {
                 let sql = format!("SELECT COUNT(*) FROM \"{}\"", idx.table);
-                if let Ok(qr) = self.db.query(&meta.id, &sql, vec![]).await {
+                if let Ok(Ok(qr)) = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    self.db.query(&meta.id, &sql, vec![]),
+                )
+                .await
+                {
                     if let Some(first_row) = qr.rows.first() {
                         if let Some(cnt) = first_row.first().and_then(|v| v.as_i64()) {
                             idx.rows_indexed = cnt.max(0) as usize;
@@ -817,49 +947,61 @@ impl PlatformService {
         let mut hits: Vec<DbFtsHit> = Vec::new();
         let mut rows_indexed = 0usize;
         let select_sql = format!("SELECT * FROM \"{}\"", idx.table);
-        self.db
-            .visit_rows(&meta.id, &select_sql, &mut |columns, values| {
-                rows_indexed += 1;
-                let mut title_val = serde_json::Value::Null;
-                let mut indexed_parts = Vec::new();
-                for (col_name, val) in columns.iter().zip(values.iter()) {
-                    if idx.columns.iter().any(|c| c.eq_ignore_ascii_case(col_name)) {
-                        if has_title_col && col_name.eq_ignore_ascii_case("title") {
-                            title_val = val.clone();
-                        }
-                        match val {
-                            serde_json::Value::String(value) => indexed_parts.push(value.clone()),
-                            serde_json::Value::Null => {}
-                            other => indexed_parts.push(other.to_string()),
+        let timeout_ms = meta.query_timeout_ms.filter(|t| *t > 0).unwrap_or(15_000);
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.db
+                .visit_rows(&meta.id, &select_sql, &mut |columns, values| {
+                    rows_indexed += 1;
+                    let mut title_val = serde_json::Value::Null;
+                    let mut indexed_parts = Vec::new();
+                    for (col_name, val) in columns.iter().zip(values.iter()) {
+                        if idx.columns.iter().any(|c| c.eq_ignore_ascii_case(col_name)) {
+                            if has_title_col && col_name.eq_ignore_ascii_case("title") {
+                                title_val = val.clone();
+                            }
+                            match val {
+                                serde_json::Value::String(value) => {
+                                    indexed_parts.push(value.clone())
+                                }
+                                serde_json::Value::Null => {}
+                                other => indexed_parts.push(other.to_string()),
+                            }
                         }
                     }
-                }
-                let score_doc = serde_json::json!({
-                    "title": title_val,
-                    "body": indexed_parts.join(" "),
-                });
-                let score = score_fts_document(&score_doc, q);
-                if score > 0.0 {
-                    let should_insert =
-                        hits.len() < 20 || hits.last().is_some_and(|last| score > last.score);
-                    if should_insert {
-                        let mut full_obj = serde_json::Map::with_capacity(columns.len());
-                        for (col_name, val) in columns.iter().zip(values.iter()) {
-                            full_obj.insert(col_name.clone(), val.clone());
+                    let score_doc = serde_json::json!({
+                        "title": title_val,
+                        "body": indexed_parts.join(" "),
+                    });
+                    let score = score_fts_document(&score_doc, q);
+                    if score > 0.0 {
+                        let should_insert =
+                            hits.len() < 20 || hits.last().is_some_and(|last| score > last.score);
+                        if should_insert {
+                            let mut full_obj = serde_json::Map::with_capacity(columns.len());
+                            for (col_name, val) in columns.iter().zip(values.iter()) {
+                                full_obj.insert(col_name.clone(), val.clone());
+                            }
+                            let pos = hits.partition_point(|h| h.score >= score);
+                            hits.insert(
+                                pos,
+                                DbFtsHit {
+                                    row: serde_json::Value::Object(full_obj),
+                                    score,
+                                },
+                            );
+                            hits.truncate(20);
                         }
-                        let pos = hits.partition_point(|h| h.score >= score);
-                        hits.insert(
-                            pos,
-                            DbFtsHit {
-                                row: serde_json::Value::Object(full_obj),
-                                score,
-                            },
-                        );
-                        hits.truncate(20);
                     }
-                }
-            })
-            .await?;
+                }),
+        )
+        .await
+        .map_err(|_| {
+            FerroError::InvalidArgument(format!(
+                "FTS query on '{}' timed out after {timeout_ms}ms",
+                meta.name
+            ))
+        })??;
         idx.rows_indexed = rows_indexed;
 
         Ok(DbFtsQueryResult {
