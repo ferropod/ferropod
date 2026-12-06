@@ -1354,7 +1354,7 @@ dependencies = [
  "hyper-util",
  "memmap2",
  "mime_guess",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rayon",
  "rcgen 0.14.10",
  "reqwest",
