@@ -353,6 +353,11 @@ impl ScopeGrant {
     }
 
     pub fn parse(raw: &str) -> Result<Self> {
+        if raw.chars().any(char::is_control) {
+            return Err(FerroError::InvalidArgument(format!(
+                "invalid scope '{raw}': control characters are not allowed"
+            )));
+        }
         let s = raw.trim();
         if s == "admin" {
             return Ok(Self::Admin);
@@ -577,6 +582,11 @@ impl TokenScope {
     }
 
     pub fn parse(s: &str) -> Result<Self> {
+        if s.chars().any(char::is_control) {
+            return Err(FerroError::InvalidArgument(format!(
+                "invalid token scope '{s}': control characters are not allowed"
+            )));
+        }
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Err(FerroError::InvalidArgument("empty token scope".into()));
