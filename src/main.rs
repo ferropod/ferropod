@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use ferropod::config::{Config, LocalApiConfig, Profile, TlsConfig};
+use ferropod::config::{Config, LocalApiConfig, OtlpConfig, Profile, TlsConfig};
 use ferropod::core::model::{Caller, TokenScope};
 use ferropod::core::service::{PlatformDeps, PlatformService};
 use ferropod::dispatcher::{
@@ -23,6 +23,7 @@ use ferropod::storage::{
     blob_fs::FsBlobStore, core_store::TursoCoreStore, kv_store::TursoKvStore,
     log_store::DailyLogStore, queue_store::TursoQueueStore, user_db::TursoUserDbManager,
 };
+use ferropod::telemetry::{self, OtlpExporter};
 use ferropod::update;
 
 const MIN_MASTER_KEY_BYTES: usize = 16;
@@ -39,6 +40,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the ferropod server.
     Serve {
@@ -92,6 +94,15 @@ enum Commands {
         data_dir: PathBuf,
         #[arg(long, env = "FERROPOD_MASTER_KEY")]
         master_key: Option<String>,
+        /// Optional OTLP/HTTP JSON collector base endpoint (e.g. `http://127.0.0.1:4318`).
+        #[arg(long, env = "FERROPOD_OTLP_ENDPOINT")]
+        otlp_endpoint: Option<String>,
+        /// Optional comma-separated `key=value` HTTP headers sent with OTLP exports.
+        #[arg(long, env = "FERROPOD_OTLP_HEADERS")]
+        otlp_headers: Option<String>,
+        /// Logical OpenTelemetry `service.name` resource attribute (defaults to `ferropod`).
+        #[arg(long, env = "FERROPOD_OTLP_SERVICE_NAME")]
+        otlp_service_name: Option<String>,
     },
     /// Start a local development instance using ./.ferropod-dev and auto-create a dev admin token.
     Dev {
@@ -691,6 +702,21 @@ async fn apply_pending_restore(cfg: &Config) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    let otlp_cfg = match &cli.command {
+        Commands::Serve {
+            otlp_endpoint,
+            otlp_headers,
+            otlp_service_name,
+            ..
+        } => telemetry::build_otlp_config(
+            otlp_endpoint.as_deref(),
+            otlp_headers.as_deref(),
+            otlp_service_name.as_deref(),
+        )?,
+        _ => OtlpConfig::default(),
+    };
+    let (otlp_layer, otlp_exporter) = telemetry::init_otlp(&otlp_cfg)?;
+
     let is_mcp_stdio = matches!(cli.command, Commands::Mcp { .. });
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "ferropod=info,tower_http=info".into());
@@ -702,6 +728,7 @@ fn main() -> Result<()> {
     } else {
         tracing_subscriber::registry()
             .with(env_filter)
+            .with(otlp_layer)
             .with(tracing_subscriber::fmt::layer())
             .init();
     }
@@ -725,7 +752,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async_main(cli))
+    rt.block_on(async_main(cli, otlp_cfg, otlp_exporter))
 }
 
 async fn init_service(cfg: &Config) -> Result<PlatformService> {
@@ -772,7 +799,11 @@ async fn init_service(cfg: &Config) -> Result<PlatformService> {
     Ok(svc)
 }
 
-async fn async_main(cli: Cli) -> Result<()> {
+async fn async_main(
+    cli: Cli,
+    otlp_cfg: OtlpConfig,
+    otlp_exporter: Option<OtlpExporter>,
+) -> Result<()> {
     match cli.command {
         Commands::Serve {
             profile,
@@ -790,10 +821,14 @@ async fn async_main(cli: Cli) -> Result<()> {
             wasm_allow_private_outbound,
             data_dir,
             master_key,
+            otlp_endpoint: _,
+            otlp_headers: _,
+            otlp_service_name: _,
         } => {
             let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
+            cfg.otlp = otlp_cfg;
             let tls_active = tls_cert.is_some()
                 || tls_key.is_some()
                 || !acme_domain.is_empty()
@@ -826,7 +861,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     &listeners,
                 )?);
             }
-            run_server(cfg, false).await?;
+            run_server(cfg, false, otlp_exporter).await?;
         }
         Commands::Dev { bind, data_dir } => {
             let resolved_key = match resolve_master_key(&data_dir, None, true) {
@@ -835,7 +870,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             let mut cfg = Config::for_profile(Profile::Auto, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = true;
-            run_server(cfg, true).await?;
+            run_server(cfg, true, None).await?;
         }
         Commands::Token { action } => match action {
             TokenCommands::Create {
@@ -1160,7 +1195,11 @@ async fn async_main(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
+async fn run_server(
+    cfg: Config,
+    dev_mode: bool,
+    otlp_exporter: Option<OtlpExporter>,
+) -> Result<()> {
     fd_handoff::adopt_from_env();
     let svc = init_service(&cfg).await?;
     let dev_caller = Caller::system("dev");
@@ -1174,7 +1213,8 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let maint_handle = tokio::spawn(run_maintenance_loop(svc.clone(), shutdown_rx));
+    let maint_handle = tokio::spawn(run_maintenance_loop(svc.clone(), shutdown_rx.clone()));
+    let otlp_handle = otlp_exporter.map(|exp| exp.spawn(svc.metrics().clone(), shutdown_rx));
     let mut restart_rx = update::init_restart_channel();
 
     let app = build_router(svc.clone());
@@ -1200,6 +1240,9 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), maint_handle).await;
+    if let Some(handle) = otlp_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    }
     let _ = svc.flush_and_checkpoint().await;
     drop(svc);
     serve_res?;
