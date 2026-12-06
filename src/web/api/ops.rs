@@ -749,6 +749,145 @@ pub(super) async fn update_backup_schedule(
     Ok(Json(saved))
 }
 
+#[derive(Debug, Serialize)]
+pub(super) struct OffsiteBackupStatusResp {
+    enabled: bool,
+    endpoint: Option<String>,
+    bucket: Option<String>,
+    prefix: Option<String>,
+}
+
+pub(super) async fn offsite_backup_status(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+) -> Result<impl IntoResponse, ApiError> {
+    if !caller.scope.allows_admin() {
+        return Err(ApiError(FerroError::Forbidden(
+            "admin scope required".into(),
+        )));
+    }
+    let resp = match svc.offsite_backup_manager() {
+        Some(mgr) => OffsiteBackupStatusResp {
+            enabled: true,
+            endpoint: Some(mgr.endpoint()),
+            bucket: Some(mgr.bucket().to_string()),
+            prefix: Some(mgr.prefix().to_string()),
+        },
+        None => OffsiteBackupStatusResp {
+            enabled: false,
+            endpoint: None,
+            bucket: None,
+            prefix: None,
+        },
+    };
+    Ok(Json(resp))
+}
+
+pub(super) async fn list_offsite_backups(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+) -> Result<impl IntoResponse, ApiError> {
+    let list = svc.list_offsite_backups(&caller).await.map_err(ApiError)?;
+    Ok(Json(list))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SyncOffsiteBackupReq {
+    label: Option<String>,
+    local_backup: Option<String>,
+}
+
+pub(super) async fn sync_offsite_backup(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    req: Option<Json<SyncOffsiteBackupReq>>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !caller.scope.allows_admin() {
+        return Err(ApiError(FerroError::Forbidden(
+            "admin scope required".into(),
+        )));
+    }
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let local_dir = match body
+        .local_backup
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => Some(validate_backup_dir(&svc, name).await?),
+        None => None,
+    };
+    let report = svc
+        .sync_offsite_backup(&caller, body.label.as_deref(), local_dir.as_deref())
+        .await
+        .map_err(ApiError)?;
+    Ok((StatusCode::CREATED, Json(report)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RestoreOffsiteBackupReq {
+    backup_id: Option<String>,
+    #[serde(default)]
+    restart: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct RestoreOffsiteBackupResp {
+    backup_id: String,
+    restored_files: Vec<String>,
+    staged_dir: String,
+    restarting: bool,
+}
+
+pub(super) async fn restore_offsite_backup(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    req: Option<Json<RestoreOffsiteBackupReq>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let report = svc
+        .restore_from_offsite(&caller, body.backup_id.as_deref())
+        .await
+        .map_err(ApiError)?;
+    if body.restart {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            update::request_restart();
+        });
+    }
+    Ok(Json(RestoreOffsiteBackupResp {
+        backup_id: report.backup_id,
+        restored_files: report.restored_files,
+        staged_dir: report.staged_dir,
+        restarting: body.restart,
+    }))
+}
+
+pub(super) async fn restore_offsite_backup_by_name(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(name): Path<String>,
+    req: Option<Json<RestoreBackupReq>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let restart = req.map(|r| r.0.restart).unwrap_or(false);
+    let report = svc
+        .restore_from_offsite(&caller, Some(&name))
+        .await
+        .map_err(ApiError)?;
+    if restart {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            update::request_restart();
+        });
+    }
+    Ok(Json(RestoreOffsiteBackupResp {
+        backup_id: report.backup_id,
+        restored_files: report.restored_files,
+        staged_dir: report.staged_dir,
+        restarting: restart,
+    }))
+}
+
 pub(super) async fn logs_query(
     State(svc): State<PlatformService>,
     AuthCaller(caller): AuthCaller,

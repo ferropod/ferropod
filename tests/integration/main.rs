@@ -16,4 +16,5 @@ mod phase_a_otlp;
 mod phase_a_scopes_wit;
 mod phase_b_redis_resp;
 mod phase_b_s3_api;
+mod phase_b_s3_backend_backup;
 mod platform_settings;

@@ -44,6 +44,9 @@ use crate::core::traits::{
     SearchStore, SecretStore, TokenStore, WorkerRuntime,
 };
 use crate::runtime::WasmtimeRuntime;
+use crate::storage::offsite_backup::{
+    OffsiteBackupManager, OffsiteBackupReport, OffsiteBackupSummary, OffsiteRestoreReport,
+};
 use crate::storage::search_store::TursoSearchStore;
 use primitives::{KeyedSemaphores, PlatformCaches, PlatformLimits, TtlCache};
 
@@ -263,6 +266,7 @@ pub struct PlatformServiceInner {
     pub(crate) proxy_http_client_private: reqwest::Client,
     pub(crate) limits: PlatformLimits,
     pub(crate) caches: PlatformCaches,
+    pub(crate) offsite_backup: Option<OffsiteBackupManager>,
 }
 
 impl PlatformService {
@@ -358,6 +362,14 @@ impl PlatformService {
             Profile::HighPerf => 4096,
         };
         let realtime = Arc::new(RealtimeHub::new(max_rt_channels));
+        let offsite_backup = if config.offsite_backup.is_enabled() {
+            Some(OffsiteBackupManager::from_config(
+                &config.offsite_backup,
+                &config.master_key,
+            )?)
+        } else {
+            None
+        };
 
         let inner = PlatformServiceInner {
             config,
@@ -382,6 +394,7 @@ impl PlatformService {
             tls_runtime: Arc::new(std::sync::RwLock::new(initial_tls_state)),
             tls_reload_tx,
             realtime,
+            offsite_backup,
             ai_http_client_public,
             ai_http_client_private,
             proxy_http_client_public,
@@ -831,6 +844,11 @@ impl PlatformService {
             warn!(error = %e, "scheduled auto-backup snapshot failed");
             return;
         }
+        if let Some(ref offsite) = self.offsite_backup {
+            if let Err(e) = offsite.sync_snapshot(&out_dir, Some("auto")).await {
+                warn!(error = %e, "scheduled offsite backup sync failed");
+            }
+        }
         cfg.last_backup_at_ms = Some(now_ms);
         if let Ok(json) = serde_json::to_string(&cfg) {
             let _ = self
@@ -1159,6 +1177,89 @@ impl PlatformService {
             }),
         );
         Ok(restored)
+    }
+
+    pub fn offsite_backup_enabled(&self) -> bool {
+        self.offsite_backup.is_some()
+    }
+
+    pub fn offsite_backup_manager(&self) -> Option<&OffsiteBackupManager> {
+        self.offsite_backup.as_ref()
+    }
+
+    pub async fn list_offsite_backups(&self, caller: &Caller) -> Result<Vec<OffsiteBackupSummary>> {
+        Self::require_admin(caller)?;
+        let mgr = self.offsite_backup.as_ref().ok_or_else(|| {
+            FerroError::InvalidArgument("offsite backup is not configured".into())
+        })?;
+        mgr.list_backups().await
+    }
+
+    pub async fn sync_offsite_backup(
+        &self,
+        caller: &Caller,
+        label: Option<&str>,
+        local_backup_dir: Option<&Path>,
+    ) -> Result<OffsiteBackupReport> {
+        Self::require_admin(caller)?;
+        let mgr = self.offsite_backup.as_ref().ok_or_else(|| {
+            FerroError::InvalidArgument("offsite backup is not configured".into())
+        })?;
+
+        let (snapshot_dir, temp_dir) = if let Some(dir) = local_backup_dir {
+            (dir.to_path_buf(), None)
+        } else {
+            let tmp_dir = self
+                .config
+                .data_dir
+                .join(".tmp")
+                .join(format!("offsite_snap_{}", uuid::Uuid::new_v4().simple()));
+            self.create_snapshot(caller, &tmp_dir).await?;
+            (tmp_dir.clone(), Some(tmp_dir))
+        };
+
+        let res = mgr.sync_snapshot(&snapshot_dir, label).await;
+        if let Some(dir) = temp_dir {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+        let report = res?;
+        self.audit(
+            None,
+            &caller.actor,
+            "backup.offsite.sync",
+            serde_json::json!({
+                "backup_id": report.backup_id,
+                "file_count": report.file_count,
+                "uploaded_files": report.uploaded_files,
+                "skipped_files": report.skipped_files,
+            }),
+        );
+        Ok(report)
+    }
+
+    pub async fn restore_from_offsite(
+        &self,
+        caller: &Caller,
+        backup_id: Option<&str>,
+    ) -> Result<OffsiteRestoreReport> {
+        Self::require_admin(caller)?;
+        let mgr = self.offsite_backup.as_ref().ok_or_else(|| {
+            FerroError::InvalidArgument("offsite backup is not configured".into())
+        })?;
+        let report = mgr
+            .restore_from_offsite(backup_id, &self.config.data_dir)
+            .await?;
+        self.audit(
+            None,
+            &caller.actor,
+            "backup.offsite.restore",
+            serde_json::json!({
+                "backup_id": report.backup_id,
+                "restored_files": report.restored_files,
+                "staged_dir": report.staged_dir,
+            }),
+        );
+        Ok(report)
     }
 
     pub(super) fn require_admin(caller: &Caller) -> Result<()> {

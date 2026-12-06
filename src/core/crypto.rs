@@ -1,5 +1,5 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use anyhow::{anyhow, Context};
@@ -17,6 +17,7 @@ pub struct Crypto {
     aes_key_bytes: [u8; 32],
     legacy_aes_key_bytes: [u8; 32],
     hmac_key_bytes: [u8; 32],
+    offsite_backup_key_bytes: [u8; 32],
 }
 
 fn derive_subkey(domain_prefix: &[u8], master_key: &str) -> [u8; 32] {
@@ -36,7 +37,69 @@ impl Crypto {
             aes_key_bytes: derive_subkey(b"ferropod:aes-gcm:v1:", master_key),
             legacy_aes_key_bytes: derive_subkey(b"ferropod:master-key:v1:", master_key),
             hmac_key_bytes: derive_subkey(b"ferropod:blob-hmac:v1:", master_key),
+            offsite_backup_key_bytes: Self::derive_offsite_backup_key(master_key),
         }
+    }
+
+    /// Derive the domain-separated 256-bit AES-GCM subkey for encrypted offsite backups.
+    pub fn derive_offsite_backup_key(master_key: &str) -> [u8; 32] {
+        derive_subkey(b"ferropod:offsite-backup:v1:", master_key)
+    }
+
+    /// Return the 256-bit AES-GCM subkey for offsite backups.
+    pub fn offsite_backup_key(&self) -> &[u8; 32] {
+        &self.offsite_backup_key_bytes
+    }
+
+    /// Encrypt an offsite backup payload using the domain-separated AES-256-GCM subkey and AAD.
+    pub fn encrypt_offsite_backup(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let cipher = Aes256Gcm::new_from_slice(&self.offsite_backup_key_bytes)
+            .map_err(|e| FerroError::Internal(anyhow!("offsite aes key init failed: {e}")))?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|e| FerroError::Internal(anyhow!("offsite aes-gcm encrypt failed: {e}")))?;
+        Ok((nonce_bytes.to_vec(), ciphertext))
+    }
+
+    /// Decrypt an offsite backup payload using the domain-separated AES-256-GCM subkey and AAD.
+    pub fn decrypt_offsite_backup(
+        &self,
+        nonce_bytes: &[u8],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        if nonce_bytes.len() != 12 {
+            return Err(FerroError::InvalidArgument(
+                "invalid offsite backup aes-gcm nonce length".into(),
+            ));
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.offsite_backup_key_bytes)
+            .map_err(|e| FerroError::Internal(anyhow!("offsite aes key init failed: {e}")))?;
+        let nonce = Nonce::from_slice(nonce_bytes);
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|e| {
+                FerroError::InvalidArgument(format!("offsite backup decryption failed: {e}"))
+            })
     }
 
     /// Encrypt a secret value using AES-256-GCM with a random 96-bit nonce.
@@ -141,6 +204,32 @@ mod tests {
         let other = Crypto::from_master_key("wrong-key");
         assert!(other.decrypt_secret(&nonce, &ct).is_err());
         assert_ne!(crypto.aes_key_bytes, crypto.hmac_key_bytes);
+        assert_ne!(crypto.aes_key_bytes, crypto.offsite_backup_key_bytes);
+        assert_ne!(crypto.hmac_key_bytes, crypto.offsite_backup_key_bytes);
+    }
+
+    #[test]
+    fn offsite_backup_aes_gcm_roundtrip_and_aad() {
+        let crypto = Crypto::from_master_key("super-secret-master-key");
+        let (nonce, ct) = crypto
+            .encrypt_offsite_backup(b"snapshot-payload", b"sha256-aad")
+            .unwrap();
+        let pt = crypto
+            .decrypt_offsite_backup(&nonce, &ct, b"sha256-aad")
+            .unwrap();
+        assert_eq!(pt, b"snapshot-payload");
+
+        // Wrong AAD must fail closed
+        assert!(crypto
+            .decrypt_offsite_backup(&nonce, &ct, b"wrong-aad")
+            .is_err());
+
+        // Tampered ciphertext must fail closed
+        let mut bad_ct = ct.clone();
+        bad_ct[0] ^= 0xff;
+        assert!(crypto
+            .decrypt_offsite_backup(&nonce, &bad_ct, b"sha256-aad")
+            .is_err());
     }
 
     #[test]
