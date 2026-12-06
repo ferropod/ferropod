@@ -749,6 +749,87 @@ pub(super) async fn update_backup_schedule(
     Ok(Json(saved))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct PitrPointsQuery {
+    db: Option<String>,
+    db_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PitrRestoreReq {
+    db_key: Option<String>,
+    target_ts_ms: i64,
+    #[serde(default = "default_true")]
+    stage_pending: bool,
+    #[serde(default)]
+    restart: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct PitrRestoreResp {
+    target_ts_ms: i64,
+    stage_pending: bool,
+    restarting: bool,
+    restored: Vec<crate::storage::pitr::PitrRestoreOutcome>,
+}
+
+pub(super) async fn pitr_status(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+) -> Result<impl IntoResponse, ApiError> {
+    let status = svc.pitr_status(&caller).await.map_err(ApiError)?;
+    Ok(Json(status))
+}
+
+pub(super) async fn pitr_points(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Query(q): Query<PitrPointsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let filter = q.db_key.or(q.db);
+    let points = svc
+        .pitr_points(&caller, filter.as_deref())
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(points))
+}
+
+pub(super) async fn pitr_archive(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+) -> Result<impl IntoResponse, ApiError> {
+    let summary = svc.pitr_archive_once(&caller).await.map_err(ApiError)?;
+    Ok(Json(summary))
+}
+
+pub(super) async fn pitr_restore(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Json(req): Json<PitrRestoreReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let restored = svc
+        .pitr_restore(
+            &caller,
+            req.db_key.as_deref(),
+            req.target_ts_ms,
+            req.stage_pending,
+        )
+        .await
+        .map_err(ApiError)?;
+    if req.restart && req.stage_pending {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            update::request_restart();
+        });
+    }
+    Ok(Json(PitrRestoreResp {
+        target_ts_ms: req.target_ts_ms,
+        stage_pending: req.stage_pending,
+        restarting: req.restart && req.stage_pending,
+        restored,
+    }))
+}
+
 pub(super) async fn logs_query(
     State(svc): State<PlatformService>,
     AuthCaller(caller): AuthCaller,

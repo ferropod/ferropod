@@ -2,6 +2,7 @@ pub mod blob_fs;
 pub mod core_store;
 pub mod kv_store;
 pub mod log_store;
+pub mod pitr;
 pub mod queue_store;
 pub mod search_store;
 pub mod tantivy_search;

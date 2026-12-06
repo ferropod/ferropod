@@ -162,6 +162,10 @@ pub fn router() -> Router<PlatformService> {
             "/backups/schedule",
             get(ops::get_backup_schedule).patch(ops::update_backup_schedule),
         )
+        .route("/backups/pitr/status", get(ops::pitr_status))
+        .route("/backups/pitr/points", get(ops::pitr_points))
+        .route("/backups/pitr/archive", post(ops::pitr_archive))
+        .route("/backups/pitr/restore", post(ops::pitr_restore))
         .route("/backups/{name}", delete(ops::delete_backup))
         .route("/backups/{name}/download", get(ops::download_backup))
         .route("/backups/{name}/restore", post(ops::restore_backup))

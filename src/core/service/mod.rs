@@ -44,6 +44,9 @@ use crate::core::traits::{
     SearchStore, SecretStore, TokenStore, WorkerRuntime,
 };
 use crate::runtime::WasmtimeRuntime;
+use crate::storage::pitr::{
+    PitrArchiveSummary, PitrManager, PitrRecoveryPoint, PitrRestoreOutcome, PitrStatus,
+};
 use crate::storage::search_store::TursoSearchStore;
 use primitives::{KeyedSemaphores, PlatformCaches, PlatformLimits, TtlCache};
 
@@ -263,6 +266,7 @@ pub struct PlatformServiceInner {
     pub(crate) proxy_http_client_private: reqwest::Client,
     pub(crate) limits: PlatformLimits,
     pub(crate) caches: PlatformCaches,
+    pub(crate) pitr: Option<Arc<PitrManager>>,
 }
 
 impl PlatformService {
@@ -359,6 +363,15 @@ impl PlatformService {
         };
         let realtime = Arc::new(RealtimeHub::new(max_rt_channels));
 
+        let pitr = if config.pitr.enabled {
+            Some(Arc::new(PitrManager::from_data_dir(
+                &config.data_dir,
+                config.pitr.clone(),
+            )))
+        } else {
+            None
+        };
+
         let inner = PlatformServiceInner {
             config,
             crypto,
@@ -413,6 +426,7 @@ impl PlatformService {
                 db_meta: TtlCache::new(Duration::from_secs(5), 1024),
                 db_row_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
             },
+            pitr,
         };
         let svc = Self(Arc::new(inner));
         wasmtime_rt.bind_service(svc.clone());
@@ -727,6 +741,105 @@ impl PlatformService {
         }
 
         self.maybe_run_auto_backup().await;
+    }
+
+    /// Run one PITR archive and retention pruning pass when PITR is enabled (no-op otherwise).
+    pub async fn run_pitr_tick(&self) {
+        let Some(pitr) = self.pitr.as_ref() else {
+            return;
+        };
+        if let Err(e) = pitr.archive_once().await {
+            warn!(error = %e, "pitr archive tick failed");
+        }
+        if let Err(e) = pitr.prune_expired().await {
+            warn!(error = %e, "pitr retention prune failed");
+        }
+    }
+
+    fn pitr_reader(&self) -> PitrManager {
+        self.pitr.as_deref().cloned().unwrap_or_else(|| {
+            PitrManager::from_data_dir(&self.config.data_dir, self.config.pitr.clone())
+        })
+    }
+
+    pub async fn pitr_status(&self, caller: &Caller) -> Result<PitrStatus> {
+        Self::require_admin(caller)?;
+        self.pitr_reader().status()
+    }
+
+    pub async fn pitr_points(
+        &self,
+        caller: &Caller,
+        db_key: Option<&str>,
+    ) -> Result<Vec<PitrRecoveryPoint>> {
+        Self::require_admin(caller)?;
+        self.pitr_reader().list_points(db_key)
+    }
+
+    pub async fn pitr_archive_once(&self, caller: &Caller) -> Result<PitrArchiveSummary> {
+        Self::require_admin(caller)?;
+        let pitr = self.pitr.as_ref().ok_or_else(|| {
+            FerroError::InvalidArgument(
+                "PITR is disabled (enable via --pitr-enabled or FERROPOD_PITR_ENABLED=true)".into(),
+            )
+        })?;
+        let summary = pitr.archive_once().await?;
+        let _ = pitr.prune_expired().await;
+        Ok(summary)
+    }
+
+    pub async fn pitr_restore(
+        &self,
+        caller: &Caller,
+        db_key: Option<&str>,
+        target_ts_ms: i64,
+        stage_pending: bool,
+    ) -> Result<Vec<PitrRestoreOutcome>> {
+        Self::require_admin(caller)?;
+        let mgr = self.pitr_reader();
+        let keys = match db_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            Some(k) => vec![crate::storage::pitr::normalize_db_key(k)?],
+            None => mgr.discover_archived_dbs()?,
+        };
+        if keys.is_empty() {
+            return Err(FerroError::NotFound(
+                "no PITR archives available to restore".into(),
+            ));
+        }
+        let mut outcomes = Vec::with_capacity(keys.len());
+        let export_dir = self
+            .config
+            .data_dir
+            .join("backups")
+            .join(format!("pitr_restore_{target_ts_ms}"));
+        for key in keys {
+            let outcome = if stage_pending {
+                mgr.stage_restore_to_pending(&key, target_ts_ms).await?
+            } else {
+                let out_path = if let Some(id) = key.strip_prefix("dbs/") {
+                    export_dir.join("dbs").join(id)
+                } else {
+                    export_dir.join(&key)
+                };
+                mgr.restore_db_to_timestamp(&key, target_ts_ms, &out_path)
+                    .await?
+            };
+            outcomes.push(outcome);
+        }
+        self.audit(
+            None,
+            &caller.actor,
+            "backup.pitr.restore",
+            serde_json::json!({
+                "target_ts_ms": target_ts_ms,
+                "stage_pending": stage_pending,
+                "restored_count": outcomes.len(),
+            }),
+        );
+        Ok(outcomes)
     }
 
     /// Remove compiled/uploaded artifact files on disk no longer referenced by any deployment.

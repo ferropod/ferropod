@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use ferropod::config::{Config, LocalApiConfig, OtlpConfig, Profile, TlsConfig};
+use ferropod::config::{Config, LocalApiConfig, OtlpConfig, PitrConfig, Profile, TlsConfig};
 use ferropod::core::model::{Caller, TokenScope};
 use ferropod::core::service::{PlatformDeps, PlatformService};
 use ferropod::dispatcher::{
@@ -21,7 +21,8 @@ use ferropod::dispatcher::{
 use ferropod::gateway::{fd_handoff, router::build_router, tls::serve_http_and_https};
 use ferropod::storage::{
     blob_fs::FsBlobStore, core_store::TursoCoreStore, kv_store::TursoKvStore,
-    log_store::DailyLogStore, queue_store::TursoQueueStore, user_db::TursoUserDbManager,
+    log_store::DailyLogStore, pitr::PitrManager, queue_store::TursoQueueStore,
+    user_db::TursoUserDbManager,
 };
 use ferropod::telemetry::{self, OtlpExporter};
 use ferropod::update;
@@ -103,6 +104,18 @@ enum Commands {
         /// Logical OpenTelemetry `service.name` resource attribute (defaults to `ferropod`).
         #[arg(long, env = "FERROPOD_OTLP_SERVICE_NAME")]
         otlp_service_name: Option<String>,
+        /// Enable continuous Point-in-Time Recovery (PITR) WAL/generation archiving.
+        #[arg(long, env = "FERROPOD_PITR_ENABLED", default_value_t = false)]
+        pitr_enabled: bool,
+        /// Directory for PITR base snapshots and WAL segments (defaults to `<data_dir>/pitr`).
+        #[arg(long, env = "FERROPOD_PITR_DIR")]
+        pitr_dir: Option<PathBuf>,
+        /// PITR WAL archive polling interval in seconds.
+        #[arg(long, env = "FERROPOD_PITR_INTERVAL_SECS", default_value_t = 10)]
+        pitr_interval_secs: u64,
+        /// PITR archive retention window in hours.
+        #[arg(long, env = "FERROPOD_PITR_RETENTION_HOURS", default_value_t = 168)]
+        pitr_retention_hours: u64,
     },
     /// Start a local development instance using ./.ferropod-dev and auto-create a dev admin token.
     Dev {
@@ -217,6 +230,71 @@ enum Commands {
     Settings {
         #[command(subcommand)]
         action: SettingsCommands,
+    },
+    /// Manage Point-in-Time Recovery (PITR) WAL archives and timestamped restores.
+    Pitr {
+        #[command(subcommand)]
+        action: PitrCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PitrCommands {
+    /// Show PITR archive status for tracked databases.
+    Status {
+        #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "FERROPOD_PITR_DIR")]
+        pitr_dir: Option<PathBuf>,
+    },
+    /// List recoverable PITR timestamps (bases and segments).
+    Points {
+        #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "FERROPOD_PITR_DIR")]
+        pitr_dir: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<String>,
+    },
+    /// Run a single incremental PITR archive pass.
+    Archive {
+        #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "FERROPOD_PITR_DIR")]
+        pitr_dir: Option<PathBuf>,
+        #[arg(long, env = "FERROPOD_PITR_RETENTION_HOURS", default_value_t = 168)]
+        retention_hours: u64,
+    },
+    /// Restore a database to a historical timestamp (writes to `--out` or stages into `.pending_restore`).
+    Restore {
+        #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "FERROPOD_PITR_DIR")]
+        pitr_dir: Option<PathBuf>,
+        /// Target database key (`core.db`, `kv.db`, `queue.db`, `search.db`, or `dbs/<id>.db`).
+        #[arg(long)]
+        db: String,
+        /// Target recovery timestamp in Unix epoch milliseconds.
+        #[arg(long, required_unless_present = "to")]
+        target_ts_ms: Option<i64>,
+        /// Target recovery timestamp (Unix ms integer or RFC3339 timestamp).
+        #[arg(long)]
+        to: Option<String>,
+        /// Output file path for standalone restored database.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Stage restored database safely into `<data_dir>/.pending_restore`.
+        #[arg(long, default_value_t = false)]
+        stage_pending: bool,
+    },
+    /// Prune expired PITR segments while retaining needed base snapshots.
+    Prune {
+        #[arg(long, env = "FERROPOD_DATA_DIR", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "FERROPOD_PITR_DIR")]
+        pitr_dir: Option<PathBuf>,
+        #[arg(long, env = "FERROPOD_PITR_RETENTION_HOURS", default_value_t = 168)]
+        retention_hours: u64,
     },
 }
 
@@ -824,11 +902,21 @@ async fn async_main(
             otlp_endpoint: _,
             otlp_headers: _,
             otlp_service_name: _,
+            pitr_enabled,
+            pitr_dir,
+            pitr_interval_secs,
+            pitr_retention_hours,
         } => {
             let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
             cfg.otlp = otlp_cfg;
+            cfg.pitr = PitrConfig {
+                enabled: pitr_enabled,
+                dir: pitr_dir,
+                interval_secs: pitr_interval_secs.max(1),
+                retention_hours: pitr_retention_hours.max(1),
+            };
             let tls_active = tls_cert.is_some()
                 || tls_key.is_some()
                 || !acme_domain.is_empty()
@@ -1191,8 +1279,116 @@ async fn async_main(
                 let _ = svc.flush_and_checkpoint().await;
             }
         },
+        Commands::Pitr { action } => match action {
+            PitrCommands::Status { data_dir, pitr_dir } => {
+                let mgr = PitrManager::from_data_dir(
+                    &data_dir,
+                    PitrConfig {
+                        enabled: true,
+                        dir: pitr_dir,
+                        ..PitrConfig::default()
+                    },
+                );
+                println!("{}", serde_json::to_string_pretty(&mgr.status()?)?);
+            }
+            PitrCommands::Points {
+                data_dir,
+                pitr_dir,
+                db,
+            } => {
+                let mgr = PitrManager::from_data_dir(
+                    &data_dir,
+                    PitrConfig {
+                        enabled: true,
+                        dir: pitr_dir,
+                        ..PitrConfig::default()
+                    },
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&mgr.list_points(db.as_deref())?)?
+                );
+            }
+            PitrCommands::Archive {
+                data_dir,
+                pitr_dir,
+                retention_hours,
+            } => {
+                let mgr = PitrManager::from_data_dir(
+                    &data_dir,
+                    PitrConfig {
+                        enabled: true,
+                        dir: pitr_dir,
+                        retention_hours: retention_hours.max(1),
+                        ..PitrConfig::default()
+                    },
+                );
+                let summary = mgr.archive_once().await?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+            PitrCommands::Restore {
+                data_dir,
+                pitr_dir,
+                db,
+                target_ts_ms,
+                to,
+                out,
+                stage_pending,
+            } => {
+                if out.is_none() && !stage_pending {
+                    anyhow::bail!("specify `--out <path>` or `--stage-pending`");
+                }
+                let ts_ms = match (target_ts_ms, to.as_deref()) {
+                    (Some(ms), _) => ms,
+                    (None, Some(raw)) => parse_pitr_timestamp_ms(raw)?,
+                    (None, None) => anyhow::bail!("specify `--target-ts-ms` or `--to`"),
+                };
+                let mgr = PitrManager::from_data_dir(
+                    &data_dir,
+                    PitrConfig {
+                        enabled: true,
+                        dir: pitr_dir,
+                        ..PitrConfig::default()
+                    },
+                );
+                let outcome = if stage_pending {
+                    mgr.stage_restore_to_pending(&db, ts_ms).await?
+                } else {
+                    mgr.restore_db_to_timestamp(&db, ts_ms, out.as_deref().unwrap())
+                        .await?
+                };
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            }
+            PitrCommands::Prune {
+                data_dir,
+                pitr_dir,
+                retention_hours,
+            } => {
+                let mgr = PitrManager::from_data_dir(
+                    &data_dir,
+                    PitrConfig {
+                        enabled: true,
+                        dir: pitr_dir,
+                        retention_hours: retention_hours.max(1),
+                        ..PitrConfig::default()
+                    },
+                );
+                let summary = mgr.prune_expired().await?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+        },
     }
     Ok(())
+}
+
+fn parse_pitr_timestamp_ms(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Ok(ms);
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid PITR timestamp '{trimmed}': {e}"))?;
+    Ok(dt.timestamp_millis())
 }
 
 async fn run_server(
