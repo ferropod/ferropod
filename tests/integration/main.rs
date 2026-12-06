@@ -8,6 +8,8 @@ mod m1_projects_routes;
 mod m1_storage_ops;
 mod m2_runtime_and_edge_cases;
 mod phase2_remediation;
+mod phase_a_bench;
+mod phase_a_chaos_recovery;
 mod phase_a_fd_reload;
 mod phase_a_fuzz_regressions;
 mod phase_a_otlp;
