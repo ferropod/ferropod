@@ -162,6 +162,18 @@ pub fn router() -> Router<PlatformService> {
             "/backups/schedule",
             get(ops::get_backup_schedule).patch(ops::update_backup_schedule),
         )
+        .route("/backups/offsite", get(ops::list_offsite_backups))
+        .route("/backups/offsite/status", get(ops::offsite_backup_status))
+        .route("/backups/offsite/snapshots", get(ops::list_offsite_backups))
+        .route("/backups/offsite/sync", post(ops::sync_offsite_backup))
+        .route(
+            "/backups/offsite/restore",
+            post(ops::restore_offsite_backup),
+        )
+        .route(
+            "/backups/offsite/{name}/restore",
+            post(ops::restore_offsite_backup_by_name),
+        )
         .route("/backups/{name}", delete(ops::delete_backup))
         .route("/backups/{name}/download", get(ops::download_backup))
         .route("/backups/{name}/restore", post(ops::restore_backup))

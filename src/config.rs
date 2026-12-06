@@ -276,6 +276,76 @@ pub struct OtlpConfig {
     pub request_timeout_ms: u64,
 }
 
+/// Blob storage backend selector for `ferropod serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlobBackend {
+    /// Local content-addressed streaming filesystem store (`<data_dir>/blobs`). Default, zero overhead.
+    #[default]
+    Fs,
+    /// External S3 / R2 / MinIO `ObjectStore` backend adapter.
+    S3,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_string()
+}
+
+/// Connection configuration for an external S3-compatible object storage endpoint.
+/// Used for both `--blob-backend s3` (`S3BlobStore`) and encrypted offsite backups.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3StorageConfig {
+    pub endpoint: Option<String>,
+    pub bucket: Option<String>,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub path_style: bool,
+}
+
+impl Default for S3StorageConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            bucket: None,
+            region: default_s3_region(),
+            access_key: None,
+            secret_key: None,
+            prefix: String::new(),
+            path_style: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for S3StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3StorageConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("path_style", &self.path_style)
+            .field("has_access_key", &self.access_key.is_some())
+            .field("has_secret_key", &self.secret_key.is_some())
+            .finish()
+    }
+}
+
+impl S3StorageConfig {
+    /// Returns `true` when an S3 endpoint is configured and non-empty.
+    pub fn is_enabled(&self) -> bool {
+        self.endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+}
+
 impl Default for OtlpConfig {
     fn default() -> Self {
         Self {
@@ -366,6 +436,12 @@ pub struct Config {
     pub wasm_max_hostcalls: u32,
     #[serde(default)]
     pub otlp: OtlpConfig,
+    #[serde(default)]
+    pub blob_backend: BlobBackend,
+    #[serde(default)]
+    pub s3_backend: S3StorageConfig,
+    #[serde(default)]
+    pub offsite_backup: S3StorageConfig,
 }
 
 impl Config {
@@ -437,6 +513,9 @@ impl Config {
                         search_default_writer_budget_mb: 15,
                         wasm_max_hostcalls: 500,
                         otlp: OtlpConfig::default(),
+                        blob_backend: BlobBackend::Fs,
+                        s3_backend: S3StorageConfig::default(),
+                        offsite_backup: S3StorageConfig::default(),
                     }
                 } else if resolved == Profile::Standard {
                     Self {
@@ -482,6 +561,9 @@ impl Config {
                         search_default_writer_budget_mb: 32,
                         wasm_max_hostcalls: 1_000,
                         otlp: OtlpConfig::default(),
+                        blob_backend: BlobBackend::Fs,
+                        s3_backend: S3StorageConfig::default(),
+                        offsite_backup: S3StorageConfig::default(),
                     }
                 } else {
                     Self {
@@ -519,6 +601,9 @@ impl Config {
                         search_default_writer_budget_mb: 128,
                         wasm_max_hostcalls: 2_000,
                         otlp: OtlpConfig::default(),
+                        blob_backend: BlobBackend::Fs,
+                        s3_backend: S3StorageConfig::default(),
+                        offsite_backup: S3StorageConfig::default(),
                     }
                 }
             }
@@ -557,6 +642,9 @@ impl Config {
                 search_default_writer_budget_mb: 15,
                 wasm_max_hostcalls: 500,
                 otlp: OtlpConfig::default(),
+                blob_backend: BlobBackend::Fs,
+                s3_backend: S3StorageConfig::default(),
+                offsite_backup: S3StorageConfig::default(),
             },
             Profile::Standard => Self {
                 profile,
@@ -593,6 +681,9 @@ impl Config {
                 search_default_writer_budget_mb: 32,
                 wasm_max_hostcalls: 1_000,
                 otlp: OtlpConfig::default(),
+                blob_backend: BlobBackend::Fs,
+                s3_backend: S3StorageConfig::default(),
+                offsite_backup: S3StorageConfig::default(),
             },
             Profile::HighPerf => Self {
                 profile,
@@ -629,6 +720,9 @@ impl Config {
                 search_default_writer_budget_mb: 128,
                 wasm_max_hostcalls: 2_000,
                 otlp: OtlpConfig::default(),
+                blob_backend: BlobBackend::Fs,
+                s3_backend: S3StorageConfig::default(),
+                offsite_backup: S3StorageConfig::default(),
             },
         }
     }

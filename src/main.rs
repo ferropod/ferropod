@@ -11,9 +11,12 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use ferropod::config::{Config, LocalApiConfig, OtlpConfig, Profile, TlsConfig};
+use ferropod::config::{
+    BlobBackend, Config, LocalApiConfig, OtlpConfig, Profile, S3StorageConfig, TlsConfig,
+};
 use ferropod::core::model::{Caller, TokenScope};
 use ferropod::core::service::{PlatformDeps, PlatformService};
+use ferropod::core::traits::ObjectStore;
 use ferropod::dispatcher::{
     maintenance::run_maintenance_loop,
     shutdown::{shutdown_or_reload_signal, ShutdownReason},
@@ -21,7 +24,8 @@ use ferropod::dispatcher::{
 use ferropod::gateway::{fd_handoff, router::build_router, tls::serve_http_and_https};
 use ferropod::storage::{
     blob_fs::FsBlobStore, core_store::TursoCoreStore, kv_store::TursoKvStore,
-    log_store::DailyLogStore, queue_store::TursoQueueStore, user_db::TursoUserDbManager,
+    log_store::DailyLogStore, queue_store::TursoQueueStore, s3_blob_store::S3BlobStore,
+    user_db::TursoUserDbManager,
 };
 use ferropod::telemetry::{self, OtlpExporter};
 use ferropod::update;
@@ -103,6 +107,51 @@ enum Commands {
         /// Logical OpenTelemetry `service.name` resource attribute (defaults to `ferropod`).
         #[arg(long, env = "FERROPOD_OTLP_SERVICE_NAME")]
         otlp_service_name: Option<String>,
+        /// Blob storage backend (`fs` = local streaming filesystem, `s3` = external S3/R2/MinIO).
+        #[arg(long, env = "FERROPOD_BLOB_BACKEND", default_value = "fs")]
+        blob_backend: BlobBackend,
+        /// External S3 backend endpoint URL (required when `--blob-backend s3`).
+        #[arg(long, env = "FERROPOD_S3_BACKEND_ENDPOINT")]
+        s3_backend_endpoint: Option<String>,
+        /// External S3 backend bucket name.
+        #[arg(long, env = "FERROPOD_S3_BACKEND_BUCKET")]
+        s3_backend_bucket: Option<String>,
+        /// External S3 backend region.
+        #[arg(long, env = "FERROPOD_S3_BACKEND_REGION", default_value = "us-east-1")]
+        s3_backend_region: String,
+        /// External S3 backend access key ID.
+        #[arg(long, env = "FERROPOD_S3_BACKEND_ACCESS_KEY")]
+        s3_backend_access_key: Option<String>,
+        /// External S3 backend secret access key.
+        #[arg(long, env = "FERROPOD_S3_BACKEND_SECRET_KEY")]
+        s3_backend_secret_key: Option<String>,
+        /// Optional S3 key prefix for `--blob-backend s3` (`<prefix>/blobs/<h0>/<h1>/<sha256>`).
+        #[arg(long, env = "FERROPOD_S3_BACKEND_PREFIX", default_value = "")]
+        s3_backend_prefix: String,
+        /// Use path-style S3 addressing for `--blob-backend s3` (e.g. MinIO).
+        #[arg(long, env = "FERROPOD_S3_BACKEND_PATH_STYLE", default_value_t = false)]
+        s3_backend_path_style: bool,
+        /// Optional external S3 endpoint for encrypted incremental offsite backups.
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_ENDPOINT")]
+        offsite_s3_endpoint: Option<String>,
+        /// External S3 bucket for encrypted incremental offsite backups.
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_BUCKET")]
+        offsite_s3_bucket: Option<String>,
+        /// External S3 region for offsite backups.
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_REGION", default_value = "us-east-1")]
+        offsite_s3_region: String,
+        /// External S3 access key ID for offsite backups.
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_ACCESS_KEY")]
+        offsite_s3_access_key: Option<String>,
+        /// External S3 secret access key for offsite backups.
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_SECRET_KEY")]
+        offsite_s3_secret_key: Option<String>,
+        /// Optional S3 key prefix for offsite backups.
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_PREFIX", default_value = "")]
+        offsite_s3_prefix: String,
+        /// Use path-style S3 addressing for offsite backups (e.g. MinIO).
+        #[arg(long, env = "FERROPOD_OFFSITE_S3_PATH_STYLE", default_value_t = false)]
+        offsite_s3_path_style: bool,
     },
     /// Start a local development instance using ./.ferropod-dev and auto-create a dev admin token.
     Dev {
@@ -773,11 +822,19 @@ async fn init_service(cfg: &Config) -> Result<PlatformService> {
         cfg.db_cache_size_kb,
         cfg.db_max_query_result_bytes,
     )?);
-    let blob_store = Arc::new(FsBlobStore::new(
-        cfg.blobs_dir(),
-        core_store.clone(),
-        cfg.blob_gc_grace_secs,
-    )?);
+    let blob_store: Arc<dyn ObjectStore> = match cfg.blob_backend {
+        BlobBackend::Fs => Arc::new(FsBlobStore::new(
+            cfg.blobs_dir(),
+            core_store.clone(),
+            cfg.blob_gc_grace_secs,
+        )?),
+        BlobBackend::S3 => Arc::new(S3BlobStore::from_config(
+            &cfg.s3_backend,
+            cfg.data_dir.join(".tmp").join("s3_blobs"),
+            core_store.clone(),
+            cfg.blob_gc_grace_secs,
+        )?),
+    };
     let log_store = Arc::new(DailyLogStore::open(cfg.logs_dir(), cfg.log_channel_capacity).await?);
 
     let svc = PlatformService::new(
@@ -824,11 +881,45 @@ async fn async_main(
             otlp_endpoint: _,
             otlp_headers: _,
             otlp_service_name: _,
+            blob_backend,
+            s3_backend_endpoint,
+            s3_backend_bucket,
+            s3_backend_region,
+            s3_backend_access_key,
+            s3_backend_secret_key,
+            s3_backend_prefix,
+            s3_backend_path_style,
+            offsite_s3_endpoint,
+            offsite_s3_bucket,
+            offsite_s3_region,
+            offsite_s3_access_key,
+            offsite_s3_secret_key,
+            offsite_s3_prefix,
+            offsite_s3_path_style,
         } => {
             let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
             cfg.otlp = otlp_cfg;
+            cfg.blob_backend = blob_backend;
+            cfg.s3_backend = S3StorageConfig {
+                endpoint: s3_backend_endpoint,
+                bucket: s3_backend_bucket,
+                region: s3_backend_region,
+                access_key: s3_backend_access_key,
+                secret_key: s3_backend_secret_key,
+                prefix: s3_backend_prefix,
+                path_style: s3_backend_path_style,
+            };
+            cfg.offsite_backup = S3StorageConfig {
+                endpoint: offsite_s3_endpoint,
+                bucket: offsite_s3_bucket,
+                region: offsite_s3_region,
+                access_key: offsite_s3_access_key,
+                secret_key: offsite_s3_secret_key,
+                prefix: offsite_s3_prefix,
+                path_style: offsite_s3_path_style,
+            };
             let tls_active = tls_cert.is_some()
                 || tls_key.is_some()
                 || !acme_domain.is_empty()

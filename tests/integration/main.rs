@@ -14,4 +14,5 @@ mod phase_a_fd_reload;
 mod phase_a_fuzz_regressions;
 mod phase_a_otlp;
 mod phase_a_scopes_wit;
+mod phase_b_s3_backend_backup;
 mod platform_settings;
