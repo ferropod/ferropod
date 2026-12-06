@@ -174,6 +174,10 @@ pub fn router() -> Router<PlatformService> {
             "/backups/offsite/{name}/restore",
             post(ops::restore_offsite_backup_by_name),
         )
+        .route("/backups/pitr/status", get(ops::pitr_status))
+        .route("/backups/pitr/points", get(ops::pitr_points))
+        .route("/backups/pitr/archive", post(ops::pitr_archive))
+        .route("/backups/pitr/restore", post(ops::pitr_restore))
         .route("/backups/{name}", delete(ops::delete_backup))
         .route("/backups/{name}/download", get(ops::download_backup))
         .route("/backups/{name}/restore", post(ops::restore_backup))

@@ -3,6 +3,7 @@ pub mod core_store;
 pub mod kv_store;
 pub mod log_store;
 pub mod offsite_backup;
+pub mod pitr;
 pub mod queue_store;
 pub mod s3_blob_store;
 pub mod s3_client;

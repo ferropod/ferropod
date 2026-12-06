@@ -251,6 +251,40 @@ fn default_otlp_request_timeout_ms() -> u64 {
 fn default_redis_default_ns() -> String {
     "default".to_string()
 }
+fn default_pitr_interval_secs() -> u64 {
+    10
+}
+fn default_pitr_retention_hours() -> u64 {
+    168
+}
+
+/// Optional Point-in-Time Recovery (PITR) WAL/generation archiving configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PitrConfig {
+    /// Enable continuous PITR WAL/generation archiving (default `false` = zero idle overhead).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional override directory for PITR archives (defaults to `<data_dir>/pitr`).
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Archive polling interval in seconds when PITR is enabled.
+    #[serde(default = "default_pitr_interval_secs")]
+    pub interval_secs: u64,
+    /// Retention window in hours for archived WAL segments and superseded bases.
+    #[serde(default = "default_pitr_retention_hours")]
+    pub retention_hours: u64,
+}
+
+impl Default for PitrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            interval_secs: default_pitr_interval_secs(),
+            retention_hours: default_pitr_retention_hours(),
+        }
+    }
+}
 
 /// Optional OpenTelemetry / OTLP HTTP JSON exporter configuration.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +492,8 @@ pub struct Config {
     pub s3_backend: S3StorageConfig,
     #[serde(default)]
     pub offsite_backup: S3StorageConfig,
+    #[serde(default)]
+    pub pitr: PitrConfig,
 }
 
 impl Config {
@@ -537,6 +573,7 @@ impl Config {
                         blob_backend: BlobBackend::Fs,
                         s3_backend: S3StorageConfig::default(),
                         offsite_backup: S3StorageConfig::default(),
+                        pitr: PitrConfig::default(),
                     }
                 } else if resolved == Profile::Standard {
                     Self {
@@ -590,6 +627,7 @@ impl Config {
                         blob_backend: BlobBackend::Fs,
                         s3_backend: S3StorageConfig::default(),
                         offsite_backup: S3StorageConfig::default(),
+                        pitr: PitrConfig::default(),
                     }
                 } else {
                     Self {
@@ -635,6 +673,7 @@ impl Config {
                         blob_backend: BlobBackend::Fs,
                         s3_backend: S3StorageConfig::default(),
                         offsite_backup: S3StorageConfig::default(),
+                        pitr: PitrConfig::default(),
                     }
                 }
             }
@@ -681,6 +720,7 @@ impl Config {
                 blob_backend: BlobBackend::Fs,
                 s3_backend: S3StorageConfig::default(),
                 offsite_backup: S3StorageConfig::default(),
+                pitr: PitrConfig::default(),
             },
             Profile::Standard => Self {
                 profile,
@@ -725,6 +765,7 @@ impl Config {
                 blob_backend: BlobBackend::Fs,
                 s3_backend: S3StorageConfig::default(),
                 offsite_backup: S3StorageConfig::default(),
+                pitr: PitrConfig::default(),
             },
             Profile::HighPerf => Self {
                 profile,
@@ -769,6 +810,7 @@ impl Config {
                 blob_backend: BlobBackend::Fs,
                 s3_backend: S3StorageConfig::default(),
                 offsite_backup: S3StorageConfig::default(),
+                pitr: PitrConfig::default(),
             },
         }
     }
@@ -811,6 +853,13 @@ impl Config {
 
     pub fn certs_dir(&self) -> PathBuf {
         self.data_dir.join("certs")
+    }
+
+    pub fn pitr_dir(&self) -> PathBuf {
+        self.pitr
+            .dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("pitr"))
     }
 }
 

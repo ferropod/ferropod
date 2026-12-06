@@ -86,6 +86,30 @@ pub async fn run_maintenance_loop(svc: PlatformService, shutdown_rx: watch::Rece
         }
     };
 
+    let svc_pitr = svc.clone();
+    let mut rx_pitr = shutdown_rx.clone();
+    let pitr_fut = async move {
+        if !svc_pitr.config().pitr.enabled {
+            return;
+        }
+        let mut pitr_interval = tokio::time::interval(Duration::from_secs(
+            svc_pitr.config().pitr.interval_secs.max(1),
+        ));
+        pitr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = pitr_interval.tick() => {
+                    svc_pitr.run_pitr_tick().await;
+                }
+                changed = rx_pitr.changed() => {
+                    if changed.is_err() || *rx_pitr.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
     let mut rx_cron = shutdown_rx;
     let cron_fut = async move {
         let mut cron_interval = tokio::time::interval(Duration::from_secs(1));
@@ -108,6 +132,6 @@ pub async fn run_maintenance_loop(svc: PlatformService, shutdown_rx: watch::Rece
         }
     };
 
-    tokio::join!(maint_fut, queue_fut, cron_fut);
+    tokio::join!(maint_fut, queue_fut, cron_fut, pitr_fut);
     debug!("maintenance loop stopping for shutdown");
 }
