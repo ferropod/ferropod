@@ -4,13 +4,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::core::model::{
-    AiProviderRecord, AiUsageRecord, AlertWebhookRecord, ApiToken, BucketMeta, BucketOpts,
-    ByteRange, ByteStream, CronJob, DbFtsIndexMeta, Deployment, EnqueueOpts, FerroError, Job,
-    JobOutcome, JobStatus, KvKeyMeta, KvNamespaceMeta, KvNamespaceOpts, KvValue, LogEntry,
-    LogQuery, ObjectMeta, Project, ProjectOpts, QueryResult, QueueConfig, QueueStats, RequestCtx,
-    Result, Route, RouteEntry, SearchFieldSchema, SearchIndexMeta, SearchIndexOpts,
-    SearchQueryInput, SearchQueryResult, SqlValue, TargetEnv, TokenScope, UserDbMeta, UserDbOpts,
-    WorkerHttpRequest, WorkerHttpResponse,
+    ActorMessage, ActorResponse, ActorRuntimeStats, AiProviderRecord, AiUsageRecord,
+    AlertWebhookRecord, ApiToken, BucketMeta, BucketOpts, ByteRange, ByteStream, CronJob,
+    DbFtsIndexMeta, Deployment, EnqueueOpts, FerroError, Job, JobOutcome, JobStatus, KvKeyMeta,
+    KvNamespaceMeta, KvNamespaceOpts, KvValue, LogEntry, LogQuery, ObjectMeta, Project,
+    ProjectOpts, QueryResult, QueueConfig, QueueStats, RequestCtx, Result, Route, RouteEntry,
+    SearchFieldSchema, SearchIndexMeta, SearchIndexOpts, SearchQueryInput, SearchQueryResult,
+    SqlValue, TargetEnv, TokenScope, UserDbMeta, UserDbOpts, WorkerHttpRequest, WorkerHttpResponse,
 };
 
 #[async_trait]
@@ -580,6 +580,43 @@ pub trait WorkerRuntime: Send + Sync {
     ) -> Result<WorkerHttpResponse>;
     async fn handle_queue(&self, ctx: RequestCtx, jobs: Vec<Job>) -> Result<Vec<JobOutcome>>;
     async fn handle_cron(&self, ctx: RequestCtx, expr: &str) -> Result<()>;
+
+    async fn handle_actor_message(
+        &self,
+        ctx: RequestCtx,
+        actor_class: &str,
+        actor_id: &str,
+        message: ActorMessage,
+    ) -> Result<ActorResponse> {
+        let _ = (ctx, actor_class, actor_id, message);
+        Err(FerroError::NotImplemented("actor runtime".into()))
+    }
+
+    async fn handle_actor_alarm(
+        &self,
+        ctx: RequestCtx,
+        actor_class: &str,
+        actor_id: &str,
+        scheduled_at_ms: i64,
+    ) -> Result<()> {
+        let _ = (ctx, actor_class, actor_id, scheduled_at_ms);
+        Err(FerroError::NotImplemented("actor runtime".into()))
+    }
+
+    async fn actor_stats(&self, project_id: &str) -> ActorRuntimeStats {
+        let _ = project_id;
+        ActorRuntimeStats::default()
+    }
+
+    async fn is_actor_active(&self, project_id: &str, actor_class: &str, actor_id: &str) -> bool {
+        let _ = (project_id, actor_class, actor_id);
+        false
+    }
+
+    async fn hibernate_project_actors(&self, project_id: &str) -> usize {
+        let _ = project_id;
+        0
+    }
 }
 
 #[async_trait]

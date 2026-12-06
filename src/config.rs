@@ -233,6 +233,15 @@ fn default_search_default_writer_budget_mb() -> usize {
 fn default_wasm_max_hostcalls() -> u32 {
     500
 }
+fn default_actor_idle_timeout_secs() -> u64 {
+    300
+}
+fn default_max_active_actors() -> usize {
+    64
+}
+fn default_actor_mailbox_capacity() -> usize {
+    128
+}
 fn default_otlp_trace_queue_capacity() -> usize {
     1_024
 }
@@ -472,6 +481,12 @@ pub struct Config {
     pub search_default_writer_budget_mb: usize,
     #[serde(default = "default_wasm_max_hostcalls")]
     pub wasm_max_hostcalls: u32,
+    #[serde(default = "default_actor_idle_timeout_secs")]
+    pub actor_idle_timeout_secs: u64,
+    #[serde(default = "default_max_active_actors")]
+    pub max_active_actors: usize,
+    #[serde(default = "default_actor_mailbox_capacity")]
+    pub actor_mailbox_capacity: usize,
     #[serde(default)]
     pub otlp: OtlpConfig,
     /// Optional Redis RESP2/RESP3 TCP listen address (`None` = disabled, zero idle overhead).
@@ -564,6 +579,9 @@ impl Config {
                         search_max_concurrency: 8,
                         search_default_writer_budget_mb: 15,
                         wasm_max_hostcalls: 500,
+                        actor_idle_timeout_secs: 120,
+                        max_active_actors: if is_tiny { 16 } else { 32 },
+                        actor_mailbox_capacity: 64,
                         otlp: OtlpConfig::default(),
                         redis_bind: None,
                         redis_default_ns: default_redis_default_ns(),
@@ -618,6 +636,9 @@ impl Config {
                         search_max_concurrency: 16,
                         search_default_writer_budget_mb: 32,
                         wasm_max_hostcalls: 1_000,
+                        actor_idle_timeout_secs: 300,
+                        max_active_actors: (mem_mib / 32).clamp(64, 256),
+                        actor_mailbox_capacity: 128,
                         otlp: OtlpConfig::default(),
                         redis_bind: None,
                         redis_default_ns: default_redis_default_ns(),
@@ -664,6 +685,9 @@ impl Config {
                         search_max_concurrency: (cores * 4).clamp(32, 128),
                         search_default_writer_budget_mb: 128,
                         wasm_max_hostcalls: 2_000,
+                        actor_idle_timeout_secs: 600,
+                        max_active_actors: (mem_mib / 16).clamp(256, 2048),
+                        actor_mailbox_capacity: 256,
                         otlp: OtlpConfig::default(),
                         redis_bind: None,
                         redis_default_ns: default_redis_default_ns(),
@@ -711,6 +735,9 @@ impl Config {
                 search_max_concurrency: 8,
                 search_default_writer_budget_mb: 15,
                 wasm_max_hostcalls: 500,
+                actor_idle_timeout_secs: 120,
+                max_active_actors: 32,
+                actor_mailbox_capacity: 64,
                 otlp: OtlpConfig::default(),
                 redis_bind: None,
                 redis_default_ns: default_redis_default_ns(),
@@ -756,6 +783,9 @@ impl Config {
                 search_max_concurrency: 16,
                 search_default_writer_budget_mb: 32,
                 wasm_max_hostcalls: 1_000,
+                actor_idle_timeout_secs: 300,
+                max_active_actors: 128,
+                actor_mailbox_capacity: 128,
                 otlp: OtlpConfig::default(),
                 redis_bind: None,
                 redis_default_ns: default_redis_default_ns(),
@@ -801,6 +831,9 @@ impl Config {
                 search_max_concurrency: 32,
                 search_default_writer_budget_mb: 128,
                 wasm_max_hostcalls: 2_000,
+                actor_idle_timeout_secs: 600,
+                max_active_actors: 512,
+                actor_mailbox_capacity: 256,
                 otlp: OtlpConfig::default(),
                 redis_bind: None,
                 redis_default_ns: default_redis_default_ns(),
@@ -829,6 +862,10 @@ impl Config {
 
     pub fn search_db_path(&self) -> PathBuf {
         self.data_dir.join("search.db")
+    }
+
+    pub fn actor_db_path(&self) -> PathBuf {
+        self.data_dir.join("actors.db")
     }
 
     pub fn search_indexes_dir(&self) -> PathBuf {

@@ -11,8 +11,14 @@ use crate::core::model::{FerroError, Result};
 /// Embedded canonical `wit/platform.wit` contract compiled into the host binary.
 pub const EMBEDDED_PLATFORM_WIT: &str = include_str!("../../../wit/platform.wit");
 
+/// Embedded additive `wit/actor/actor.wit` contract compiled into the host binary.
+pub const EMBEDDED_ACTOR_WIT: &str = include_str!("../../../wit/actor/actor.wit");
+
 /// Canonical baseline package version guaranteed backward-compatible across v0.2.x.
 pub const BASELINE_PLATFORM_VERSION: WitSemver = WitSemver::new(0, 2, 0);
+
+/// Initial additive actor package version.
+pub const BASELINE_ACTOR_VERSION: WitSemver = WitSemver::new(0, 1, 0);
 
 /// Semantic version for WIT packages and interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -284,6 +290,41 @@ impl WitCompatibilityRegistry {
                 required_functions: funcs.iter().map(|s| (*s).to_string()).collect(),
             });
         }
+
+        // Additive Stateful Actor WIT contract (`ferropod:actor@0.1.0`).
+        policies.push(WitInterfacePolicy {
+            namespace: "ferropod".into(),
+            package: "actor".into(),
+            interface: "storage".into(),
+            direction: WitDirection::Import,
+            min_version: BASELINE_ACTOR_VERSION,
+            current_version: BASELINE_ACTOR_VERSION,
+            supported_versions: vec![BASELINE_ACTOR_VERSION],
+            allow_0_2_patch_range: false,
+            status: WitSupportStatus::Active,
+            required_functions: vec![
+                "get".into(),
+                "put".into(),
+                "delete".into(),
+                "%list".into(),
+                "commit-tx".into(),
+                "set-alarm".into(),
+                "get-alarm".into(),
+                "delete-alarm".into(),
+            ],
+        });
+        policies.push(WitInterfacePolicy {
+            namespace: "ferropod".into(),
+            package: "actor".into(),
+            interface: "handler".into(),
+            direction: WitDirection::Export,
+            min_version: BASELINE_ACTOR_VERSION,
+            current_version: BASELINE_ACTOR_VERSION,
+            supported_versions: vec![BASELINE_ACTOR_VERSION],
+            allow_0_2_patch_range: false,
+            status: WitSupportStatus::Active,
+            required_functions: vec!["on-message".into(), "on-alarm".into()],
+        });
 
         // Standard WASI Preview 2 packages (0.2.0 ..= 0.2.12).
         let wasi_max = WitSemver::new(0, 2, 12);
@@ -561,6 +602,7 @@ impl WitCompatibilityRegistry {
         let mut has_http_export = false;
         let mut has_queue_export = false;
         let mut has_sched_export = false;
+        let mut has_actor_export = false;
         for (name, _) in comp_ty.exports(engine) {
             if name.starts_with("wasi:http/incoming-handler@") {
                 has_http_export = true;
@@ -568,6 +610,8 @@ impl WitCompatibilityRegistry {
                 has_queue_export = true;
             } else if name.starts_with("ferropod:platform/scheduled@") {
                 has_sched_export = true;
+            } else if name.starts_with("ferropod:actor/handler@") {
+                has_actor_export = true;
             }
             self.evaluate_interface(
                 name,
@@ -586,6 +630,9 @@ impl WitCompatibilityRegistry {
         }
         if has_sched_export {
             detected_worlds.push("scheduled-worker".to_string());
+        }
+        if has_actor_export {
+            detected_worlds.push("actor-worker".to_string());
         }
 
         for w in &warnings {
@@ -719,6 +766,83 @@ impl WitCompatibilityRegistry {
             baseline_version: BASELINE_PLATFORM_VERSION,
             verified_interfaces,
             verified_worlds,
+        })
+    }
+
+    /// Verifies that `wit/actor/actor.wit` preserves `ferropod:actor@0.1.0` interfaces and world.
+    pub fn verify_actor_wit_contract(&self, wit_source: &str) -> Result<WitContractAudit> {
+        let header_line = wit_source
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("package "))
+            .ok_or_else(|| {
+                FerroError::InvalidArgument("actor WIT source missing 'package ...;' header".into())
+            })?;
+
+        let pkg_ver_raw = header_line
+            .strip_prefix("package ferropod:actor@")
+            .and_then(|rest| rest.strip_suffix(';'))
+            .map(str::trim)
+            .ok_or_else(|| {
+                FerroError::InvalidArgument(format!(
+                    "expected 'package ferropod:actor@<semver>;', found '{header_line}'"
+                ))
+            })?;
+        let pkg_ver = WitSemver::parse(pkg_ver_raw)?;
+        if pkg_ver.major != BASELINE_ACTOR_VERSION.major
+            || pkg_ver.minor < BASELINE_ACTOR_VERSION.minor
+        {
+            return Err(FerroError::InvalidArgument(format!(
+                "actor WIT package version {pkg_ver} is incompatible with baseline {}",
+                BASELINE_ACTOR_VERSION
+            )));
+        }
+
+        let blocks = parse_wit_blocks(wit_source);
+        let mut verified_interfaces = Vec::new();
+        for policy in &self.policies {
+            if policy.namespace != "ferropod" || policy.package != "actor" {
+                continue;
+            }
+            if matches!(policy.status, WitSupportStatus::Unsupported { .. }) {
+                continue;
+            }
+            let body = blocks.interfaces.get(&policy.interface).ok_or_else(|| {
+                FerroError::InvalidArgument(format!(
+                    "actor WIT contract missing required interface '{}' for ferropod:actor@{}",
+                    policy.interface, BASELINE_ACTOR_VERSION
+                ))
+            })?;
+            for func_name in &policy.required_functions {
+                let needle = format!("{func_name}: func(");
+                if !body.contains(&needle) {
+                    return Err(FerroError::InvalidArgument(format!(
+                        "actor WIT interface '{}' missing required function '{func_name}'",
+                        policy.interface
+                    )));
+                }
+            }
+            verified_interfaces.push(policy.qualified_name());
+        }
+
+        let body = blocks.worlds.get("actor-worker").ok_or_else(|| {
+            FerroError::InvalidArgument(
+                "actor WIT contract missing required world 'actor-worker'".into(),
+            )
+        })?;
+        for req in ["import storage;", "export handler;"] {
+            if !body.contains(req) {
+                return Err(FerroError::InvalidArgument(format!(
+                    "actor WIT world 'actor-worker' missing required declaration '{req}'"
+                )));
+            }
+        }
+
+        Ok(WitContractAudit {
+            package_header: header_line.to_string(),
+            baseline_version: BASELINE_ACTOR_VERSION,
+            verified_interfaces,
+            verified_worlds: vec!["actor-worker".to_string()],
         })
     }
 }

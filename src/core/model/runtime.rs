@@ -132,3 +132,48 @@ pub struct CronJobOpts {
     pub timeout_ms: Option<u64>,
     pub max_retries: Option<u32>,
 }
+
+/// Message delivered to a Stateful Actor (`ferropod:actor/handler.on-message`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorMessage {
+    pub kind: String,
+    pub payload: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub request_id: String,
+}
+
+/// Response returned from a Stateful Actor (`ferropod:actor/handler.on-message`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Descriptor for a currently warm, in-memory Stateful Actor instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveActorInfo {
+    pub actor_class: String,
+    pub actor_id: String,
+    pub deployment_id: String,
+    pub messages_processed: u64,
+    pub last_used_ms: i64,
+}
+
+/// Runtime telemetry for Stateful Actors.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActorRuntimeStats {
+    pub active_actors: usize,
+    pub global_active_actors: usize,
+    pub max_active_actors: usize,
+    pub actor_idle_timeout_secs: u64,
+    pub total_messages: u64,
+    pub total_alarms: u64,
+    pub cold_starts: u64,
+    pub warm_hits: u64,
+    pub rehydrations: u64,
+    pub hibernations_idle: u64,
+    pub hibernations_lru: u64,
+    pub mailbox_rejections: u64,
+    pub actors: Vec<ActiveActorInfo>,
+}

@@ -1,3 +1,4 @@
+pub mod actor_store;
 pub mod blob_fs;
 pub mod core_store;
 pub mod kv_store;

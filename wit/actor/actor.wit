@@ -1,0 +1,51 @@
+package ferropod:actor@0.1.0;
+
+interface storage {
+    record kv-put {
+        key: string,
+        value: list<u8>,
+    }
+
+    record kv-entry {
+        key: string,
+        value: list<u8>,
+        updated-at: s64,
+    }
+
+    variant tx-op {
+        put(kv-put),
+        delete(string),
+    }
+
+    get: func(key: string) -> result<option<list<u8>>, string>;
+    put: func(key: string, value: list<u8>) -> result<_, string>;
+    delete: func(key: string) -> result<_, string>;
+    %list: func(prefix: option<string>, limit: option<u32>) -> result<list<kv-entry>, string>;
+    commit-tx: func(ops: list<tx-op>) -> result<_, string>;
+    set-alarm: func(scheduled-at-ms: s64) -> result<_, string>;
+    get-alarm: func() -> result<option<s64>, string>;
+    delete-alarm: func() -> result<_, string>;
+}
+
+interface handler {
+    record actor-message {
+        kind: string,
+        payload: list<u8>,
+        headers: list<tuple<string, string>>,
+        request-id: string,
+    }
+
+    record actor-response {
+        status: u16,
+        body: list<u8>,
+        headers: list<tuple<string, string>>,
+    }
+
+    on-message: func(actor-id: string, message: actor-message) -> result<actor-response, string>;
+    on-alarm: func(actor-id: string, scheduled-at-ms: s64) -> result<_, string>;
+}
+
+world actor-worker {
+    import storage;
+    export handler;
+}

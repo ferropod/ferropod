@@ -110,6 +110,32 @@ pub async fn run_maintenance_loop(svc: PlatformService, shutdown_rx: watch::Rece
         }
     };
 
+    let svc_actor = svc.clone();
+    let mut rx_actor = shutdown_rx.clone();
+    let actor_fut = async move {
+        let mut alarm_interval = tokio::time::interval(Duration::from_millis(200));
+        alarm_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = svc_actor.actor_alarm_notified() => {}
+                _ = alarm_interval.tick() => {}
+                changed = rx_actor.changed() => {
+                    if changed.is_err() || *rx_actor.borrow() {
+                        break;
+                    }
+                }
+            }
+            if *rx_actor.borrow() {
+                break;
+            }
+            if is_under_memory_pressure().await {
+                warn!("skipping actor alarm tick due to high RSS memory pressure (>85% budget)");
+            } else if let Err(e) = svc_actor.dispatch_due_actor_alarms_tick().await {
+                warn!(error = %e, "actor alarm dispatcher tick failed");
+            }
+        }
+    };
+
     let mut rx_cron = shutdown_rx;
     let cron_fut = async move {
         let mut cron_interval = tokio::time::interval(Duration::from_secs(1));
@@ -132,6 +158,6 @@ pub async fn run_maintenance_loop(svc: PlatformService, shutdown_rx: watch::Rece
         }
     };
 
-    tokio::join!(maint_fut, queue_fut, cron_fut, pitr_fut);
+    tokio::join!(maint_fut, queue_fut, cron_fut, pitr_fut, actor_fut);
     debug!("maintenance loop stopping for shutdown");
 }

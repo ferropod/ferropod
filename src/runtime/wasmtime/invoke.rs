@@ -8,8 +8,8 @@ use chrono::Utc;
 use http::Method;
 
 use crate::core::model::{
-    Deployment, FerroError, Job, JobOutcome, RequestCtx, Result, WorkerHttpRequest,
-    WorkerHttpResponse,
+    ActorMessage, ActorResponse, ActorRuntimeStats, Deployment, FerroError, Job, JobOutcome,
+    RequestCtx, Result, WorkerHttpRequest, WorkerHttpResponse,
 };
 use crate::core::traits::WorkerRuntime;
 
@@ -411,5 +411,45 @@ impl WorkerRuntime for WasmtimeRuntime {
                 resp.status
             )))
         }
+    }
+
+    async fn handle_actor_message(
+        &self,
+        ctx: RequestCtx,
+        actor_class: &str,
+        actor_id: &str,
+        message: ActorMessage,
+    ) -> Result<ActorResponse> {
+        let rt = self.self_arc()?;
+        self.actors
+            .send_message(&rt, ctx, actor_class, actor_id, message)
+            .await
+    }
+
+    async fn handle_actor_alarm(
+        &self,
+        ctx: RequestCtx,
+        actor_class: &str,
+        actor_id: &str,
+        scheduled_at_ms: i64,
+    ) -> Result<()> {
+        let rt = self.self_arc()?;
+        self.actors
+            .dispatch_alarm(&rt, ctx, actor_class, actor_id, scheduled_at_ms)
+            .await
+    }
+
+    async fn actor_stats(&self, project_id: &str) -> ActorRuntimeStats {
+        self.actors.stats(project_id).await
+    }
+
+    async fn is_actor_active(&self, project_id: &str, actor_class: &str, actor_id: &str) -> bool {
+        self.actors
+            .is_active(project_id, actor_class, actor_id)
+            .await
+    }
+
+    async fn hibernate_project_actors(&self, project_id: &str) -> usize {
+        self.actors.hibernate_project(project_id).await
     }
 }
