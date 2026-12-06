@@ -9,6 +9,9 @@ pub mod router;
 pub mod s3_api;
 pub mod s3_sigv4;
 pub mod tls;
+pub mod ws_api;
+pub mod ws_hub;
+pub mod ws_proto;
 
 /// Extract the request target host from the HTTP `Host` header, falling back to HTTP/2 `:authority`.
 pub(super) fn extract_request_host<B>(req: &Request<B>) -> Option<&str> {

@@ -14,11 +14,17 @@ pub const EMBEDDED_PLATFORM_WIT: &str = include_str!("../../../wit/platform.wit"
 /// Embedded additive `wit/actor/actor.wit` contract compiled into the host binary.
 pub const EMBEDDED_ACTOR_WIT: &str = include_str!("../../../wit/actor/actor.wit");
 
+/// Embedded additive `wit/websocket/websocket.wit` contract compiled into the host binary.
+pub const EMBEDDED_WEBSOCKET_WIT: &str = include_str!("../../../wit/websocket/websocket.wit");
+
 /// Canonical baseline package version guaranteed backward-compatible across v0.2.x.
 pub const BASELINE_PLATFORM_VERSION: WitSemver = WitSemver::new(0, 2, 0);
 
 /// Initial additive actor package version.
 pub const BASELINE_ACTOR_VERSION: WitSemver = WitSemver::new(0, 1, 0);
+
+/// Canonical WebSocket package version.
+pub const BASELINE_WEBSOCKET_VERSION: WitSemver = WitSemver::new(0, 1, 0);
 
 /// Semantic version for WIT packages and interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -326,6 +332,42 @@ impl WitCompatibilityRegistry {
             required_functions: vec!["on-message".into(), "on-alarm".into()],
         });
 
+        // Additive Native WebSocket Workers contract (`ferropod:websocket@0.1.0`).
+        policies.push(WitInterfacePolicy {
+            namespace: "ferropod".into(),
+            package: "websocket".into(),
+            interface: "hub".into(),
+            direction: WitDirection::Import,
+            min_version: BASELINE_WEBSOCKET_VERSION,
+            current_version: BASELINE_WEBSOCKET_VERSION,
+            supported_versions: vec![BASELINE_WEBSOCKET_VERSION],
+            allow_0_2_patch_range: false,
+            status: WitSupportStatus::Active,
+            required_functions: vec![
+                "send".into(),
+                "broadcast-room".into(),
+                "broadcast-tag".into(),
+                "join-room".into(),
+                "leave-room".into(),
+                "add-tag".into(),
+                "close".into(),
+                "set-attachment".into(),
+                "get-attachment".into(),
+            ],
+        });
+        policies.push(WitInterfacePolicy {
+            namespace: "ferropod".into(),
+            package: "websocket".into(),
+            interface: "handler".into(),
+            direction: WitDirection::Export,
+            min_version: BASELINE_WEBSOCKET_VERSION,
+            current_version: BASELINE_WEBSOCKET_VERSION,
+            supported_versions: vec![BASELINE_WEBSOCKET_VERSION],
+            allow_0_2_patch_range: false,
+            status: WitSupportStatus::Active,
+            required_functions: vec!["on-connect".into(), "on-message".into(), "on-close".into()],
+        });
+
         // Standard WASI Preview 2 packages (0.2.0 ..= 0.2.12).
         let wasi_max = WitSemver::new(0, 2, 12);
         let wasi_ifaces: &[(&str, &[(&str, WitDirection)])] = &[
@@ -603,6 +645,7 @@ impl WitCompatibilityRegistry {
         let mut has_queue_export = false;
         let mut has_sched_export = false;
         let mut has_actor_export = false;
+        let mut has_ws_export = false;
         for (name, _) in comp_ty.exports(engine) {
             if name.starts_with("wasi:http/incoming-handler@") {
                 has_http_export = true;
@@ -612,6 +655,8 @@ impl WitCompatibilityRegistry {
                 has_sched_export = true;
             } else if name.starts_with("ferropod:actor/handler@") {
                 has_actor_export = true;
+            } else if name.starts_with("ferropod:websocket/handler@") {
+                has_ws_export = true;
             }
             self.evaluate_interface(
                 name,
@@ -633,6 +678,9 @@ impl WitCompatibilityRegistry {
         }
         if has_actor_export {
             detected_worlds.push("actor-worker".to_string());
+        }
+        if has_ws_export {
+            detected_worlds.push("ws-worker".to_string());
         }
 
         for w in &warnings {

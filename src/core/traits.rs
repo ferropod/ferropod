@@ -12,7 +12,9 @@ use crate::core::model::{
     QueueConfig, QueueConsumerGroup, QueueStats, RequestCtx, Result, Route, RouteEntry,
     SearchFieldSchema, SearchIndexMeta, SearchIndexOpts, SearchQueryInput, SearchQueryResult,
     SqlValue, TargetEnv, TokenScope, UserDbMeta, UserDbOpts, WorkerHttpRequest, WorkerHttpResponse,
+    WsConnectEvent,
 };
+use crate::gateway::ws_hub::WsPayload;
 
 #[async_trait]
 pub trait ProjectStore: Send + Sync {
@@ -654,6 +656,41 @@ pub trait WorkerRuntime: Send + Sync {
     async fn hibernate_project_actors(&self, project_id: &str) -> usize {
         let _ = project_id;
         0
+    }
+
+    async fn supports_websocket(&self, deployment: &Deployment) -> Result<bool> {
+        let _ = deployment;
+        Ok(false)
+    }
+
+    async fn handle_ws_connect(&self, ctx: RequestCtx, event: WsConnectEvent) -> Result<()> {
+        let _ = (ctx, event);
+        Err(FerroError::NotImplemented(
+            "websocket worker runtime not implemented".into(),
+        ))
+    }
+
+    async fn handle_ws_message(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        msg: WsPayload,
+    ) -> Result<()> {
+        let _ = (ctx, conn_id, msg);
+        Err(FerroError::NotImplemented(
+            "websocket worker runtime not implemented".into(),
+        ))
+    }
+
+    async fn handle_ws_close(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        code: u16,
+        reason: &str,
+    ) -> Result<()> {
+        let _ = (ctx, conn_id, code, reason);
+        Ok(())
     }
 }
 

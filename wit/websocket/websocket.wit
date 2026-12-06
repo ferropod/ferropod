@@ -1,0 +1,41 @@
+package ferropod:websocket@0.1.0;
+
+interface hub {
+    variant payload {
+        text(string),
+        binary(list<u8>),
+    }
+
+    send: func(conn-id: string, data: payload) -> result<bool, string>;
+    broadcast-room: func(room: string, data: payload, exclude-conn-id: option<string>) -> result<u32, string>;
+    broadcast-tag: func(tag: string, data: payload, exclude-conn-id: option<string>) -> result<u32, string>;
+    join-room: func(conn-id: string, room: string) -> result<bool, string>;
+    leave-room: func(conn-id: string, room: string) -> result<bool, string>;
+    add-tag: func(conn-id: string, tag: string) -> result<bool, string>;
+    close: func(conn-id: string, code: u16, reason: string) -> result<bool, string>;
+    set-attachment: func(conn-id: string, data: option<list<u8>>) -> result<_, string>;
+    get-attachment: func(conn-id: string) -> result<option<list<u8>>, string>;
+}
+
+interface handler {
+    record connect-event {
+        conn-id: string,
+        path: string,
+        query: string,
+        headers: list<tuple<string, string>>,
+    }
+
+    variant message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    on-connect: func(event: connect-event) -> result<_, string>;
+    on-message: func(conn-id: string, msg: message) -> result<_, string>;
+    on-close: func(conn-id: string, code: u16, reason: string) -> result<_, string>;
+}
+
+world ws-worker {
+    import hub;
+    export handler;
+}
