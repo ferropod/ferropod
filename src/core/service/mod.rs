@@ -263,6 +263,7 @@ pub struct PlatformServiceInner {
     pub(crate) tls_runtime: Arc<std::sync::RwLock<TlsRuntimeState>>,
     pub(crate) tls_reload_tx: watch::Sender<u64>,
     pub(crate) realtime: Arc<RealtimeHub>,
+    pub(crate) ws_hub: Arc<crate::gateway::ws_hub::WsHub>,
     pub(crate) ai_http_client_public: reqwest::Client,
     pub(crate) ai_http_client_private: reqwest::Client,
     pub(crate) proxy_http_client_public: reqwest::Client,
@@ -366,6 +367,12 @@ impl PlatformService {
             Profile::HighPerf => 4096,
         };
         let realtime = Arc::new(RealtimeHub::new(max_rt_channels));
+        let max_ws_connections = match config.profile.resolve() {
+            Profile::LowMem => 1024,
+            Profile::Standard | Profile::Auto => 4096,
+            Profile::HighPerf => 16_384,
+        };
+        let ws_hub = Arc::new(crate::gateway::ws_hub::WsHub::new(max_ws_connections));
         let offsite_backup = if config.offsite_backup.is_enabled() {
             Some(OffsiteBackupManager::from_config(
                 &config.offsite_backup,
@@ -407,6 +414,7 @@ impl PlatformService {
             tls_runtime: Arc::new(std::sync::RwLock::new(initial_tls_state)),
             tls_reload_tx,
             realtime,
+            ws_hub,
             offsite_backup,
             ai_http_client_public,
             ai_http_client_private,
@@ -640,6 +648,10 @@ impl PlatformService {
 
     pub fn runtime(&self) -> &Arc<dyn WorkerRuntime> {
         &self.runtime
+    }
+
+    pub fn ws_hub(&self) -> &Arc<crate::gateway::ws_hub::WsHub> {
+        &self.ws_hub
     }
 
     pub fn config(&self) -> &Config {

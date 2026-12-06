@@ -34,6 +34,7 @@ mod host_bindings;
 mod invoke;
 mod outbound;
 pub mod wit_compat;
+mod ws_worker;
 
 use host_bindings::HostState;
 use outbound::FerroHttpHooks;
@@ -92,12 +93,24 @@ pub(super) mod scheduled_wit {
     });
 }
 
+pub(super) mod ws_wit {
+    wasmtime::component::bindgen!({
+        path: "wit/websocket",
+        world: "ferropod:websocket/ws-worker",
+        imports: { default: async },
+        exports: { default: async },
+        require_store_data_send: true,
+    });
+}
+
 pub(super) use host_wit::ferropod::platform::{
     ai as wit_ai, bucket as wit_bucket, db as wit_db, env as wit_env, kv as wit_kv, log as wit_log,
     queue as wit_queue, search as wit_search,
 };
 pub(super) use queue_wit::exports::ferropod::platform::queue_consumer as wit_qc;
 pub(super) use scheduled_wit::exports::ferropod::platform::scheduled as wit_sched;
+pub(super) use ws_wit::exports::ferropod::websocket::handler as wit_ws_handler;
+pub(super) use ws_wit::ferropod::websocket::hub as wit_ws_hub;
 
 const EPOCH_TICK_MS: u64 = 100;
 const PIPE_CAPACITY_BYTES: usize = 64 * 1024;
@@ -146,6 +159,7 @@ struct LoadedComponent {
     http_pre: Option<Arc<ProxyPre<HostState>>>,
     queue_pre: Option<Arc<queue_wit::QueueWorkerPre<HostState>>>,
     sched_pre: Option<Arc<scheduled_wit::ScheduledWorkerPre<HostState>>>,
+    ws_pre: Option<Arc<ws_wit::WsWorkerPre<HostState>>>,
 }
 
 struct CachedComponent {
@@ -153,6 +167,7 @@ struct CachedComponent {
     http_pre: Option<Arc<ProxyPre<HostState>>>,
     queue_pre: Option<Arc<queue_wit::QueueWorkerPre<HostState>>>,
     sched_pre: Option<Arc<scheduled_wit::ScheduledWorkerPre<HostState>>>,
+    ws_pre: Option<Arc<ws_wit::WsWorkerPre<HostState>>>,
     artifact_key: Option<String>,
     last_used: u64,
 }
@@ -200,6 +215,9 @@ impl WasmtimeRuntime {
             .map_err(|e| {
             FerroError::Internal(anyhow!("failed to link ferropod host imports: {e:#}"))
         })?;
+        wit_ws_hub::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |s| s).map_err(
+            |e| FerroError::Internal(anyhow!("failed to link ferropod websocket hub: {e:#}")),
+        )?;
 
         let stop_epoch = Arc::new(AtomicBool::new(false));
         let epoch_engine = engine.clone();
@@ -315,11 +333,18 @@ impl WasmtimeRuntime {
             .ok()
             .and_then(|ip| scheduled_wit::ScheduledWorkerPre::new(ip).ok())
             .map(Arc::new);
+        let ws_pre = self
+            .linker
+            .instantiate_pre(component)
+            .ok()
+            .and_then(|ip| ws_wit::WsWorkerPre::new(ip).ok())
+            .map(Arc::new);
         LoadedComponent {
             component: component.clone(),
             http_pre,
             queue_pre,
             sched_pre,
+            ws_pre,
         }
     }
 
@@ -348,6 +373,7 @@ impl WasmtimeRuntime {
                 http_pre: loaded.http_pre,
                 queue_pre: loaded.queue_pre,
                 sched_pre: loaded.sched_pre,
+                ws_pre: loaded.ws_pre,
                 artifact_key,
                 last_used: tick,
             },
@@ -405,6 +431,7 @@ impl WasmtimeRuntime {
                 http_pre: entry.http_pre.clone(),
                 queue_pre: entry.queue_pre.clone(),
                 sched_pre: entry.sched_pre.clone(),
+                ws_pre: entry.ws_pre.clone(),
             });
         }
         None

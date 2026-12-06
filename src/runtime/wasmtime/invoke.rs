@@ -9,10 +9,12 @@ use http::Method;
 
 use crate::core::model::{
     Deployment, FerroError, Job, JobOutcome, RequestCtx, Result, WorkerHttpRequest,
-    WorkerHttpResponse,
+    WorkerHttpResponse, WsConnectEvent,
 };
 use crate::core::traits::WorkerRuntime;
+use crate::gateway::ws_hub::WsPayload;
 
+use super::ws_worker::WsDispatchEvent;
 use super::{wit_qc, wit_sched, WasmtimeRuntime};
 
 pub(super) fn parse_cron_http_target(raw_target: &str) -> (String, String) {
@@ -411,5 +413,42 @@ impl WorkerRuntime for WasmtimeRuntime {
                 resp.status
             )))
         }
+    }
+
+    async fn supports_websocket(&self, deployment: &Deployment) -> Result<bool> {
+        self.supports_ws_component(deployment).await
+    }
+
+    async fn handle_ws_connect(&self, ctx: RequestCtx, event: WsConnectEvent) -> Result<()> {
+        self.invoke_ws_event(ctx, WsDispatchEvent::Connect(event))
+            .await
+    }
+
+    async fn handle_ws_message(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        msg: WsPayload,
+    ) -> Result<()> {
+        self.invoke_ws_event(ctx, WsDispatchEvent::Message { conn_id, msg })
+            .await
+    }
+
+    async fn handle_ws_close(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        code: u16,
+        reason: &str,
+    ) -> Result<()> {
+        self.invoke_ws_event(
+            ctx,
+            WsDispatchEvent::Close {
+                conn_id,
+                code,
+                reason,
+            },
+        )
+        .await
     }
 }

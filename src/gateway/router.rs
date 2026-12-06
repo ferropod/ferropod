@@ -27,7 +27,7 @@ use crate::gateway::{
     local_api::{
         forward_dynamic_upstream, has_unsafe_path_segments, strip_hop_headers, LocalApiProxy,
     },
-    s3_api,
+    s3_api, ws_api, ws_proto,
 };
 use crate::web;
 
@@ -101,6 +101,11 @@ pub fn build_router(svc: PlatformService) -> Router {
         )
         .nest("/_blob", blob_router)
         .nest("/_s3", s3_router)
+        .route("/_ws/{project_id}", get(ws_api::ws_project_root_handler))
+        .route(
+            "/_ws/{project_id}/{*rest}",
+            get(ws_api::ws_project_subpath_handler),
+        )
         .merge(ai_realtime_routes)
         .merge(panel_routes)
         .fallback(host_route_handler)
@@ -303,6 +308,15 @@ async fn host_route_handler(
         attach_rate_limit_headers(&mut resp, rate_info);
         resp
     };
+
+    if has_worker
+        && ws_proto::is_websocket_upgrade(&headers)
+        && svc.deployment_supports_websocket(&dep).await
+    {
+        return finalize_resp(
+            ws_api::handle_ws_upgrade_for_deployment(svc, route.project_id, dep, req, None).await,
+        );
+    }
 
     if let Some(bucket) = dep.assets_bucket.as_deref() {
         if method == Method::GET || method == Method::HEAD {

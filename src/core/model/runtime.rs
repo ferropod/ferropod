@@ -90,6 +90,15 @@ pub struct WorkerHttpResponse {
     pub body: ByteStream,
 }
 
+/// Transport-agnostic WebSocket connection metadata passed to `WorkerRuntime::handle_ws_connect`.
+#[derive(Debug, Clone)]
+pub struct WsConnectEvent {
+    pub conn_id: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+}
+
 /// Outcome for a batch-processed job (used in M2 queue worker).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum JobOutcome {

@@ -10,8 +10,9 @@ use crate::core::model::{
     LogQuery, ObjectMeta, Project, ProjectOpts, QueryResult, QueueConfig, QueueStats, RequestCtx,
     Result, Route, RouteEntry, SearchFieldSchema, SearchIndexMeta, SearchIndexOpts,
     SearchQueryInput, SearchQueryResult, SqlValue, TargetEnv, TokenScope, UserDbMeta, UserDbOpts,
-    WorkerHttpRequest, WorkerHttpResponse,
+    WorkerHttpRequest, WorkerHttpResponse, WsConnectEvent,
 };
+use crate::gateway::ws_hub::WsPayload;
 
 #[async_trait]
 pub trait ProjectStore: Send + Sync {
@@ -580,6 +581,41 @@ pub trait WorkerRuntime: Send + Sync {
     ) -> Result<WorkerHttpResponse>;
     async fn handle_queue(&self, ctx: RequestCtx, jobs: Vec<Job>) -> Result<Vec<JobOutcome>>;
     async fn handle_cron(&self, ctx: RequestCtx, expr: &str) -> Result<()>;
+
+    async fn supports_websocket(&self, deployment: &Deployment) -> Result<bool> {
+        let _ = deployment;
+        Ok(false)
+    }
+
+    async fn handle_ws_connect(&self, ctx: RequestCtx, event: WsConnectEvent) -> Result<()> {
+        let _ = (ctx, event);
+        Err(FerroError::NotImplemented(
+            "websocket worker runtime not implemented".into(),
+        ))
+    }
+
+    async fn handle_ws_message(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        msg: WsPayload,
+    ) -> Result<()> {
+        let _ = (ctx, conn_id, msg);
+        Err(FerroError::NotImplemented(
+            "websocket worker runtime not implemented".into(),
+        ))
+    }
+
+    async fn handle_ws_close(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        code: u16,
+        reason: &str,
+    ) -> Result<()> {
+        let _ = (ctx, conn_id, code, reason);
+        Ok(())
+    }
 }
 
 #[async_trait]

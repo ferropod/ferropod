@@ -18,4 +18,5 @@ mod phase_b_pitr;
 mod phase_b_redis_resp;
 mod phase_b_s3_api;
 mod phase_b_s3_backend_backup;
+mod phase_c_websocket;
 mod platform_settings;

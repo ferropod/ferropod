@@ -156,7 +156,7 @@ impl HostState {
         }
     }
 
-    fn consume_hostcall(&mut self, op: &str) -> std::result::Result<(), String> {
+    pub(super) fn consume_hostcall(&mut self, op: &str) -> std::result::Result<(), String> {
         self.consume_hostcall_n(op, 1)
     }
 

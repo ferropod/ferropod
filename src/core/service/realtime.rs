@@ -5,7 +5,11 @@ use chrono::Utc;
 use tokio::sync::{broadcast, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::core::model::{Caller, FerroError, RealtimeChannelInfo, RealtimeMessage, Result};
+use crate::core::model::{
+    Caller, Deployment, FerroError, LogEntry, Project, RealtimeChannelInfo, RealtimeMessage,
+    RequestCtx, Result, TargetEnv, WsConnectEvent,
+};
+use crate::gateway::ws_hub::{WsHubStats, WsPayload};
 
 use super::PlatformService;
 
@@ -292,5 +296,189 @@ impl PlatformService {
                 .filter(|ch| caller.scope.allows_realtime_read(&ch.channel))
                 .collect())
         }
+    }
+
+    pub async fn resolve_ws_deployment(
+        &self,
+        project_id_or_name: &str,
+        target_env: Option<TargetEnv>,
+    ) -> Result<(Project, Deployment)> {
+        let proj = self.get_project_internal(project_id_or_name).await?;
+        let dep_id = match target_env.unwrap_or(TargetEnv::Prod) {
+            TargetEnv::Prod => proj.active_deployment_id.clone(),
+            TargetEnv::Preview => proj.preview_deployment_id.clone(),
+        }
+        .ok_or_else(|| {
+            FerroError::NotFound(format!(
+                "project '{}' has no active deployment for target env",
+                proj.name
+            ))
+        })?;
+        let dep = self
+            .projects
+            .get_deployment(&dep_id)
+            .await?
+            .ok_or_else(|| FerroError::NotFound(format!("deployment '{dep_id}'")))?;
+        Ok((proj, dep))
+    }
+
+    pub async fn deployment_supports_websocket(&self, deployment: &Deployment) -> bool {
+        if deployment.artifact_path.is_none() {
+            return false;
+        }
+        self.runtime
+            .supports_websocket(deployment)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn enrich_ws_ctx(&self, mut ctx: RequestCtx) -> RequestCtx {
+        if ctx.timeout_ms.is_none()
+            && ctx.wasm_max_memory_mb.is_none()
+            && !ctx.allow_private_outbound
+        {
+            if let Ok(Some(proj)) = self.projects.get_project(&ctx.project_id).await {
+                ctx = ctx.with_project_limits(&proj);
+            }
+        }
+        ctx
+    }
+
+    fn record_ws_error(&self, project_id: &str, request_id: &str, op: &str, err: &FerroError) {
+        self.metrics
+            .worker_errors_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.logs.emit(LogEntry {
+            id: None,
+            ts: Utc::now().timestamp_millis(),
+            project_id: Some(project_id.to_string()),
+            request_id: Some(request_id.to_string()),
+            source: "runtime".into(),
+            level: "error".into(),
+            message: format!("WebSocket {op} error: {err}"),
+            meta_json: None,
+        });
+    }
+
+    pub async fn invoke_ws_connect(&self, ctx: RequestCtx, event: WsConnectEvent) -> Result<()> {
+        let project_id = ctx.project_id.clone();
+        let request_id = ctx.request_id.clone();
+        let ctx = self.enrich_ws_ctx(ctx).await;
+        let res = self.runtime.handle_ws_connect(ctx, event).await;
+        if let Err(ref err) = res {
+            self.record_ws_error(&project_id, &request_id, "on-connect", err);
+        }
+        res
+    }
+
+    pub async fn invoke_ws_message(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        msg: WsPayload,
+    ) -> Result<()> {
+        let project_id = ctx.project_id.clone();
+        let request_id = ctx.request_id.clone();
+        let ctx = self.enrich_ws_ctx(ctx).await;
+        let res = self.runtime.handle_ws_message(ctx, conn_id, msg).await;
+        if let Err(ref err) = res {
+            self.record_ws_error(&project_id, &request_id, "on-message", err);
+        }
+        res
+    }
+
+    pub async fn invoke_ws_close(
+        &self,
+        ctx: RequestCtx,
+        conn_id: &str,
+        code: u16,
+        reason: &str,
+    ) -> Result<()> {
+        let project_id = ctx.project_id.clone();
+        let request_id = ctx.request_id.clone();
+        let ctx = self.enrich_ws_ctx(ctx).await;
+        let res = self
+            .runtime
+            .handle_ws_close(ctx, conn_id, code, reason)
+            .await;
+        if let Err(ref err) = res {
+            self.record_ws_error(&project_id, &request_id, "on-close", err);
+        }
+        res
+    }
+
+    pub async fn ws_stats(
+        &self,
+        caller: &Caller,
+        project_id_or_name: Option<&str>,
+    ) -> Result<WsHubStats> {
+        if let Some(raw) = project_id_or_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let proj = self.get_project_internal(raw).await?;
+            Self::require_project_read(caller, &proj.id)?;
+            return Ok(self.ws_hub.stats(Some(&proj.id)));
+        }
+        if caller.scope.allows_host_read() {
+            return Ok(self.ws_hub.stats(None));
+        }
+        if let Some(pid) = caller.project_id() {
+            return Ok(self.ws_hub.stats(Some(pid)));
+        }
+        Err(FerroError::Forbidden(
+            "insufficient scope to read websocket stats".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ws_broadcast(
+        &self,
+        caller: &Caller,
+        project_id_or_name: Option<&str>,
+        room: Option<&str>,
+        tag: Option<&str>,
+        conn_id: Option<&str>,
+        payload: WsPayload,
+        exclude_conn_id: Option<&str>,
+    ) -> Result<(String, usize)> {
+        let target_proj = project_id_or_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| caller.project_id())
+            .ok_or_else(|| FerroError::InvalidArgument("project_id is required".into()))?;
+        let proj = self.get_project_internal(target_proj).await?;
+        if !caller.scope.allows_project_write(&proj.id)
+            && !caller.scope.allows_realtime_write(&proj.id)
+        {
+            return Err(FerroError::Forbidden(format!(
+                "insufficient scope to broadcast websocket messages for project '{}'",
+                proj.id
+            )));
+        }
+
+        let room = room.map(str::trim).filter(|s| !s.is_empty());
+        let tag = tag.map(str::trim).filter(|s| !s.is_empty());
+        let conn_id = conn_id.map(str::trim).filter(|s| !s.is_empty());
+        let target_count = usize::from(room.is_some())
+            + usize::from(tag.is_some())
+            + usize::from(conn_id.is_some());
+        if target_count != 1 {
+            return Err(FerroError::InvalidArgument(
+                "specify exactly one target: 'room', 'tag', or 'conn_id'".into(),
+            ));
+        }
+
+        let delivered = if let Some(r) = room {
+            self.ws_hub
+                .broadcast_room(&proj.id, r, payload, exclude_conn_id)
+                .await?
+        } else if let Some(t) = tag {
+            self.ws_hub
+                .broadcast_tag(&proj.id, t, payload, exclude_conn_id)
+                .await?
+        } else if let Some(cid) = conn_id {
+            usize::from(self.ws_hub.send(&proj.id, cid, payload).await?)
+        } else {
+            0
+        };
+        Ok((proj.id, delivered))
     }
 }
