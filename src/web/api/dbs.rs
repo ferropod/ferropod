@@ -1,12 +1,13 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
 };
+use bytes::Bytes;
 use serde::Deserialize;
 
-use crate::core::model::{SqlValue, UserDbOpts};
+use crate::core::model::{FerroError, OutboxEventInput, SqlValue, UserDbOpts};
 use crate::core::service::PlatformService;
 use crate::gateway::guard::ApiError;
 
@@ -244,6 +245,76 @@ pub(super) async fn db_fts_query(
 ) -> Result<impl IntoResponse, ApiError> {
     let res = svc
         .query_user_db_fts(&caller, &id, &name, &req.query)
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DbOutboxExecuteReq {
+    #[serde(default)]
+    statements: Vec<DbStatementItem>,
+    #[serde(default)]
+    events: Vec<OutboxEventInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DbOutboxListQuery {
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DbOutboxRelayReq {
+    limit: Option<usize>,
+}
+
+pub(super) async fn db_outbox_execute(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(id): Path<String>,
+    Json(req): Json<DbOutboxExecuteReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let stmts = req
+        .statements
+        .into_iter()
+        .map(|s| (s.sql, s.params))
+        .collect();
+    let res = svc
+        .execute_user_db_with_outbox(&caller, &id, stmts, req.events)
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(res))
+}
+
+pub(super) async fn db_outbox_list(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(id): Path<String>,
+    Query(q): Query<DbOutboxListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let items = svc
+        .list_user_db_outbox(&caller, &id, q.status.as_deref(), q.limit.unwrap_or(100))
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(items))
+}
+
+pub(super) async fn db_outbox_relay(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = if body.is_empty() {
+        100
+    } else {
+        let req: DbOutboxRelayReq = serde_json::from_slice(&body)
+            .map_err(|e| ApiError(FerroError::InvalidArgument(e.to_string())))?;
+        req.limit.unwrap_or(100)
+    };
+    let res = svc
+        .relay_user_db_outbox(&caller, &id, limit)
         .await
         .map_err(ApiError)?;
     Ok(Json(res))

@@ -274,6 +274,7 @@ pub struct PlatformServiceInner {
     pub(crate) caches: PlatformCaches,
     pub(crate) offsite_backup: Option<OffsiteBackupManager>,
     pub(crate) pitr: Option<Arc<PitrManager>>,
+    pub(crate) outbox_notify: Arc<tokio::sync::Notify>,
 }
 
 impl PlatformService {
@@ -446,6 +447,7 @@ impl PlatformService {
                 db_row_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
             },
             pitr,
+            outbox_notify: Arc::new(tokio::sync::Notify::new()),
         };
         let svc = Self(Arc::new(inner));
         wasmtime_rt.bind_service(svc.clone());
@@ -758,6 +760,10 @@ impl PlatformService {
         let ai_cutoff_ms = Utc::now().timestamp_millis() - (30i64 * 86_400 * 1000);
         if let Err(e) = self.registry.cleanup_ai_usage_before(ai_cutoff_ms).await {
             warn!(error = %e, "ai usage cleanup error");
+        }
+
+        if let Err(e) = self.relay_all_outboxes_once().await {
+            warn!(error = %e, "transactional outbox relay error");
         }
 
         self.maybe_run_auto_backup().await;

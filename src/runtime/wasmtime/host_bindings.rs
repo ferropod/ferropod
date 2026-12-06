@@ -518,6 +518,7 @@ impl wit_queue::Host for HostState {
                 delay_secs: o.delay_secs,
                 priority: o.priority,
                 dedup_key: o.dedup_key,
+                ordering_key: None,
                 max_attempts: o.max_attempts,
             },
             None => EnqueueOpts::default(),

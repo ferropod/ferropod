@@ -145,6 +145,10 @@ impl JobStatus {
 pub struct Job {
     pub id: i64,
     pub queue: String,
+    #[serde(default)]
+    pub consumer_group: String,
+    #[serde(default)]
+    pub ordering_key: Option<String>,
     pub payload: Vec<u8>,
     pub status: JobStatus,
     pub priority: i32,
@@ -163,7 +167,76 @@ pub struct EnqueueOpts {
     pub delay_secs: Option<u64>,
     pub priority: Option<i32>,
     pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub ordering_key: Option<String>,
     pub max_attempts: Option<i32>,
+}
+
+/// Registered consumer group for a queue (independent fan-out consumption).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConsumerGroup {
+    pub queue: String,
+    pub name: String,
+    #[serde(default)]
+    pub consumer_project_id: Option<String>,
+    #[serde(default)]
+    pub max_concurrency: Option<i64>,
+    #[serde(default)]
+    pub batch_size: Option<i64>,
+    #[serde(default)]
+    pub lease_secs: Option<i64>,
+    #[serde(default)]
+    pub max_attempts: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Outbox event queued atomically alongside user DB SQL statements.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxEventInput {
+    pub queue: String,
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub ordering_key: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub delay_secs: Option<u64>,
+    #[serde(default)]
+    pub max_attempts: Option<i32>,
+}
+
+/// Persisted `_ferropod_outbox` row inside a user database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxRecord {
+    pub id: i64,
+    pub queue: String,
+    pub payload: serde_json::Value,
+    pub dedup_key: Option<String>,
+    pub ordering_key: Option<String>,
+    pub priority: Option<i32>,
+    pub delay_secs: Option<u64>,
+    pub max_attempts: Option<i32>,
+    pub status: String,
+    pub attempts: i32,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub published_at: Option<i64>,
+}
+
+/// Result of an atomic SQL + outbox execution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutboxExecuteResult {
+    pub rows_affected: u64,
+    pub event_ids: Vec<i64>,
+}
+
+/// Result of relaying pending outbox events into `QueueStore`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutboxRelayResult {
+    pub relayed: u64,
+    pub failed: u64,
 }
 
 /// Queue configuration metadata.

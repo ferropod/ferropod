@@ -7,8 +7,9 @@ use crate::core::model::{
     ActorMessage, ActorResponse, ActorRuntimeStats, AiProviderRecord, AiUsageRecord,
     AlertWebhookRecord, ApiToken, BucketMeta, BucketOpts, ByteRange, ByteStream, CronJob,
     DbFtsIndexMeta, Deployment, EnqueueOpts, FerroError, Job, JobOutcome, JobStatus, KvKeyMeta,
-    KvNamespaceMeta, KvNamespaceOpts, KvValue, LogEntry, LogQuery, ObjectMeta, Project,
-    ProjectOpts, QueryResult, QueueConfig, QueueStats, RequestCtx, Result, Route, RouteEntry,
+    KvNamespaceMeta, KvNamespaceOpts, KvValue, LogEntry, LogQuery, ObjectMeta, OutboxEventInput,
+    OutboxExecuteResult, OutboxRecord, OutboxRelayResult, Project, ProjectOpts, QueryResult,
+    QueueConfig, QueueConsumerGroup, QueueStats, RequestCtx, Result, Route, RouteEntry,
     SearchFieldSchema, SearchIndexMeta, SearchIndexOpts, SearchQueryInput, SearchQueryResult,
     SqlValue, TargetEnv, TokenScope, UserDbMeta, UserDbOpts, WorkerHttpRequest, WorkerHttpResponse,
 };
@@ -387,6 +388,16 @@ pub trait QueueStore: Send + Sync {
     async fn delete_queue(&self, name: &str) -> Result<()>;
     async fn enqueue(&self, queue: &str, payload: Bytes, opts: EnqueueOpts) -> Result<i64>;
     async fn claim_batch(&self, queue: &str, limit: usize, lease_secs: i64) -> Result<Vec<Job>>;
+    async fn create_consumer_group(&self, group: QueueConsumerGroup) -> Result<()>;
+    async fn list_consumer_groups(&self, queue: &str) -> Result<Vec<QueueConsumerGroup>>;
+    async fn delete_consumer_group(&self, queue: &str, group_name: &str) -> Result<()>;
+    async fn claim_batch_for_group(
+        &self,
+        queue: &str,
+        consumer_group: &str,
+        limit: usize,
+        lease_secs: i64,
+    ) -> Result<Vec<Job>>;
     async fn ack_batch(&self, job_ids: &[i64]) -> Result<()>;
     async fn ack_batch_fenced(&self, job_ids: &[(i64, i32)]) -> Result<()> {
         let ids: Vec<i64> = job_ids.iter().map(|(id, _)| *id).collect();
@@ -530,6 +541,33 @@ pub trait DbManager: Send + Sync {
         Ok(())
     }
     async fn execute_batch(&self, db_id: &str, stmts: Vec<(String, Vec<SqlValue>)>) -> Result<u64>;
+    async fn execute_with_outbox(
+        &self,
+        db_id: &str,
+        stmts: Vec<(String, Vec<SqlValue>)>,
+        events: Vec<OutboxEventInput>,
+    ) -> Result<OutboxExecuteResult> {
+        let _ = (db_id, stmts, events);
+        Err(FerroError::NotImplemented("transactional outbox".into()))
+    }
+    async fn list_outbox(
+        &self,
+        db_id: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>> {
+        let _ = (db_id, status, limit);
+        Ok(Vec::new())
+    }
+    async fn relay_outbox_once(
+        &self,
+        db_id: &str,
+        queue: &dyn QueueStore,
+        batch_limit: usize,
+    ) -> Result<OutboxRelayResult> {
+        let _ = (db_id, queue, batch_limit);
+        Ok(OutboxRelayResult::default())
+    }
     async fn schema(&self, db_id: &str) -> Result<String>;
     async fn snapshot_to(&self, db_id: &str, dest_path: &Path) -> Result<()>;
     async fn checkpoint_all(&self) -> Result<()>;

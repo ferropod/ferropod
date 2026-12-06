@@ -8,7 +8,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::core::model::{EnqueueOpts, FerroError, JobStatus, QueueConfig};
+use crate::core::model::{EnqueueOpts, FerroError, JobStatus, QueueConfig, QueueConsumerGroup};
 use crate::core::service::PlatformService;
 use crate::gateway::guard::ApiError;
 
@@ -39,7 +39,30 @@ pub(super) struct EnqueueReq {
     delay_secs: Option<u64>,
     priority: Option<i32>,
     dedup_key: Option<String>,
+    ordering_key: Option<String>,
     max_attempts: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateConsumerGroupReq {
+    name: String,
+    consumer_project_id: Option<String>,
+    max_concurrency: Option<i64>,
+    batch_size: Option<i64>,
+    lease_secs: Option<i64>,
+    max_attempts: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeleteConsumerGroupQuery {
+    name: Option<String>,
+    group: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeleteConsumerGroupBody {
+    name: Option<String>,
+    group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +207,7 @@ pub(super) async fn queue_enqueue(
                 delay_secs: req.delay_secs,
                 priority: req.priority,
                 dedup_key: req.dedup_key,
+                ordering_key: req.ordering_key,
                 max_attempts: req.max_attempts,
             },
         )
@@ -239,4 +263,79 @@ pub(super) async fn queue_purge(
 ) -> Result<impl IntoResponse, ApiError> {
     let count = svc.queue_purge(&caller, &name).await.map_err(ApiError)?;
     Ok(Json(serde_json::json!({ "purged": count })))
+}
+
+pub(super) async fn queue_groups_list(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(name): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let groups = svc
+        .queue_list_consumer_groups(&caller, &name)
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(groups))
+}
+
+pub(super) async fn queue_groups_create(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(name): Path<String>,
+    Json(req): Json<CreateConsumerGroupReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let grp = QueueConsumerGroup {
+        queue: name.clone(),
+        name: req.name,
+        consumer_project_id: req.consumer_project_id,
+        max_concurrency: req.max_concurrency,
+        batch_size: req.batch_size,
+        lease_secs: req.lease_secs,
+        max_attempts: req.max_attempts,
+        created_at: Utc::now().timestamp(),
+    };
+    let saved = svc
+        .queue_create_consumer_group(&caller, &name, grp)
+        .await
+        .map_err(ApiError)?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+pub(super) async fn queue_groups_delete(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path(name): Path<String>,
+    Query(q): Query<DeleteConsumerGroupQuery>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let from_query = q.name.or(q.group);
+    let group_name = if let Some(g) = from_query {
+        g
+    } else if !body.is_empty() {
+        let parsed: DeleteConsumerGroupBody = serde_json::from_slice(&body)
+            .map_err(|e| ApiError(FerroError::InvalidArgument(e.to_string())))?;
+        parsed.name.or(parsed.group).ok_or_else(|| {
+            ApiError(FerroError::InvalidArgument(
+                "missing consumer group 'name'".into(),
+            ))
+        })?
+    } else {
+        return Err(ApiError(FerroError::InvalidArgument(
+            "missing consumer group 'name' in query or JSON body".into(),
+        )));
+    };
+    svc.queue_delete_consumer_group(&caller, &name, &group_name)
+        .await
+        .map_err(ApiError)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn queue_groups_delete_by_name(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Path((name, group)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    svc.queue_delete_consumer_group(&caller, &name, &group)
+        .await
+        .map_err(ApiError)?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -19,4 +19,5 @@ mod phase_b_redis_resp;
 mod phase_b_s3_api;
 mod phase_b_s3_backend_backup;
 mod phase_c_actors;
+mod phase_c_queue_semantics;
 mod platform_settings;
