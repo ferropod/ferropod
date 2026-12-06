@@ -26,8 +26,7 @@ use ferropod::gateway::{fd_handoff, resp, router::build_router, tls::serve_http_
 use ferropod::storage::{
     blob_fs::FsBlobStore, core_store::TursoCoreStore, kv_store::TursoKvStore,
     log_store::DailyLogStore, pitr::PitrManager, queue_store::TursoQueueStore,
-    s3_blob_store::S3BlobStore,
-    user_db::TursoUserDbManager,
+    s3_blob_store::S3BlobStore, user_db::TursoUserDbManager,
 };
 use ferropod::telemetry::{self, OtlpExporter};
 use ferropod::update;
