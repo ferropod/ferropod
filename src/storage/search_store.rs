@@ -6,6 +6,7 @@ use tracing::{info, warn};
 use turso::{Database, Value as TursoValue};
 use uuid::Uuid;
 
+use crate::config::SearchVectorQuantization;
 use crate::core::model::{
     FerroError, Result, SearchFieldSchema, SearchIndexMeta, SearchIndexOpts, SearchQueryInput,
     SearchQueryResult,
@@ -20,6 +21,7 @@ use crate::storage::tx::{
 
 const SEARCH_BASE_DISK_BYTES: i64 = 16_384;
 const MAX_SEARCH_DOC_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_EMBEDDING_DIMENSIONS: usize = 4096;
 const MIGRATION_BATCH_SIZE: usize = 1_000;
 
 const SEARCH_SCHEMA: &str = r#"
@@ -40,7 +42,8 @@ CREATE TABLE IF NOT EXISTS search_indexes (
     rate_limit_rpm INTEGER,
     engine TEXT NOT NULL DEFAULT 'tantivy',
     exclude_from_snapshot INTEGER NOT NULL DEFAULT 0,
-    doc_count INTEGER NOT NULL DEFAULT 0
+    doc_count INTEGER NOT NULL DEFAULT 0,
+    retrieval_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_search_name_proj
     ON search_indexes (name, COALESCE(project_id, ''));
@@ -69,6 +72,25 @@ impl TursoSearchStore {
         max_open_readers: usize,
         default_writer_budget_mb: usize,
         writer_threads: usize,
+    ) -> Result<Self> {
+        Self::open_with_vector_quantization(
+            path,
+            indexes_dir,
+            max_open_readers,
+            default_writer_budget_mb,
+            writer_threads,
+            SearchVectorQuantization::default(),
+        )
+        .await
+    }
+
+    pub async fn open_with_vector_quantization(
+        path: &Path,
+        indexes_dir: PathBuf,
+        max_open_readers: usize,
+        default_writer_budget_mb: usize,
+        writer_threads: usize,
+        encoding: SearchVectorQuantization,
     ) -> Result<Self> {
         let db = open_turso_db(path).await?;
         let conn = connect_db(&db)?;
@@ -100,6 +122,13 @@ impl TursoSearchStore {
             "INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
+        ensure_column(
+            &conn,
+            "search_indexes",
+            "retrieval_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )
+        .await?;
         drop(conn);
 
         let tantivy = TantivyEngine::new(
@@ -107,7 +136,8 @@ impl TursoSearchStore {
             max_open_readers,
             default_writer_budget_mb,
             writer_threads,
-        )?;
+        )?
+        .with_vector_quantization(encoding);
         let store = Self {
             db,
             db_path: path.to_path_buf(),
@@ -136,7 +166,7 @@ impl TursoSearchStore {
                 .query(
                     "SELECT id, name, project_id, tokenizer, segments, disk_bytes, writer_budget_mb,
                             schema_json, created_at, updated_at, doc_count,
-                            resource_group, description, max_docs, rate_limit_rpm, engine, exclude_from_snapshot
+                            resource_group, description, max_docs, rate_limit_rpm, engine, exclude_from_snapshot, retrieval_json
                      FROM search_indexes
                      WHERE COALESCE(LOWER(engine), '') != 'tantivy'",
                     (),
@@ -350,6 +380,10 @@ impl TursoSearchStore {
                 .filter(|v| *v > 0),
             engine: "tantivy".to_string(),
             exclude_from_snapshot: opt_i64(row, 16)?.unwrap_or(0) != 0,
+            retrieval: serde_json::from_str(&row.get::<String>(17).map_err(map_turso_err)?)
+                .map_err(|e| {
+                    FerroError::Internal(anyhow::anyhow!("decode search retrieval config: {e}"))
+                })?,
         })
     }
 
@@ -397,7 +431,7 @@ pub(crate) fn extract_doc_embedding(doc: &serde_json::Value) -> Result<Option<(V
     let arr = val.as_array().ok_or_else(|| {
         FerroError::InvalidArgument("'embedding' must be an array of floats".into())
     })?;
-    if arr.is_empty() || arr.len() > 4096 {
+    if arr.is_empty() || arr.len() > MAX_EMBEDDING_DIMENSIONS {
         return Err(FerroError::InvalidArgument(
             "embedding length must be between 1 and 4096".into(),
         ));
@@ -407,12 +441,13 @@ pub(crate) fn extract_doc_embedding(doc: &serde_json::Value) -> Result<Option<(V
         let f = item.as_f64().ok_or_else(|| {
             FerroError::InvalidArgument(format!("embedding[{idx}] must be a number"))
         })?;
+        let f = f as f32;
         if !f.is_finite() {
             return Err(FerroError::InvalidArgument(format!(
                 "embedding[{idx}] must be finite"
             )));
         }
-        encoded.extend_from_slice(&(f as f32).to_le_bytes());
+        encoded.extend_from_slice(&f.to_le_bytes());
     }
     Ok(Some((encoded, arr.len())))
 }
@@ -556,18 +591,23 @@ impl SearchStore for TursoSearchStore {
             created_at: now,
             updated_at: now,
             schema: schema_vec,
+            retrieval: opts.retrieval.unwrap_or_default(),
         };
 
+        let retrieval_json = serde_json::to_string(&meta.retrieval).map_err(|e| {
+            FerroError::Internal(anyhow::anyhow!("encode search retrieval config: {e}"))
+        })?;
         let m = meta.clone();
         with_retry(|| {
             let db = self.db.clone();
             let m = m.clone();
             let schema_json = schema_json.clone();
+            let retrieval_json = retrieval_json.clone();
             async move {
                 let conn = db.connect()?;
                 conn.execute(
-                    "INSERT INTO search_indexes (id, name, project_id, tokenizer, segments, disk_bytes, writer_budget_mb, schema_json, created_at, updated_at, resource_group, description, max_docs, rate_limit_rpm, engine, exclude_from_snapshot, doc_count)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0)",
+                    "INSERT INTO search_indexes (id, name, project_id, tokenizer, segments, disk_bytes, writer_budget_mb, schema_json, created_at, updated_at, resource_group, description, max_docs, rate_limit_rpm, engine, exclude_from_snapshot, doc_count, retrieval_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17)",
                     vec![
                         TursoValue::Text(m.id),
                         TursoValue::Text(m.name),
@@ -589,6 +629,7 @@ impl SearchStore for TursoSearchStore {
                             .unwrap_or(TursoValue::Null),
                         TursoValue::Text(m.engine),
                         TursoValue::Integer(if m.exclude_from_snapshot { 1 } else { 0 }),
+                        TursoValue::Text(retrieval_json),
                     ],
                 )
                 .await
@@ -614,17 +655,21 @@ impl SearchStore for TursoSearchStore {
     async fn update_index(&self, meta: &SearchIndexMeta) -> Result<()> {
         let schema_json = serde_json::to_string(&meta.schema)
             .map_err(|e| FerroError::Internal(anyhow::anyhow!("encode search schema: {e}")))?;
+        let retrieval_json = serde_json::to_string(&meta.retrieval).map_err(|e| {
+            FerroError::Internal(anyhow::anyhow!("encode search retrieval config: {e}"))
+        })?;
         let m = meta.clone();
         let affected = with_retry(|| {
             let db = self.db.clone();
             let m = m.clone();
             let schema_json = schema_json.clone();
+            let retrieval_json = retrieval_json.clone();
             async move {
                 let conn = db.connect()?;
                 conn.execute(
                     "UPDATE search_indexes SET resource_group = ?1, description = ?2, tokenizer = ?3,
-                     writer_budget_mb = ?4, schema_json = ?5, updated_at = ?6, max_docs = ?7, rate_limit_rpm = ?8, exclude_from_snapshot = ?9
-                     WHERE id = ?10",
+                     writer_budget_mb = ?4, schema_json = ?5, updated_at = ?6, max_docs = ?7, rate_limit_rpm = ?8, exclude_from_snapshot = ?9, retrieval_json = ?10
+                     WHERE id = ?11",
                     vec![
                         opt_text_param(m.group),
                         opt_text_param(m.description),
@@ -641,6 +686,7 @@ impl SearchStore for TursoSearchStore {
                             .map(|v| TursoValue::Integer(v as i64))
                             .unwrap_or(TursoValue::Null),
                         TursoValue::Integer(if m.exclude_from_snapshot { 1 } else { 0 }),
+                        TursoValue::Text(retrieval_json),
                         TursoValue::Text(m.id),
                     ],
                 )
@@ -660,7 +706,7 @@ impl SearchStore for TursoSearchStore {
             .query(
                 "SELECT s.id, s.name, s.project_id, s.tokenizer, s.segments, s.disk_bytes, s.writer_budget_mb,
                         s.schema_json, s.created_at, s.updated_at, s.doc_count,
-                        s.resource_group, s.description, s.max_docs, s.rate_limit_rpm, s.engine, s.exclude_from_snapshot
+                        s.resource_group, s.description, s.max_docs, s.rate_limit_rpm, s.engine, s.exclude_from_snapshot, s.retrieval_json
                  FROM search_indexes s
                  WHERE s.id = ?1 OR s.name = ?1
                  ORDER BY CASE WHEN s.id = ?1 THEN 0 ELSE 1 END
@@ -682,7 +728,7 @@ impl SearchStore for TursoSearchStore {
             .query(
                 "SELECT s.id, s.name, s.project_id, s.tokenizer, s.segments, s.disk_bytes, s.writer_budget_mb,
                         s.schema_json, s.created_at, s.updated_at, s.doc_count,
-                        s.resource_group, s.description, s.max_docs, s.rate_limit_rpm, s.engine, s.exclude_from_snapshot
+                        s.resource_group, s.description, s.max_docs, s.rate_limit_rpm, s.engine, s.exclude_from_snapshot, s.retrieval_json
                  FROM search_indexes s
                  ORDER BY s.updated_at DESC",
                 (),

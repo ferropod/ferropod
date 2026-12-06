@@ -83,6 +83,7 @@ pub fn build_router(svc: PlatformService) -> Router {
             post(web::api::ai_chat_completions),
         )
         .route("/_ai/v1/embeddings", post(web::api::ai_embeddings))
+        .route("/_ai/v1/rerank", post(web::api::ai_rerank))
         .route("/_realtime/{channel}/sse", get(web::api::realtime_sse))
         .route(
             "/_realtime/{channel}/publish",

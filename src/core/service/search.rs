@@ -158,6 +158,9 @@ impl PlatformService {
             }
         }
 
+        if let Some(retrieval) = &mut opts.retrieval {
+            self.validate_search_retrieval(caller, retrieval).await?;
+        }
         let meta = self.search.create_index_with_opts(name, opts).await?;
         self.audit(
             resolved_pid.as_deref(),
@@ -172,7 +175,7 @@ impl PlatformService {
         &self,
         caller: &Caller,
         id_or_name: &str,
-        opts: SearchIndexOpts,
+        mut opts: SearchIndexOpts,
     ) -> Result<SearchIndexMeta> {
         let mut meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
@@ -246,6 +249,13 @@ impl PlatformService {
         } else if let Some(facets) = opts.facet_fields {
             meta.schema =
                 TursoSearchStore::build_schema_with_facets(&meta.tokenizer, Some(&facets));
+        }
+        if let Some(mut retrieval) = opts.retrieval.take() {
+            if retrieval != meta.retrieval {
+                self.validate_search_retrieval(caller, &mut retrieval)
+                    .await?;
+                meta.retrieval = retrieval;
+            }
         }
         meta.updated_at = Utc::now().timestamp_millis();
         self.search.update_index(&meta).await?;
@@ -361,7 +371,7 @@ impl PlatformService {
         &self,
         caller: &Caller,
         id_or_name: &str,
-        doc: serde_json::Value,
+        mut doc: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
@@ -377,6 +387,8 @@ impl PlatformService {
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
         let _permit = self.acquire_search_permit(&meta.id, &meta.name).await?;
+        self.populate_search_embeddings(caller, &meta, std::slice::from_mut(&mut doc))
+            .await?;
         self.search.upsert_doc(&meta.id, doc).await
     }
 
@@ -384,7 +396,7 @@ impl PlatformService {
         &self,
         caller: &Caller,
         id_or_name: &str,
-        docs: Vec<serde_json::Value>,
+        mut docs: Vec<serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>> {
         if docs.len() > 1_000 {
             return Err(FerroError::InvalidArgument(format!(
@@ -406,6 +418,8 @@ impl PlatformService {
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
         let _permit = self.acquire_search_permit(&meta.id, &meta.name).await?;
+        self.populate_search_embeddings(caller, &meta, &mut docs)
+            .await?;
         self.search.upsert_docs_batch(&meta.id, docs).await
     }
 
@@ -452,6 +466,6 @@ impl PlatformService {
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
         let _permit = self.acquire_search_permit(&meta.id, &meta.name).await?;
-        self.search.search(&meta.id, input).await
+        self.run_search_retrieval(caller, &meta, input).await
     }
 }

@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 
 use crate::core::model::{
     AiProviderOpts, Bindings, Caller, EnqueueOpts, FerroError, JobStatus, KvNamespaceOpts,
-    LogQuery, QueueConfig, Result as FerroResult, SearchIndexOpts, SearchQueryInput, SqlValue,
-    TargetEnv, UserDbOpts,
+    LogQuery, QueueConfig, Result as FerroResult, SearchIndexOpts, SearchQueryInput,
+    SearchRetrievalConfig, SqlValue, TargetEnv, UserDbOpts,
 };
 use crate::core::service::{CreateDeploymentInput, PlatformService};
 use crate::gateway::guard::{authenticate_caller, ApiError};
@@ -182,12 +182,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "search_query",
-            "description": "Query or upsert JSON documents in a FerroPod Tantivy full-text / hybrid vector search index.",
+            "description": "Query or upsert documents and configure retrieval for a FerroPod search index.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action", "index"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["query", "upsert"] },
+                    "action": { "type": "string", "enum": ["query", "upsert", "upsert_batch", "configure_retrieval"] },
                     "index": { "type": "string", "description": "Search index name or ID" },
                     "query": { "type": "string", "description": "Search keywords (for query)" },
                     "fuzzy": { "type": "boolean" },
@@ -198,20 +198,30 @@ fn tool_definitions() -> Value {
                         "description": "Optional float embedding vector for hybrid BM25 + cosine vector search"
                     },
                     "alpha": { "type": "number", "description": "Optional hybrid blend weight (0.0=BM25 only, 1.0=vector only, default 0.5)" },
-                    "doc": { "type": "object", "description": "Document JSON object (for upsert)" }
+                    "offset": { "type": "integer" },
+                    "facets": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "range_filters": { "type": "object", "additionalProperties": { "type": "object", "properties": {
+                        "gte": { "type": "number" }, "lte": { "type": "number" }
+                    } } },
+                    "sort": { "type": "string" },
+                    "ranking": { "type": "string", "enum": ["weighted", "rrf", "rerank"] },
+                    "auto_embed": { "type": "boolean" },
+                    "doc": { "type": "object", "description": "Document JSON object (for upsert)" },
+                    "docs": { "type": "array", "items": { "type": "object" }, "description": "Documents for upsert_batch" },
+                    "retrieval": { "type": "object", "description": "Replacement retrieval configuration. An empty object clears it." }
                 }
             }
         },
         {
             "name": "manage_ai",
-            "description": "Configure AI Gateway upstream providers, inspect token usage/budgets, clear cache, or run a chat completion.",
+            "description": "Configure AI Gateway upstream providers, inspect token usage/budgets, clear cache, or invoke chat, embeddings, and reranking.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list_providers", "upsert_provider", "delete_provider", "usage", "chat", "clear_cache"]
+                        "enum": ["list_providers", "upsert_provider", "delete_provider", "usage", "chat", "embeddings", "rerank", "clear_cache"]
                     },
                     "provider": { "type": "string", "description": "AI provider name" },
                     "base_url": { "type": "string", "description": "Upstream OpenAI-compatible base URL (for upsert_provider)" },
@@ -223,7 +233,11 @@ fn tool_definitions() -> Value {
                     "monthly_token_budget": { "type": "integer" },
                     "timeout_secs": { "type": "integer" },
                     "enabled": { "type": "boolean" },
-                    "model": { "type": "string", "description": "Model override (for chat)" },
+                    "model": { "type": "string", "description": "Model override" },
+                    "input": { "description": "OpenAI-compatible input for embeddings" },
+                    "query": { "type": "string", "description": "Text query for rerank" },
+                    "documents": { "type": "array", "items": { "type": "string" }, "description": "Candidate texts for rerank" },
+                    "top_n": { "type": "integer", "minimum": 1 },
                     "messages": { "type": "array", "description": "OpenAI chat messages array (for chat)" },
                     "prompt": { "type": "string", "description": "Shorthand single user prompt (for chat if messages omitted)" },
                     "limit": { "type": "integer", "description": "Recent usage rows limit (for usage)" }
@@ -787,33 +801,13 @@ async fn run_tool(
             let index = str_arg(args, "index")?;
             match action {
                 "query" => {
-                    let query = opt_str(args, "query").unwrap_or("").to_string();
-                    let fuzzy = args.get("fuzzy").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let limit = args
-                        .get("limit")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(10)
-                        .clamp(1, 50) as usize;
-                    let vector = args.get("vector").and_then(|v| v.as_array()).map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_f64().map(|f| f as f32))
-                            .collect::<Vec<f32>>()
-                    });
-                    let alpha = args.get("alpha").and_then(|v| v.as_f64());
-                    let res = svc
-                        .query_search_index(
-                            caller,
-                            index,
-                            SearchQueryInput {
-                                query,
-                                fuzzy,
-                                limit: Some(limit),
-                                vector,
-                                alpha,
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
+                    let mut input: SearchQueryInput = serde_json::from_value(args.clone())
+                        .map_err(|error| {
+                            FerroError::InvalidArgument(format!("invalid search query: {error}"))
+                        })?;
+                    input.fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(true);
+                    input.limit = Some(input.limit.unwrap_or(10).clamp(1, 50));
+                    let res = svc.query_search_index(caller, index, input).await?;
                     serde_json::to_value(res)
                         .map_err(|e| FerroError::Internal(anyhow::anyhow!("{e}")))?
                 }
@@ -823,6 +817,37 @@ async fn run_tool(
                     })?;
                     let saved = svc.upsert_search_doc(caller, index, doc).await?;
                     json!({ "saved": saved })
+                }
+                "upsert_batch" => {
+                    let docs = args
+                        .get("docs")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .ok_or_else(|| {
+                            FerroError::InvalidArgument("'docs' must be an array".into())
+                        })?;
+                    let saved = svc.upsert_search_docs_batch(caller, index, docs).await?;
+                    json!({ "count": saved.len(), "docs": saved })
+                }
+                "configure_retrieval" => {
+                    let retrieval: SearchRetrievalConfig = serde_json::from_value(
+                        args.get("retrieval").cloned().unwrap_or(Value::Null),
+                    )
+                    .map_err(|error| {
+                        FerroError::InvalidArgument(format!("invalid retrieval config: {error}"))
+                    })?;
+                    let saved = svc
+                        .update_search_index(
+                            caller,
+                            index,
+                            SearchIndexOpts {
+                                retrieval: Some(retrieval),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    serde_json::to_value(saved)
+                        .map_err(|e| FerroError::Internal(anyhow::anyhow!("{e}")))?
                 }
                 other => {
                     return Err(FerroError::InvalidArgument(format!(
@@ -905,6 +930,55 @@ async fn run_tool(
                     }
                     let res = svc
                         .ai_proxy(caller, provider, "chat/completions", req_body)
+                        .await?;
+                    json!({
+                        "status": res.status,
+                        "provider": res.provider_name,
+                        "cached": res.cached,
+                        "response": res.body,
+                    })
+                }
+                "embeddings" | "rerank" => {
+                    let mut body = if action == "embeddings" {
+                        let input = args
+                            .get("input")
+                            .filter(|input| !input.is_null())
+                            .ok_or_else(|| {
+                                FerroError::InvalidArgument(
+                                    "missing required parameter 'input'".into(),
+                                )
+                            })?;
+                        json!({ "input": input })
+                    } else {
+                        let query = str_arg(args, "query")?;
+                        let documents = args
+                            .get("documents")
+                            .and_then(Value::as_array)
+                            .filter(|docs| !docs.is_empty() && docs.iter().all(Value::is_string))
+                            .ok_or_else(|| {
+                                FerroError::InvalidArgument(
+                                    "'documents' must be a nonempty array of strings".into(),
+                                )
+                            })?;
+                        let mut body = json!({ "query": query, "documents": documents });
+                        if let Some(top_n) = args.get("top_n") {
+                            if !top_n
+                                .as_u64()
+                                .is_some_and(|n| n > 0 && n <= documents.len() as u64)
+                            {
+                                return Err(FerroError::InvalidArgument(
+                                    "'top_n' must be between 1 and the number of documents".into(),
+                                ));
+                            }
+                            body["top_n"] = top_n.clone();
+                        }
+                        body
+                    };
+                    if let Some(model) = opt_str(args, "model") {
+                        body["model"] = json!(model);
+                    }
+                    let res = svc
+                        .ai_proxy(caller, opt_str(args, "provider"), action, body)
                         .await?;
                     json!({
                         "status": res.status,

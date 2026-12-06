@@ -6,7 +6,9 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::core::model::{SearchFieldSchema, SearchIndexOpts, SearchQueryInput};
+use crate::core::model::{
+    SearchFieldSchema, SearchIndexOpts, SearchQueryInput, SearchRetrievalConfig,
+};
 use crate::core::service::PlatformService;
 use crate::gateway::guard::ApiError;
 
@@ -24,6 +26,7 @@ pub(super) struct CreateSearchIndexReq {
     max_docs: Option<usize>,
     rate_limit_rpm: Option<u32>,
     exclude_from_snapshot: Option<bool>,
+    retrieval: Option<SearchRetrievalConfig>,
     schema: Option<Vec<SearchFieldSchema>>,
     facet_fields: Option<Vec<String>>,
 }
@@ -36,6 +39,7 @@ pub(super) struct UpdateSearchIndexReq {
     max_docs: Option<usize>,
     rate_limit_rpm: Option<u32>,
     exclude_from_snapshot: Option<bool>,
+    retrieval: Option<SearchRetrievalConfig>,
 }
 
 pub(super) async fn search_list_indexes(
@@ -66,6 +70,7 @@ pub(super) async fn search_create_index(
                 max_docs: req.max_docs,
                 rate_limit_rpm: req.rate_limit_rpm,
                 exclude_from_snapshot: req.exclude_from_snapshot,
+                retrieval: req.retrieval,
                 schema: req.schema,
                 facet_fields: req.facet_fields,
             },
@@ -95,6 +100,7 @@ pub(super) async fn search_update_index(
                 max_docs: req.max_docs,
                 rate_limit_rpm: req.rate_limit_rpm,
                 exclude_from_snapshot: req.exclude_from_snapshot,
+                retrieval: req.retrieval,
                 schema: None,
                 facet_fields: None,
             },

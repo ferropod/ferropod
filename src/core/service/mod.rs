@@ -11,6 +11,7 @@ mod projects;
 mod queue;
 mod realtime;
 mod search;
+mod search_retrieval;
 mod secrets;
 mod settings;
 mod tokens;
@@ -317,12 +318,13 @@ impl PlatformService {
             Profile::HighPerf => (64usize, 4usize),
         };
         let search: Arc<dyn SearchStore> = Arc::new(
-            TursoSearchStore::open_with_config(
+            TursoSearchStore::open_with_vector_quantization(
                 &config.search_db_path(),
                 config.search_indexes_dir(),
                 max_open_readers,
                 config.search_default_writer_budget_mb,
                 search_writer_threads,
+                config.search_vector_quantization,
             )
             .await?,
         );

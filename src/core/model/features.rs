@@ -17,6 +17,48 @@ fn default_search_engine() -> String {
     "tantivy".to_string()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRetrievalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<SearchModelBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranker: Option<SearchReranker>,
+}
+
+impl SearchRetrievalConfig {
+    pub fn is_empty(&self) -> bool {
+        self.embedding.is_none() && self.reranker.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchModelBinding {
+    pub provider: String,
+    pub model: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchReranker {
+    #[serde(flatten)]
+    pub binding: SearchModelBinding,
+    #[serde(default = "default_rerank_top_n")]
+    pub top_n: usize,
+}
+
+fn default_rerank_top_n() -> usize {
+    50
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchRanking {
+    Weighted,
+    Rrf,
+    Rerank,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchIndexMeta {
     #[serde(default)]
@@ -42,6 +84,8 @@ pub struct SearchIndexMeta {
     pub created_at: i64,
     pub updated_at: i64,
     pub schema: Vec<SearchFieldSchema>,
+    #[serde(default, skip_serializing_if = "SearchRetrievalConfig::is_empty")]
+    pub retrieval: SearchRetrievalConfig,
 }
 
 /// Options for creating or updating a search index.
@@ -58,6 +102,7 @@ pub struct SearchIndexOpts {
     pub exclude_from_snapshot: Option<bool>,
     pub schema: Option<Vec<SearchFieldSchema>>,
     pub facet_fields: Option<Vec<String>>,
+    pub retrieval: Option<SearchRetrievalConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -86,6 +131,10 @@ pub struct SearchQueryInput {
     pub vector: Option<Vec<f32>>,
     #[serde(default)]
     pub alpha: Option<f64>,
+    #[serde(default)]
+    pub ranking: Option<SearchRanking>,
+    #[serde(default)]
+    pub auto_embed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +150,30 @@ pub struct SearchQueryResult {
     pub took_ms: f64,
     pub facets: HashMap<String, HashMap<String, usize>>,
     pub tokenizer: String,
+}
+
+pub(crate) fn search_hit_facets(
+    hits: &[SearchHit],
+    schema: &[SearchFieldSchema],
+) -> HashMap<String, HashMap<String, usize>> {
+    let mut facets: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for field in schema.iter().filter(|field| field.field_type == "facet") {
+        for hit in hits {
+            let value = match hit.doc.get(&field.name) {
+                Some(serde_json::Value::String(value)) if !value.is_empty() => value.clone(),
+                Some(serde_json::Value::Number(value)) => value.to_string(),
+                Some(serde_json::Value::Bool(value)) => value.to_string(),
+                _ => continue,
+            };
+            let bucket = facets.entry(field.name.clone()).or_default();
+            if let Some(count) = bucket.get_mut(&value) {
+                *count += 1;
+            } else if bucket.len() < 256 {
+                bucket.insert(value, 1);
+            }
+        }
+    }
+    facets
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -215,6 +215,12 @@ pub fn openapi_document() -> Value {
             }),
         );
         paths.insert(
+            "/_ai/v1/rerank".to_string(),
+            json!({
+                "post": { "summary": "Cohere-compatible AI Gateway rerank proxy", "responses": { "200": { "description": "Reranked candidate indexes and relevance scores" } } }
+            }),
+        );
+        paths.insert(
             "/_realtime/{channel}/publish".to_string(),
             json!({
                 "post": { "summary": "Publish event to a Realtime Pub-Sub channel", "responses": { "201": { "description": "Published event" } } }
@@ -269,7 +275,7 @@ Generate an admin token on the server:
     ferropod deploy --url http://127.0.0.1:8080 --token $FERROPOD_TOKEN --env prod
 - AI Gateway:
     - Control Plane: GET/POST /_api/v1/ai/providers, PATCH/DELETE /_api/v1/ai/providers/{name}, GET /_api/v1/ai/usage, POST /_api/v1/ai/cache/clear
-    - OpenAI Proxy: GET /_ai/v1/models, POST /_ai/v1/chat/completions (supports stream: true SSE), POST /_ai/v1/embeddings
+    - OpenAI Proxy: GET /_ai/v1/models, POST /_ai/v1/chat/completions (supports stream: true SSE), POST /_ai/v1/embeddings, POST /_ai/v1/rerank
 - Alerts & Realtime:
     - Webhooks: GET/POST /_api/v1/alerts/webhooks, PATCH/DELETE /_api/v1/alerts/webhooks/{id}, POST /_api/v1/alerts/webhooks/{id}/test
     - Realtime Pub-Sub: GET /_realtime/{channel}/sse, POST /_realtime/{channel}/publish, GET /_api/v1/realtime/channels
@@ -294,7 +300,7 @@ Exposed high-semantic tools (11):
   7. diagnose_logs        - Search access/runtime/queue/cron/audit logs
   8. manage_kv            - Read, write, delete, or list keys in a KV namespace
   9. manage_queue         - Inspect queue stats, enqueue messages, view jobs, or replay DLQ
- 10. search_query         - Query (BM25 + hybrid vector) or upsert documents in a search index
+ 10. search_query         - Query (BM25, vector, RRF, or rerank), upsert documents, or configure retrieval
  11. manage_ai            - Configure AI Gateway providers, inspect usage/budgets, clear cache, or run chat
 "#
 }

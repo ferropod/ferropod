@@ -23,7 +23,7 @@ mod queues;
 mod search;
 
 pub use ai_realtime::{
-    ai_chat_completions, ai_embeddings, ai_list_models, realtime_publish, realtime_sse,
+    ai_chat_completions, ai_embeddings, ai_list_models, ai_rerank, realtime_publish, realtime_sse,
 };
 
 #[derive(Debug, Deserialize)]

@@ -86,17 +86,47 @@
 ### Phase D — Vector / Hybrid Search & AI-Native Evolution
 
 21. **Pure-Rust HNSW / ANN Approximate Nearest Neighbor Index** *(Progressive v0.2 / v0.3)*
-    - Address the current limitation in [src/storage/tantivy_search.rs](../src/storage/tantivy_search.rs) where vector queries rerank only the top `200..2000` Tantivy candidates, enabling accurate, scalable pure-vector and hybrid search across hundreds of thousands to millions of documents.
+    - Pure vector and hybrid queries can retrieve candidates from [per-segment HNSW graphs](../src/storage/vector_search.rs). Hybrid queries also retrieve BM25 candidates and apply the existing text, facet, and range constraints.
+    - Graphs build lazily from committed Tantivy segments within a shared memory estimate derived from the search writer budget. Deeper pages within the existing 2,000-result window and selective matches can use exact scoring.
+    - Recall, latency, and RSS at the target scale of hundreds of thousands to millions of documents still need benchmarking.
 22. **Vector Quantization & `mmap` Disk-Backed Vector Index**
-    - Support Int8 / Binary quantization and `mmap`-backed disk vector storage so large vector collections fit comfortably within low-memory VPS footprints.
+    - Segment vectors are cached on disk and mapped on demand. Set `ferropod serve --search-vector-quantization` or `FERROPOD_SEARCH_VECTOR_QUANTIZATION` to `int8` (default), `binary`, or `float32`. Binary stores one sign bit per dimension and trades recall for the smallest payload. Final scores use the source vectors.
+    - The cache is derived from Tantivy, reused across restarts, and rebuilt after a codec change or detected damage. Backups keep the authoritative Tantivy files. Segments that exceed the HNSW memory budget stream mapped vectors with a bounded candidate heap.
+    - Low-memory RSS, throughput, and recall at the target dataset sizes still need benchmarking.
 23. **Filter-Aware Metadata Pre-Filtering for HNSW**
-    - Integrate Tantivy inverted indexes / bitmaps directly into HNSW graph traversal to preserve recall and latency under multi-tenant or structured metadata filters.
+    - Materialize the Tantivy text, facet, and numeric range intersection as a segment-local bitmap of live documents. HNSW checks eligibility during traversal and can use rejected nodes as routing links without admitting them into the result beam. Mapped flat scans apply the same bitmap before distance calculations.
+    - Score matching Tantivy documents exactly for narrow filters. Small segments, and graphs that underfill their candidate window, scan the eligible mapped vectors before exact reranking. Hybrid ranking and the existing pagination window keep the same response contract.
+    - Measure recall and latency under representative tenant sizes and filter selectivities.
 24. **Auto-Embedding via Built-In AI Gateway**
-    - Allow search indexes to bind an AI Gateway embedding model and source fields so embeddings are automatically generated on document upsert and text query.
+    - Configure `retrieval.embedding` on a search index with a provider name or ID, model, and ordered top-level text fields. Upserts fill missing vectors in bounded batches. Explicit vectors take precedence, and text queries can generate a query vector. To regenerate stored vectors after a model change, remove the old `embedding` values before re-upserting the documents.
 25. **Reranker Support**
-    - Provide built-in zero-cost Reciprocal Rank Fusion (RRF) alongside optional external Rerank API integration (via AI Gateway) for top-N cross-encoder reranking.
+    - Use `ranking: "rrf"` to fuse independent BM25 and vector candidates locally. Both lanes apply metadata filters. Automatically embedded text queries use RRF by default unless a blend weight or ranking is supplied. RRF reports the size of the fused candidate pool, with up to 200 candidates from each lane.
+    - Configure `retrieval.reranker` with a provider, model, source fields, and bounded `top_n` candidate window. A configured Cohere-compatible reranker is used by default for unsorted text queries unless a ranking is supplied or `alpha` is zero. Clients can request it explicitly with `ranking: "rerank"`. Pages and totals for reranking are scoped to that candidate window.
 26. **Continued AI Gateway & MCP Server Expansion**
-    - Continue advancing the OpenAI-compatible AI Gateway and native MCP Server alongside retrieval integrations such as auto-embedding and reranking.
+    - Expose `POST /_ai/v1/rerank` through the same provider, cache, limits, and authorization path as embeddings. MCP can configure index retrieval, run ranked and filtered queries, upsert batches, and call Gateway embeddings or reranking directly.
+    - Existing WIT search bindings inherit index-level retrieval configuration through the shared search service. Configure outbound fields and providers explicitly. Gateway calls require AI invoke permission. For a local keyword-only query, set `ranking: "weighted"` and `auto_embed: false`.
+
+Example index configuration for `POST /_api/v1/search` or `PATCH /_api/v1/search/{id}`:
+
+```json
+{
+  "retrieval": {
+    "embedding": {
+      "provider": "embedding-provider",
+      "model": "embedding-model",
+      "fields": ["title", "body"]
+    },
+    "reranker": {
+      "provider": "rerank-provider",
+      "model": "rerank-model",
+      "fields": ["title", "body"],
+      "top_n": 50
+    }
+  }
+}
+```
+
+For creation, also provide `name`. On update, the `retrieval` object replaces the current retrieval configuration. Use `{"retrieval": {}}` to clear both bindings. Only configured source text is sent in document requests. Source fields support text and arrays of text. An explicit `sort` disables automatic embedding and reranking.
 
 ---
 

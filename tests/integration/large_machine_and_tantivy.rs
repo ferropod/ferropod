@@ -218,6 +218,342 @@ async fn tantivy_search_end_to_end_multilingual_range_sort_batch_and_vector() {
 }
 
 #[tokio::test]
+async fn tantivy_ann_retrieves_vectors_outside_bm25_and_refreshes_after_writes() {
+    let h = setup_harness().await;
+    let app = build_router(h.svc.clone());
+    let token = Some(h.admin_token.as_str());
+    let (status, raw) = json_req(
+        &app,
+        Method::POST,
+        "/_api/v1/search",
+        token,
+        Some(json!({ "name": "ann", "facet_fields": ["team"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{raw:?}");
+    let index: Value = serde_json::from_slice(&raw).unwrap();
+    let index_id = index["id"].as_str().unwrap();
+    let docs_path = format!("/_api/v1/search/{index_id}/docs");
+    let query_path = format!("/_api/v1/search/{index_id}/query");
+
+    let mut docs = (0..640)
+        .map(|n| {
+            let angle = f64::from(n) * 0.013;
+            json!({
+                "id": format!("decoy-{n}"),
+                "body": "needle needle needle",
+                "team": "public",
+                "embedding": [0.35, angle.cos(), angle.sin()],
+            })
+        })
+        .collect::<Vec<_>>();
+    docs.extend([
+        json!({
+            "id": "hybrid-best",
+            "body": "needle plus lots of other words to lower the term score",
+            "team": "private",
+            "embedding": [0.99, 0.1, 0.0],
+        }),
+        json!({
+            "id": "vector-best",
+            "body": "semantic only",
+            "team": "private",
+            "embedding": [1.0, 0.0, 0.0],
+        }),
+        json!({
+            "id": "other-dimensions",
+            "body": "needle",
+            "team": "private",
+            "embedding": [1.0, 0.0],
+        }),
+    ]);
+    let (status, raw) = json_req(
+        &app,
+        Method::POST,
+        &format!("{docs_path}/batch"),
+        token,
+        Some(json!({ "docs": docs })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{raw:?}");
+
+    let query = async |input| {
+        let (status, raw) = json_req(&app, Method::POST, &query_path, token, Some(input)).await;
+        assert_eq!(status, StatusCode::OK, "{raw:?}");
+        serde_json::from_slice::<SearchQueryResult>(&raw).unwrap()
+    };
+    let lexical = query(json!({ "query": "needle", "limit": 200 })).await;
+    assert_eq!(lexical.total, 642);
+    assert!(lexical
+        .hits
+        .iter()
+        .all(|hit| hit.doc["id"] != "hybrid-best"));
+
+    let vector = json!([1.0, 0.0, 0.0]);
+    let pure = query(json!({ "vector": vector, "limit": 2 })).await;
+    assert_eq!(pure.total, 643);
+    assert_eq!(pure.hits[0].doc["id"], "vector-best");
+    assert_eq!(pure.hits[1].doc["id"], "hybrid-best");
+    let hybrid = query(json!({
+        "query": "needle", "vector": vector, "alpha": 0.9, "limit": 1,
+    }))
+    .await;
+    assert_eq!(hybrid.total, 642);
+    assert_eq!(hybrid.hits[0].doc["id"], "hybrid-best");
+
+    let filtered = query(json!({
+        "facets": { "team": "private" }, "vector": vector, "offset": 1, "limit": 2,
+    }))
+    .await;
+    assert_eq!(filtered.total, 3);
+    assert_eq!(filtered.hits[0].doc["id"], "hybrid-best");
+    assert_eq!(filtered.hits[1].score, 0.0);
+    let deep = query(json!({ "vector": vector, "offset": 630, "limit": 2 })).await;
+    assert_eq!(deep.hits.len(), 2);
+
+    let (status, raw) = json_req(
+        &app,
+        Method::POST,
+        &docs_path,
+        token,
+        Some(json!({ "id": "vector-best", "embedding": [0.0, 1.0, 0.0] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{raw:?}");
+    let updated = query(json!({ "vector": vector, "limit": 1 })).await;
+    assert_eq!(updated.hits[0].doc["id"], "hybrid-best");
+
+    let (status, raw) = json_req(
+        &app,
+        Method::DELETE,
+        &format!("{docs_path}/hybrid-best"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw:?}");
+    let after_delete = query(json!({ "vector": vector, "limit": 2 })).await;
+    assert_eq!(after_delete.total, 642);
+    assert!(after_delete
+        .hits
+        .iter()
+        .all(|hit| { !matches!(hit.doc["id"].as_str(), Some("hybrid-best" | "vector-best")) }));
+}
+
+#[tokio::test]
+async fn tantivy_quantized_mmap_reopens_rebuilds_and_stays_out_of_snapshots() {
+    use std::fs::{File, FileTimes};
+    use std::io::Write;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use ferropod::config::SearchVectorQuantization;
+    use ferropod::core::model::{SearchIndexOpts, SearchQueryInput};
+    use ferropod::core::traits::SearchStore;
+    use ferropod::storage::search_store::TursoSearchStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("search.db");
+    let indexes = temp.path().join("search");
+    let open = async |encoding| {
+        TursoSearchStore::open_with_vector_quantization(&db, indexes.clone(), 4, 15, 1, encoding)
+            .await
+            .unwrap()
+    };
+    let store = open(SearchVectorQuantization::Int8).await;
+    let index = store
+        .create_index_with_opts("mapped", SearchIndexOpts::default())
+        .await
+        .unwrap();
+    let embedding: Vec<f32> = (0..65)
+        .map(|component| if component % 2 == 0 { 0.75 } else { -1.0 })
+        .collect();
+    let opposite: Vec<f32> = embedding.iter().map(|value| -value).collect();
+    let mut docs: Vec<_> = (0..300)
+        .map(|id| json!({ "id": format!("opposite-{id}"), "embedding": opposite }))
+        .collect();
+    docs.push(json!({ "id": "match", "embedding": embedding }));
+    store.upsert_docs_batch(&index.id, docs).await.unwrap();
+    let query = SearchQueryInput {
+        vector: Some(embedding),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let assert_match = async |store: &TursoSearchStore| {
+        let response = store.search(&index.id, query.clone()).await.unwrap();
+        assert_eq!(response.total, 301);
+        assert_eq!(response.hits[0].doc["id"], "match");
+        assert_eq!(response.hits[0].score, 1.0);
+    };
+
+    let cache_dir = indexes.join(&index.id).join(".vectors");
+    assert!(!cache_dir.exists());
+    assert_match(&store).await;
+    let file = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let int8_size = std::fs::metadata(&file).unwrap().len();
+    drop(store);
+
+    let fixed_mtime = UNIX_EPOCH + Duration::from_secs(86_400);
+    File::open(&file)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(fixed_mtime))
+        .unwrap();
+    let abandoned = cache_dir.join("vector-crashed-build.part");
+    File::create(&abandoned).unwrap();
+    let store = open(SearchVectorQuantization::Int8).await;
+    assert_match(&store).await;
+    assert!(!abandoned.exists());
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        fixed_mtime
+    );
+    drop(store);
+
+    let store = open(SearchVectorQuantization::Binary).await;
+    assert_match(&store).await;
+    let binary_size = std::fs::metadata(&file).unwrap().len();
+    assert!(binary_size * 2 < int8_size);
+    let snapshots = temp.path().join("snapshot");
+    assert_eq!(store.snapshot_indexes_to(&snapshots).await.unwrap(), 1);
+    assert!(!snapshots.join(&index.id).join(".vectors").exists());
+    drop(store);
+
+    // Publish a malformed cache file without modifying an inode that may be mapped.
+    let valid_bytes = std::fs::read(&file).unwrap();
+    let mut broken = tempfile::NamedTempFile::new_in(&cache_dir).unwrap();
+    let mut corrupted = valid_bytes.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    broken.write_all(&corrupted).unwrap();
+    broken.persist(&file).unwrap();
+    let store = open(SearchVectorQuantization::Binary).await;
+    assert_match(&store).await;
+    assert_eq!(std::fs::read(&file).unwrap(), valid_bytes);
+    drop(store);
+
+    let store = open(SearchVectorQuantization::Float32).await;
+    assert_match(&store).await;
+    assert!(std::fs::metadata(&file).unwrap().len() > 3 * int8_size);
+}
+
+#[tokio::test]
+async fn tantivy_ann_prefilters_tenant_text_and_numeric_range_before_reranking() {
+    use ferropod::config::SearchVectorQuantization;
+    use ferropod::core::model::{SearchIndexOpts, SearchQueryInput};
+    use ferropod::core::traits::SearchStore;
+    use ferropod::storage::search_store::TursoSearchStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let indexes = temp.path().join("search");
+    let store = TursoSearchStore::open_with_vector_quantization(
+        &temp.path().join("search.db"),
+        indexes.clone(),
+        4,
+        15,
+        1,
+        SearchVectorQuantization::Binary,
+    )
+    .await
+    .unwrap();
+    let index = store
+        .create_index_with_opts(
+            "filtered",
+            SearchIndexOpts {
+                facet_fields: Some(vec!["tenant".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut query_vector = vec![0.001f32; 16];
+    query_vector[0] = 1.0;
+    let mut close_signs = vec![1.0; 16];
+    close_signs[0] = 0.01;
+    let mut outside_signs = close_signs.clone();
+    outside_signs[3] = -1.0;
+    let mut far_signs = close_signs.clone();
+    far_signs[1..6].fill(-1.0);
+    let mut best = query_vector.clone();
+    best[1..3].fill(-0.001);
+    let mut second = best.clone();
+    second[1..3].fill(-0.1);
+
+    // In the binary metric, 320 eligible and 550 ineligible documents are closer than
+    // either target. Both targets have better exact cosine scores than the eligible decoys.
+    let mut docs: Vec<_> = (0..320)
+        .map(|n| {
+            json!({
+                "id": format!("eligible-near-{n}"), "tenant": "a", "price": 20,
+                "body": "catalog catalog catalog", "embedding": close_signs,
+            })
+        })
+        .collect();
+    docs.extend((0..550).map(|n| {
+        let (tenant, price, body) = match n % 3 {
+            0 => ("b", 20, "catalog catalog catalog"),
+            1 => ("a", 70, "catalog catalog catalog"),
+            _ => ("a", 20, "unrelated"),
+        };
+        json!({
+            "id": format!("ineligible-{n}"), "tenant": tenant, "price": price,
+            "body": body, "embedding": outside_signs,
+        })
+    }));
+    docs.extend((0..409).map(|n| {
+        json!({
+            "id": format!("eligible-far-{n}"), "tenant": "a", "price": 20,
+            "body": "catalog catalog catalog", "embedding": far_signs,
+        })
+    }));
+    docs.extend([
+        json!({
+            "id": "best", "tenant": "a", "price": 41,
+            "body": "catalog of contemporary collections and archival material", "embedding": best,
+        }),
+        json!({
+            "id": "second", "tenant": "a", "price": 42,
+            "body": "catalog of contemporary collections and archival material", "embedding": second,
+        }),
+    ]);
+    store.upsert_docs_batch(&index.id, docs).await.unwrap();
+
+    let mut query: SearchQueryInput = serde_json::from_value(json!({
+        "query": "catalog",
+        "facets": { "tenant": "a" },
+        "range_filters": { "price": { "gte": 10, "lte": 50 } },
+        "vector": query_vector,
+        "alpha": 1.0,
+        "limit": 1,
+    }))
+    .unwrap();
+    let first = store.search(&index.id, query.clone()).await.unwrap();
+    assert_eq!(first.total, 731);
+    assert_eq!(first.hits[0].doc["id"], "best");
+    assert_eq!(first.hits[0].score, 1.0);
+    assert!(indexes.join(&index.id).join(".vectors").exists());
+
+    query.offset = Some(1);
+    let page = store.search(&index.id, query.clone()).await.unwrap();
+    assert_eq!(page.hits[0].doc["id"], "second");
+
+    query.offset = None;
+    query.range_filters.get_mut("price").unwrap().gte = Some(40.0);
+    let narrow = store.search(&index.id, query.clone()).await.unwrap();
+    assert_eq!(narrow.total, 2);
+    assert_eq!(narrow.hits[0].doc["id"], "best");
+
+    assert!(store.delete_doc(&index.id, "best").await.unwrap());
+    query.range_filters.get_mut("price").unwrap().gte = Some(10.0);
+    let after_delete = store.search(&index.id, query).await.unwrap();
+    assert_eq!(after_delete.total, 730);
+    assert_eq!(after_delete.hits[0].doc["id"], "second");
+}
+
+#[tokio::test]
 async fn search_index_defaults_to_tantivy_and_rejects_turso_engine() {
     let h = setup_harness().await;
     let app = build_router(h.svc.clone());

@@ -716,3 +716,297 @@ timeout_secs = 90
         .any(|a| a.contains("sync AI provider 'openai'")));
     let _ = HashMap::<String, String>::new();
 }
+
+#[tokio::test]
+async fn search_retrieval_uses_gateway_embeddings_rrf_rerank_and_mcp() {
+    let h = setup().await;
+    let (observed, mut requests) = mpsc::unbounded_channel();
+    let embed_observed = observed.clone();
+    let mock = Router::new()
+        .route("/v2/embeddings", post(move |Json(body): Json<Value>| {
+            let observed = embed_observed.clone();
+            async move {
+                observed.send(("embeddings", body.clone())).unwrap();
+                let input = body["input"].as_array().unwrap();
+                let invalid = input.iter().any(|text| text == "bad provider response");
+                let data: Vec<_> = input.iter().enumerate().rev().map(|(index, input)| {
+                    let text = input.as_str().unwrap();
+                    let embedding = if text.contains("automobile") || text == "speed" {
+                        [1.0, 0.0]
+                    } else if text.contains("vehicle") {
+                        [0.8, 0.6]
+                    } else {
+                        [0.0, 1.0]
+                    };
+                    json!({"index": if invalid { index + 100 } else { index }, "embedding": embedding})
+                }).collect();
+                Json(json!({ "data": data, "usage": {"prompt_tokens": 3, "total_tokens": 3} }))
+            }
+        }))
+        .route("/v2/rerank", post(move |Json(body): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                observed.send(("rerank", body.clone())).unwrap();
+                let results: Vec<_> = body["documents"].as_array().unwrap().iter().enumerate().rev()
+                    .map(|(index, document)| {
+                        let text = document.as_str().unwrap();
+                        let score = if text.contains("automobile") { 0.95 }
+                            else if text.contains("vehicle") { 0.7 } else { 0.1 };
+                        json!({"index":index, "relevance_score":score})
+                    }).collect();
+                Json(json!({"results": results, "meta": {"tokens": {"input_tokens": 9}}}))
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let admin = Some(h.admin_token.as_str());
+    let (status, body) = json_req(
+        &h.app,
+        Method::POST,
+        "/_api/v1/ai/providers",
+        admin,
+        Some(json!({
+            "name": "retrieval",
+            "base_url": format!("http://{address}/v2"),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let embedding = json!({"provider":"retrieval","model":"embed-mock","fields":["title","body"]});
+    let (status, index) = json_req(
+        &h.app,
+        Method::POST,
+        "/_api/v1/search",
+        admin,
+        Some(json!({
+            "name":"retrieval-index", "retrieval":{"embedding":embedding},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{index}");
+    let id = index["id"].as_str().unwrap();
+    let index_path = format!("/_api/v1/search/{id}");
+    let batch_path = format!("{index_path}/docs/batch");
+    let query_path = format!("{index_path}/query");
+    let (status, saved) = json_req(
+        &h.app,
+        Method::POST,
+        &batch_path,
+        admin,
+        Some(json!([
+            {"id":"semantic", "title":"automobile", "category":"private", "secret":"never sent"},
+            {"id":"both", "title":"speed vehicle", "body":"reviews", "category":"public"},
+            {"id":"lexical", "title":"speed", "body":"other", "category":"public"},
+            {"id":"manual", "title":"manual", "embedding":[0.0,1.0]},
+            {"id":"no-text", "category":"private"},
+        ])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["docs"][0]["embedding"], json!([1.0, 0.0]));
+    assert_eq!(
+        saved["docs"][1]["embedding"][0].as_f64().unwrap() as f32,
+        0.8
+    );
+    assert_eq!(saved["docs"][2]["embedding"], json!([0.0, 1.0]));
+    assert_eq!(saved["docs"][3]["embedding"], json!([0.0, 1.0]));
+    assert!(saved["docs"][4].get("embedding").is_none());
+    let (endpoint, request) = requests.try_recv().unwrap();
+    assert_eq!(endpoint, "embeddings");
+    assert_eq!(request["model"], "embed-mock");
+    assert_eq!(
+        request["input"],
+        json!(["automobile", "speed vehicle\nreviews", "speed\nother"])
+    );
+
+    let (status, response) = json_req(
+        &h.app,
+        Method::POST,
+        &query_path,
+        admin,
+        Some(json!({"query":"speed","limit":10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["total"], 3);
+    assert_eq!(response["hits"][0]["doc"]["id"], "both");
+    assert!(response["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["doc"]["id"] == "semantic"));
+    assert_eq!(requests.try_recv().unwrap().1["input"], json!(["speed"]));
+
+    let (status, scoped) = json_req(&h.app, Method::POST, &query_path, admin,
+        Some(json!({"query":"speed","vector":[1.0,0.0],"ranking":"rrf","facets":{"category":"public"}}))).await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(scoped["total"], 2);
+    assert!(requests.try_recv().is_err());
+
+    let (status, failed) = json_req(&h.app, Method::POST, &batch_path, admin, Some(json!([
+        {"id":"unwritten-valid", "title":"automobile"}, {"id":"unwritten-invalid", "title":"bad provider response"},
+    ]))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+    requests.try_recv().unwrap();
+    let (status, docs) = json_req(
+        &h.app,
+        Method::GET,
+        &format!("{index_path}/docs"),
+        admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(docs.as_array().unwrap().len(), 5);
+
+    let call_tool = async |tool, arguments| {
+        let reply = mcp::handle_rpc(
+            &h.svc,
+            &h.admin,
+            json!({
+                "jsonrpc":"2.0","id":13,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments},
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let config = json!({
+        "embedding":embedding,
+        "reranker":{"provider":"retrieval","model":"rerank-mock","fields":["title"],"top_n":3},
+    });
+    let configured = call_tool(
+        "search_query",
+        json!({
+            "action":"configure_retrieval","index":id,"retrieval":config,
+        }),
+    )
+    .await;
+    assert_eq!(configured["retrieval"], config);
+
+    let ranked = call_tool("search_query", json!({
+        "action":"query","index":id,"query":"speed","ranking":"rerank","vector":[1.0,0.0],"fuzzy":false,"limit":1,
+    })).await;
+    assert_eq!(ranked["hits"][0]["doc"]["id"], "semantic");
+    assert_eq!(ranked["hits"][0]["score"], 0.95);
+    assert_eq!(ranked["facets"], json!({"category":{"private":1}}));
+    let (endpoint, request) = requests.try_recv().unwrap();
+    assert_eq!(endpoint, "rerank");
+    assert_eq!(request["top_n"], 3);
+    assert_eq!(request["model"], "rerank-mock");
+    assert!(request["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|document| document == "automobile"));
+    assert!(!request.to_string().contains("never sent"));
+    assert!(!request.to_string().contains("reviews"));
+
+    let (status, page) = json_req(
+        &h.app,
+        Method::POST,
+        &query_path,
+        admin,
+        Some(json!({"query":"speed","ranking":"rerank","vector":[1.0,0.0],"offset":1,"limit":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["hits"][0]["doc"]["id"], "both");
+    requests.try_recv().unwrap();
+
+    let (_, readonly) = h
+        .svc
+        .create_token(&h.admin, "retrieval-readonly", TokenScope::Readonly, None)
+        .await
+        .unwrap();
+    let (status, _) = json_req(
+        &h.app,
+        Method::POST,
+        &query_path,
+        Some(&readonly),
+        Some(json!({"query":"speed","ranking":"rerank","vector":[1.0,0.0]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, lexical) = json_req(
+        &h.app,
+        Method::POST,
+        &query_path,
+        Some(&readonly),
+        Some(json!({"query":"speed","ranking":"weighted","auto_embed":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lexical}");
+    assert_eq!(lexical["total"], 2);
+    assert!(requests.try_recv().is_err());
+
+    let (status, raw) = json_req(&h.app, Method::POST, "/_ai/v1/rerank", admin, Some(json!({
+        "provider":"retrieval","model":"rerank-mock","query":"speed","documents":["automobile"],"top_n":1,
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(raw["results"][0]["index"], 0);
+    assert!(requests.try_recv().unwrap().1.get("provider").is_none());
+    let embeddings = call_tool(
+        "manage_ai",
+        json!({
+            "action":"embeddings","provider":"retrieval","model":"embed-mock","input":["speed"],
+        }),
+    )
+    .await;
+    assert_eq!(
+        embeddings["response"]["data"][0]["embedding"],
+        json!([1.0, 0.0])
+    );
+    assert_eq!(requests.try_recv().unwrap().0, "embeddings");
+
+    let reranked = call_tool(
+        "manage_ai",
+        json!({
+            "action":"rerank","provider":"retrieval","model":"rerank-mock",
+            "query":"speed","documents":["automobile"],"top_n":1,
+        }),
+    )
+    .await;
+    assert_eq!(reranked["response"]["results"][0]["relevance_score"], 0.95);
+    assert_eq!(requests.try_recv().unwrap().0, "rerank");
+
+    let single = call_tool(
+        "search_query",
+        json!({
+            "action":"upsert","index":id,"doc":{"id":"manual","title":"manual"},
+        }),
+    )
+    .await;
+    assert_eq!(single["saved"]["embedding"], json!([0.0, 1.0]));
+    assert_eq!(requests.try_recv().unwrap().1["input"], json!(["manual"]));
+
+    let usage = h
+        .svc
+        .list_ai_usage(&h.admin, Some("retrieval"), 50)
+        .await
+        .unwrap();
+    assert!(usage.recent.iter().any(|entry| {
+        entry.model.as_deref() == Some("rerank-mock")
+            && entry.prompt_tokens == 9
+            && entry.total_tokens == 9
+    }));
+
+    let (status, cleared) = json_req(
+        &h.app,
+        Method::PATCH,
+        &index_path,
+        admin,
+        Some(json!({"retrieval":{}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared.get("retrieval").is_none());
+    upstream.abort();
+}

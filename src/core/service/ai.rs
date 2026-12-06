@@ -406,7 +406,10 @@ impl PlatformService {
         Ok(count)
     }
 
-    async fn resolve_provider_record(&self, requested: Option<&str>) -> Result<AiProviderRecord> {
+    pub(super) async fn resolve_provider_record(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<AiProviderRecord> {
         if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
             let rec = self
                 .registry
@@ -666,6 +669,11 @@ impl PlatformService {
                 "insufficient scope to invoke AI Gateway".into(),
             ));
         }
+        if subpath == "rerank" && body.get("stream").and_then(Value::as_bool) == Some(true) {
+            return Err(FerroError::InvalidArgument(
+                "rerank does not support streaming".into(),
+            ));
+        }
         let primary = self.resolve_provider_record(requested_provider).await?;
         let _ai_permit = self
             .acquire_timed_permit(
@@ -791,18 +799,35 @@ impl PlatformService {
 
         let latency_ms = started.elapsed().as_millis() as u64;
         let usage = resp_val.get("usage");
+        let cohere_tokens = (subpath == "rerank")
+            .then(|| {
+                resp_val
+                    .pointer("/meta/tokens")
+                    .or_else(|| resp_val.pointer("/meta/billed_units"))
+            })
+            .flatten();
         let prompt_tokens = usage
             .and_then(|u| u.get("prompt_tokens"))
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                cohere_tokens
+                    .and_then(|tokens| tokens.get("input_tokens"))
+                    .and_then(Value::as_u64)
+            })
             .unwrap_or(0);
         let completion_tokens = usage
             .and_then(|u| u.get("completion_tokens"))
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                cohere_tokens
+                    .and_then(|tokens| tokens.get("output_tokens"))
+                    .and_then(Value::as_u64)
+            })
             .unwrap_or(0);
         let total_tokens = usage
             .and_then(|u| u.get("total_tokens"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(prompt_tokens + completion_tokens);
+            .and_then(Value::as_u64)
+            .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
         let model = resp_val
             .get("model")
             .and_then(|v| v.as_str())

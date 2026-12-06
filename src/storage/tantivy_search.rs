@@ -23,14 +23,47 @@ use tantivy::{
     TantivyDocument, Term,
 };
 
+use crate::config::SearchVectorQuantization;
 use crate::core::model::{
-    FerroError, Result, SearchHit, SearchIndexMeta, SearchQueryInput, SearchQueryResult,
+    search_hit_facets, FerroError, Result, SearchHit, SearchIndexMeta, SearchQueryInput,
+    SearchQueryResult, SearchRanking,
 };
-use crate::storage::search_store::{cosine_similarity_bytes, extract_doc_embedding};
+use crate::storage::search_store::extract_doc_embedding;
+use crate::storage::vector_search::{VectorBudget, VectorCache, VectorQuery};
 
 const TOKENIZER_MULTILINGUAL: &str = "ferropod_multilingual";
 const TOKENIZER_MULTILINGUAL_STEM: &str = "ferropod_multilingual_stem";
-const MAX_FACET_DISTINCT_VALUES: usize = 256;
+const RRF_LANE_LIMIT: usize = 200;
+const RRF_RANK_CONSTANT: f64 = 60.0;
+
+fn reciprocal_rank_fusion(
+    lexical: Vec<(Score, DocAddress)>,
+    semantic: Vec<(f64, DocAddress)>,
+    limit: usize,
+    offset: usize,
+) -> (Vec<(f64, DocAddress)>, usize) {
+    let mut scores = BTreeMap::<DocAddress, f64>::new();
+    for (rank, address) in lexical.into_iter().map(|(_, address)| address).enumerate() {
+        *scores.entry(address).or_default() += 1.0 / (RRF_RANK_CONSTANT + rank as f64 + 1.0);
+    }
+    for (rank, address) in semantic
+        .into_iter()
+        .filter(|(score, _)| *score > 0.0)
+        .map(|(_, address)| address)
+        .enumerate()
+    {
+        *scores.entry(address).or_default() += 1.0 / (RRF_RANK_CONSTANT + rank as f64 + 1.0);
+    }
+    let mut ranked: Vec<_> = scores
+        .into_iter()
+        .map(|(address, score)| (score, address))
+        .collect();
+    ranked.sort_unstable_by(|(left, addr_l), (right, addr_r)| {
+        right.total_cmp(left).then_with(|| addr_l.cmp(addr_r))
+    });
+    let total = ranked.len();
+    (ranked.into_iter().skip(offset).take(limit).collect(), total)
+}
 
 fn is_cjk_like(c: char) -> bool {
     matches!(
@@ -241,6 +274,7 @@ struct CachedTantivyHandle {
     reader: IndexReader,
     fields: TantivyFields,
     use_stemmer: bool,
+    vectors: Mutex<VectorCache>,
 }
 
 struct CacheEntry {
@@ -257,6 +291,8 @@ pub struct TantivyEngine {
     writer_threads: usize,
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
     seq: Arc<AtomicU64>,
+    vector_budget: Arc<VectorBudget>,
+    vector_quantization: SearchVectorQuantization,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -425,7 +461,17 @@ impl TantivyEngine {
             writer_threads: writer_threads.clamp(1, 8),
             cache: Arc::new(Mutex::new(HashMap::new())),
             seq: Arc::new(AtomicU64::new(1)),
+            vector_quantization: SearchVectorQuantization::default(),
+            vector_budget: Arc::new(VectorBudget::new(
+                default_writer_budget_mb.clamp(15, 128) * 2 * 1024 * 1024,
+                writer_threads.clamp(1, 4),
+            )),
         })
+    }
+
+    pub(super) fn with_vector_quantization(mut self, encoding: SearchVectorQuantization) -> Self {
+        self.vector_quantization = encoding;
+        self
     }
 
     fn index_dir(&self, index_id: &str) -> Result<PathBuf> {
@@ -484,6 +530,10 @@ impl TantivyEngine {
             reader,
             fields,
             use_stemmer,
+            vectors: Mutex::new(VectorCache::new(
+                dir_path.join(".vectors"),
+                self.vector_quantization,
+            )),
         });
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -829,7 +879,7 @@ impl TantivyEngine {
 
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
             let trimmed_q = input.query.trim();
-            let mut has_text_query = false;
+            let mut text_query: Option<Box<dyn Query>> = None;
 
             if !trimmed_q.is_empty() {
                 let mut analyzer = build_analyzer(handle.use_stemmer, false);
@@ -849,8 +899,7 @@ impl TantivyEngine {
                     term_clauses.push((Occur::Must, q));
                 }
                 if !term_clauses.is_empty() {
-                    has_text_query = true;
-                    clauses.push((Occur::Must, Box::new(BooleanQuery::new(term_clauses))));
+                    text_query = Some(Box::new(BooleanQuery::new(term_clauses)));
                 }
             }
 
@@ -888,56 +937,70 @@ impl TantivyEngine {
                 clauses.push((Occur::Must, Box::new(RangeQuery::new(lower, upper))));
             }
 
-            let root_query: Box<dyn Query> = if clauses.is_empty() {
+            let fuse = input.ranking == Some(SearchRanking::Rrf)
+                && query_vec.is_some()
+                && text_query.is_some();
+            let semantic_constrained = !clauses.is_empty();
+            let semantic_query: Option<Box<dyn Query>> = fuse.then(|| {
+                if semantic_constrained {
+                    Box::new(BooleanQuery::new(
+                        clauses
+                            .iter()
+                            .map(|(occur, query)| (*occur, query.box_clone()))
+                            .collect(),
+                    )) as Box<dyn Query>
+                } else {
+                    Box::new(AllQuery)
+                }
+            });
+            let has_text_query = text_query.is_some();
+            if let Some(query) = text_query {
+                clauses.push((Occur::Must, query));
+            }
+            let constrained = !clauses.is_empty();
+            let root_query: Box<dyn Query> = if !constrained {
                 Box::new(AllQuery)
             } else {
                 Box::new(BooleanQuery::new(clauses))
             };
 
-            let (scored_addrs, total): (Vec<(f64, DocAddress)>, usize) = if let Some(qv) = query_vec
+            let (scored_addrs, total) = if let (Some(qv), Some(semantic_query)) =
+                (query_vec, semantic_query)
             {
-                let candidate_limit = offset.saturating_add(limit).clamp(200, 2000);
-                let (top_docs, total) = searcher
+                let lexical = searcher
                     .search(
-                        &root_query,
-                        &(TopDocs::with_limit(candidate_limit).order_by_score(), Count),
+                        root_query.as_ref(),
+                        &TopDocs::with_limit(RRF_LANE_LIMIT).order_by_score(),
                     )
-                    .map_err(|e| FerroError::Internal(anyhow!("tantivy vector search: {e}")))?;
-                let mut reranked: Vec<(f64, DocAddress)> = Vec::with_capacity(top_docs.len());
-                for (bm25, addr) in top_docs {
-                    let tdoc: TantivyDocument = searcher
-                        .doc(addr)
-                        .map_err(|e| FerroError::Internal(anyhow!("tantivy fetch doc: {e}")))?;
-                    let doc: serde_json::Value = tdoc
-                        .get_first(handle.fields.raw_json)
-                        .and_then(|v| v.as_str())
-                        .map(serde_json::from_str)
-                        .transpose()
-                        .map_err(|e| FerroError::Internal(anyhow!("decode doc json: {e}")))?
-                        .unwrap_or(serde_json::Value::Null);
-                    let vec_score = extract_doc_embedding(&doc)
-                        .ok()
-                        .flatten()
-                        .map(|(bytes, _)| cosine_similarity_bytes(qv, &bytes).max(0.0))
-                        .unwrap_or(0.0);
-                    let score = if !has_text_query {
-                        (vec_score * 1000.0).round() / 1000.0
-                    } else {
-                        let bm25_f64 = f64::from(bm25);
-                        let bm25_norm = bm25_f64 / (bm25_f64 + 3.0);
-                        let blended = (1.0 - alpha) * bm25_norm + alpha * vec_score;
-                        (blended * 1000.0).round() / 1000.0
-                    };
-                    reranked.push((score, addr));
+                    .map_err(|error| {
+                        FerroError::Internal(anyhow!("tantivy RRF text search: {error}"))
+                    })?;
+                let (semantic, _) = VectorQuery {
+                    vector: qv,
+                    root: semantic_query.as_ref(),
+                    constrained: semantic_constrained,
+                    has_text: false,
+                    alpha: 1.0,
+                    limit: RRF_LANE_LIMIT,
+                    offset: 0,
+                    raw_json: handle.fields.raw_json,
+                    encoding: this.vector_quantization,
                 }
-                reranked.sort_by(|a, b| {
-                    b.0.partial_cmp(&a.0)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.1.cmp(&b.1))
-                });
-                let paged: Vec<(f64, DocAddress)> =
-                    reranked.into_iter().skip(offset).take(limit).collect();
-                (paged, total)
+                .run(&searcher, &handle.vectors, &this.vector_budget)?;
+                reciprocal_rank_fusion(lexical, semantic, limit, offset)
+            } else if let Some(qv) = query_vec {
+                VectorQuery {
+                    vector: qv,
+                    root: root_query.as_ref(),
+                    constrained,
+                    has_text: has_text_query,
+                    alpha,
+                    limit,
+                    offset,
+                    raw_json: handle.fields.raw_json,
+                    encoding: this.vector_quantization,
+                }
+                .run(&searcher, &handle.vectors, &this.vector_budget)?
             } else {
                 match input.sort.as_deref().map(str::trim) {
                     Some("updated_desc") => {
@@ -1004,7 +1067,6 @@ impl TantivyEngine {
                 }
             };
 
-            let mut facets: HashMap<String, HashMap<String, usize>> = HashMap::new();
             let mut hits = Vec::with_capacity(scored_addrs.len());
             for (score, addr) in scored_addrs {
                 let tdoc: TantivyDocument = searcher
@@ -1018,25 +1080,10 @@ impl TantivyEngine {
                 };
                 let doc: serde_json::Value = serde_json::from_str(raw)
                     .map_err(|e| FerroError::Internal(anyhow!("decode tantivy doc json: {e}")))?;
-                for sf in meta.schema.iter().filter(|f| f.field_type == "facet") {
-                    let key = match doc.get(&sf.name) {
-                        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
-                        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
-                        Some(serde_json::Value::Bool(b)) => Some(b.to_string()),
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        let bucket = facets.entry(sf.name.clone()).or_default();
-                        if let Some(cnt) = bucket.get_mut(&key) {
-                            *cnt += 1;
-                        } else if bucket.len() < MAX_FACET_DISTINCT_VALUES {
-                            bucket.insert(key, 1);
-                        }
-                    }
-                }
                 hits.push(SearchHit { doc, score });
             }
 
+            let facets = search_hit_facets(&hits, &meta.schema);
             Ok(SearchQueryResult {
                 hits,
                 total,

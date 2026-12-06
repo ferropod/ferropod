@@ -13,3 +13,5 @@ pub mod search_store;
 pub mod tantivy_search;
 pub mod tx;
 pub mod user_db;
+mod vector_file;
+mod vector_search;

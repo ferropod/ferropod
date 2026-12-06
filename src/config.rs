@@ -20,6 +20,16 @@ pub enum Profile {
     HighPerf,
 }
 
+/// Encoding of the disk-backed vector candidates. Search hits are scored on the original vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SearchVectorQuantization {
+    Float32,
+    #[default]
+    Int8,
+    Binary,
+}
+
 /// Detect the effective memory budget in bytes from `/proc/meminfo` and Linux cgroup v1/v2 limits.
 pub fn detect_system_memory_bytes() -> u64 {
     let mut host_total = 0u64;
@@ -479,6 +489,8 @@ pub struct Config {
     pub search_max_concurrency: usize,
     #[serde(default = "default_search_default_writer_budget_mb")]
     pub search_default_writer_budget_mb: usize,
+    #[serde(default)]
+    pub search_vector_quantization: SearchVectorQuantization,
     #[serde(default = "default_wasm_max_hostcalls")]
     pub wasm_max_hostcalls: u32,
     #[serde(default = "default_actor_idle_timeout_secs")]
@@ -578,6 +590,7 @@ impl Config {
                         db_max_query_result_bytes: 16 * 1024 * 1024,
                         search_max_concurrency: 8,
                         search_default_writer_budget_mb: 15,
+                        search_vector_quantization: SearchVectorQuantization::default(),
                         wasm_max_hostcalls: 500,
                         actor_idle_timeout_secs: 120,
                         max_active_actors: if is_tiny { 16 } else { 32 },
@@ -635,6 +648,7 @@ impl Config {
                         db_max_query_result_bytes: 32 * 1024 * 1024,
                         search_max_concurrency: 16,
                         search_default_writer_budget_mb: 32,
+                        search_vector_quantization: SearchVectorQuantization::default(),
                         wasm_max_hostcalls: 1_000,
                         actor_idle_timeout_secs: 300,
                         max_active_actors: (mem_mib / 32).clamp(64, 256),
@@ -684,6 +698,7 @@ impl Config {
                         db_max_query_result_bytes: 64 * 1024 * 1024,
                         search_max_concurrency: (cores * 4).clamp(32, 128),
                         search_default_writer_budget_mb: 128,
+                        search_vector_quantization: SearchVectorQuantization::default(),
                         wasm_max_hostcalls: 2_000,
                         actor_idle_timeout_secs: 600,
                         max_active_actors: (mem_mib / 16).clamp(256, 2048),
@@ -734,6 +749,7 @@ impl Config {
                 db_max_query_result_bytes: 16 * 1024 * 1024,
                 search_max_concurrency: 8,
                 search_default_writer_budget_mb: 15,
+                search_vector_quantization: SearchVectorQuantization::default(),
                 wasm_max_hostcalls: 500,
                 actor_idle_timeout_secs: 120,
                 max_active_actors: 32,
@@ -782,6 +798,7 @@ impl Config {
                 db_max_query_result_bytes: 32 * 1024 * 1024,
                 search_max_concurrency: 16,
                 search_default_writer_budget_mb: 32,
+                search_vector_quantization: SearchVectorQuantization::default(),
                 wasm_max_hostcalls: 1_000,
                 actor_idle_timeout_secs: 300,
                 max_active_actors: 128,
@@ -830,6 +847,7 @@ impl Config {
                 db_max_query_result_bytes: 64 * 1024 * 1024,
                 search_max_concurrency: 32,
                 search_default_writer_budget_mb: 128,
+                search_vector_quantization: SearchVectorQuantization::default(),
                 wasm_max_hostcalls: 2_000,
                 actor_idle_timeout_secs: 600,
                 max_active_actors: 512,

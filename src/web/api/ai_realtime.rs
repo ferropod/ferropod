@@ -159,7 +159,7 @@ async fn ai_proxy_inner(
     caller: Caller,
     headers: HeaderMap,
     subpath: &str,
-    body: serde_json::Value,
+    mut body: serde_json::Value,
 ) -> Result<axum::response::Response, ApiError> {
     let requested = headers
         .get("x-ferropod-provider")
@@ -170,6 +170,11 @@ async fn ai_proxy_inner(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         });
+    if subpath == "rerank" {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("provider");
+        }
+    }
     match svc
         .ai_proxy_or_stream(&caller, requested.as_deref(), subpath, body)
         .await
@@ -218,6 +223,15 @@ pub async fn ai_embeddings(
     Json(body): Json<serde_json::Value>,
 ) -> Result<axum::response::Response, ApiError> {
     ai_proxy_inner(svc, caller, headers, "embeddings", body).await
+}
+
+pub async fn ai_rerank(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<axum::response::Response, ApiError> {
+    ai_proxy_inner(svc, caller, headers, "rerank", body).await
 }
 
 pub(super) async fn alert_webhooks_list(

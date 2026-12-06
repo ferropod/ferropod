@@ -13,7 +13,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use ferropod::config::{
     BlobBackend, Config, LocalApiConfig, OtlpConfig, PitrConfig, Profile, S3StorageConfig,
-    TlsConfig,
+    SearchVectorQuantization, TlsConfig,
 };
 use ferropod::core::model::{Caller, TokenScope};
 use ferropod::core::service::{PlatformDeps, PlatformService};
@@ -51,6 +51,13 @@ enum Commands {
     Serve {
         #[arg(long, env = "FERROPOD_PROFILE", default_value = "auto")]
         profile: Profile,
+        /// Encoding used by the disk-backed search vector cache.
+        #[arg(
+            long,
+            env = "FERROPOD_SEARCH_VECTOR_QUANTIZATION",
+            default_value = "int8"
+        )]
+        search_vector_quantization: SearchVectorQuantization,
         /// HTTP listen address (e.g. `0.0.0.0:80` or `127.0.0.1:8080`).
         #[arg(long, env = "FERROPOD_BIND", default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
@@ -958,6 +965,7 @@ async fn async_main(
     match cli.command {
         Commands::Serve {
             profile,
+            search_vector_quantization,
             bind,
             https_bind,
             tls_cert,
@@ -1003,6 +1011,7 @@ async fn async_main(
             let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
+            cfg.search_vector_quantization = search_vector_quantization;
             cfg.otlp = otlp_cfg;
             cfg.redis_bind = redis_bind;
             let trimmed_ns = redis_default_ns.trim();
