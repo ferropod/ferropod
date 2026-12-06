@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -30,17 +30,19 @@ use crate::core::model::{
 };
 use crate::core::service::PlatformService;
 
+mod actor;
 mod host_bindings;
 mod invoke;
 mod outbound;
 pub mod wit_compat;
 
+use actor::{ActorContext, ActorManager};
 use host_bindings::HostState;
 use outbound::FerroHttpHooks;
 pub use wit_compat::{
     MatchedWitInterface, WitCompatibilityRegistry, WitCompatibilityReport, WitContractAudit,
     WitDirection, WitInterfaceId, WitInterfacePolicy, WitSemver, WitSupportStatus,
-    BASELINE_PLATFORM_VERSION, EMBEDDED_PLATFORM_WIT,
+    BASELINE_ACTOR_VERSION, BASELINE_PLATFORM_VERSION, EMBEDDED_ACTOR_WIT, EMBEDDED_PLATFORM_WIT,
 };
 
 pub(super) mod host_wit {
@@ -88,6 +90,16 @@ pub(super) mod scheduled_wit {
             "ferropod:platform/ai": super::host_wit::ferropod::platform::ai,
             "ferropod:platform/env": super::host_wit::ferropod::platform::env,
         },
+        require_store_data_send: true,
+    });
+}
+
+pub(super) mod actor_wit {
+    wasmtime::component::bindgen!({
+        path: "wit/actor",
+        world: "ferropod:actor/actor-worker",
+        imports: { default: async },
+        exports: { default: async },
         require_store_data_send: true,
     });
 }
@@ -146,6 +158,7 @@ struct LoadedComponent {
     http_pre: Option<Arc<ProxyPre<HostState>>>,
     queue_pre: Option<Arc<queue_wit::QueueWorkerPre<HostState>>>,
     sched_pre: Option<Arc<scheduled_wit::ScheduledWorkerPre<HostState>>>,
+    actor_pre: Option<Arc<actor_wit::ActorWorkerPre<HostState>>>,
 }
 
 struct CachedComponent {
@@ -153,6 +166,7 @@ struct CachedComponent {
     http_pre: Option<Arc<ProxyPre<HostState>>>,
     queue_pre: Option<Arc<queue_wit::QueueWorkerPre<HostState>>>,
     sched_pre: Option<Arc<scheduled_wit::ScheduledWorkerPre<HostState>>>,
+    actor_pre: Option<Arc<actor_wit::ActorWorkerPre<HostState>>>,
     artifact_key: Option<String>,
     last_used: u64,
 }
@@ -165,6 +179,8 @@ pub struct WasmtimeRuntime {
     pub(super) config: Config,
     wit_registry: WitCompatibilityRegistry,
     svc: OnceLock<PlatformService>,
+    self_ref: OnceLock<Weak<WasmtimeRuntime>>,
+    pub(in crate::runtime::wasmtime) actors: ActorManager,
     compile_sem: Arc<Semaphore>,
     cache: Mutex<HashMap<String, CachedComponent>>,
     seq: AtomicU64,
@@ -200,6 +216,13 @@ impl WasmtimeRuntime {
             .map_err(|e| {
             FerroError::Internal(anyhow!("failed to link ferropod host imports: {e:#}"))
         })?;
+        actor_wit::ferropod::actor::storage::add_to_linker::<HostState, HasSelf<HostState>>(
+            &mut linker,
+            |s| s,
+        )
+        .map_err(|e| {
+            FerroError::Internal(anyhow!("failed to link ferropod actor storage: {e:#}"))
+        })?;
 
         let stop_epoch = Arc::new(AtomicBool::new(false));
         let epoch_engine = engine.clone();
@@ -226,6 +249,13 @@ impl WasmtimeRuntime {
 
         let wit_registry = WitCompatibilityRegistry::default_policy();
         let _ = wit_registry.verify_wit_contract(EMBEDDED_PLATFORM_WIT)?;
+        let _ = wit_registry.verify_actor_wit_contract(EMBEDDED_ACTOR_WIT)?;
+
+        let actors = ActorManager::new(
+            config.max_active_actors,
+            config.actor_idle_timeout_secs,
+            config.actor_mailbox_capacity,
+        );
 
         Ok(Self {
             engine,
@@ -236,6 +266,8 @@ impl WasmtimeRuntime {
             config,
             wit_registry,
             svc: OnceLock::new(),
+            self_ref: OnceLock::new(),
+            actors,
             stop_epoch,
             outbound_client_public,
             outbound_client_private,
@@ -256,6 +288,17 @@ impl WasmtimeRuntime {
 
     pub fn bind_service(&self, svc: PlatformService) {
         let _ = self.svc.set(svc);
+    }
+
+    pub fn bind_self(&self, runtime: &Arc<WasmtimeRuntime>) {
+        let _ = self.self_ref.set(Arc::downgrade(runtime));
+    }
+
+    pub(super) fn self_arc(&self) -> Result<Arc<WasmtimeRuntime>> {
+        self.self_ref
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| FerroError::Internal(anyhow!("wasmtime runtime self-ref not bound")))
     }
 
     fn service(&self) -> Result<PlatformService> {
@@ -315,11 +358,18 @@ impl WasmtimeRuntime {
             .ok()
             .and_then(|ip| scheduled_wit::ScheduledWorkerPre::new(ip).ok())
             .map(Arc::new);
+        let actor_pre = self
+            .linker
+            .instantiate_pre(component)
+            .ok()
+            .and_then(|ip| actor_wit::ActorWorkerPre::new(ip).ok())
+            .map(Arc::new);
         LoadedComponent {
             component: component.clone(),
             http_pre,
             queue_pre,
             sched_pre,
+            actor_pre,
         }
     }
 
@@ -348,6 +398,7 @@ impl WasmtimeRuntime {
                 http_pre: loaded.http_pre,
                 queue_pre: loaded.queue_pre,
                 sched_pre: loaded.sched_pre,
+                actor_pre: loaded.actor_pre,
                 artifact_key,
                 last_used: tick,
             },
@@ -405,6 +456,7 @@ impl WasmtimeRuntime {
                 http_pre: entry.http_pre.clone(),
                 queue_pre: entry.queue_pre.clone(),
                 sched_pre: entry.sched_pre.clone(),
+                actor_pre: entry.actor_pre.clone(),
             });
         }
         None
@@ -643,6 +695,22 @@ impl WasmtimeRuntime {
         &self,
         ctx: &RequestCtx,
     ) -> Result<(Store<HostState>, MemoryOutputPipe, MemoryOutputPipe)> {
+        self.build_store_with_actor(ctx, None)
+    }
+
+    pub(in crate::runtime::wasmtime) fn build_actor_store(
+        &self,
+        ctx: &RequestCtx,
+        actor_ctx: ActorContext,
+    ) -> Result<(Store<HostState>, MemoryOutputPipe, MemoryOutputPipe)> {
+        self.build_store_with_actor(ctx, Some(actor_ctx))
+    }
+
+    fn build_store_with_actor(
+        &self,
+        ctx: &RequestCtx,
+        actor_ctx: Option<ActorContext>,
+    ) -> Result<(Store<HostState>, MemoryOutputPipe, MemoryOutputPipe)> {
         let svc = self.service()?;
         let stdout = MemoryOutputPipe::new(PIPE_CAPACITY_BYTES);
         let stderr = MemoryOutputPipe::new(PIPE_CAPACITY_BYTES);
@@ -699,6 +767,7 @@ impl WasmtimeRuntime {
             svc,
             ctx: ctx.clone(),
             caller,
+            actor_ctx,
             hostcalls_used: 0,
             max_hostcalls: self.config.wasm_max_hostcalls.max(1),
         };
@@ -708,6 +777,60 @@ impl WasmtimeRuntime {
         store.epoch_deadline_async_yield_and_update(1);
 
         Ok((store, stdout, stderr))
+    }
+
+    pub(super) fn flush_stdio_slice(&self, ctx: &RequestCtx, level: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Ok(svc) = self.service() else {
+            return;
+        };
+        let now = Utc::now().timestamp_millis();
+        let mut emitted = 0usize;
+        let mut truncated = false;
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.lines() {
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if emitted >= MAX_STDIO_LOG_LINES {
+                truncated = true;
+                break;
+            }
+            let mut msg = trimmed;
+            if msg.len() > MAX_STDIO_LOG_LINE_BYTES {
+                let mut end = MAX_STDIO_LOG_LINE_BYTES;
+                while end > 0 && !msg.is_char_boundary(end) {
+                    end -= 1;
+                }
+                msg = &msg[..end];
+            }
+            svc.emit_log(LogEntry {
+                id: None,
+                ts: now,
+                project_id: Some(ctx.project_id.clone()),
+                request_id: Some(ctx.request_id.clone()),
+                source: "runtime".into(),
+                level: level.into(),
+                message: msg.to_string(),
+                meta_json: None,
+            });
+            emitted += 1;
+        }
+        if truncated {
+            svc.emit_log(LogEntry {
+                id: None,
+                ts: now,
+                project_id: Some(ctx.project_id.clone()),
+                request_id: Some(ctx.request_id.clone()),
+                source: "runtime".into(),
+                level: "warn".into(),
+                message: format!("[stdio logs truncated after {MAX_STDIO_LOG_LINES} lines]"),
+                meta_json: None,
+            });
+        }
     }
 
     pub(super) fn flush_stdio_logs(

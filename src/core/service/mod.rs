@@ -1,3 +1,4 @@
+mod actor;
 mod ai;
 mod alerts;
 mod blob;
@@ -44,6 +45,7 @@ use crate::core::traits::{
     SearchStore, SecretStore, TokenStore, WorkerRuntime,
 };
 use crate::runtime::WasmtimeRuntime;
+use crate::storage::actor_store::TursoActorStore;
 use crate::storage::offsite_backup::{
     OffsiteBackupManager, OffsiteBackupReport, OffsiteBackupSummary, OffsiteRestoreReport,
 };
@@ -253,6 +255,7 @@ pub struct PlatformServiceInner {
     pub(crate) db: Arc<dyn DbManager>,
     pub(crate) logs: Arc<dyn LogStore>,
     pub(crate) search: Arc<dyn SearchStore>,
+    pub(crate) actors: Arc<TursoActorStore>,
     pub(crate) runtime: Arc<dyn WorkerRuntime>,
     pub(crate) metrics: Arc<GatewayMetrics>,
     pub(crate) health_tracker: Arc<DeploymentHealthTracker>,
@@ -321,7 +324,9 @@ impl PlatformService {
             )
             .await?,
         );
+        let actors = Arc::new(TursoActorStore::open(&config.actor_db_path()).await?);
         let wasmtime_rt = Arc::new(WasmtimeRuntime::new(config.clone())?);
+        wasmtime_rt.bind_self(&wasmtime_rt);
         let runtime: Arc<dyn WorkerRuntime> = wasmtime_rt.clone();
 
         let initial_overrides = match deps.registry.get_platform_setting("runtime").await? {
@@ -397,6 +402,7 @@ impl PlatformService {
             db: deps.db,
             logs: deps.logs,
             search,
+            actors,
             runtime,
             metrics: Arc::new(GatewayMetrics::default()),
             health_tracker: Arc::new(DeploymentHealthTracker::default()),
@@ -685,6 +691,7 @@ impl PlatformService {
         self.kv.checkpoint().await?;
         self.queue.checkpoint().await?;
         self.search.checkpoint().await?;
+        self.actors.checkpoint().await?;
         Ok(())
     }
 
@@ -887,6 +894,7 @@ impl PlatformService {
         self.kv.snapshot_to(&out_dir.join("kv.db")).await?;
         self.queue.snapshot_to(&out_dir.join("queue.db")).await?;
         self.search.snapshot_to(&out_dir.join("search.db")).await?;
+        self.actors.snapshot_to(&out_dir.join("actors.db")).await?;
         self.search
             .snapshot_indexes_to(&out_dir.join("search"))
             .await?;

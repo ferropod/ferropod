@@ -12,6 +12,7 @@ use crate::core::model::Caller;
 use crate::core::service::PlatformService;
 use crate::gateway::guard::{authenticate_caller, ApiError};
 
+mod actors;
 mod ai_realtime;
 mod blobs;
 mod dbs;
@@ -193,6 +194,9 @@ pub fn router() -> Router<PlatformService> {
         .merge(projects::runtime_routes("/apps"))
         .merge(projects::runtime_routes("/runtimes"))
         .merge(projects::runtime_routes("/projects"))
+        .merge(actors::actor_routes("/apps"))
+        .merge(actors::actor_routes("/runtimes"))
+        .merge(actors::actor_routes("/projects"))
         .route(
             "/routes",
             get(projects::list_routes).post(projects::upsert_route),

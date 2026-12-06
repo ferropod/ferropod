@@ -9,9 +9,13 @@ use crate::core::model::{
     BlobAuth, ByteStream, Caller, EnqueueOpts, LogEntry, RequestCtx, SearchQueryInput, SqlValue,
 };
 use crate::core::service::PlatformService;
+use crate::storage::actor_store::ActorTxOp;
 
+use super::actor::ActorContext;
 use super::outbound::FerroHttpHooks;
-use super::{wit_ai, wit_bucket, wit_db, wit_env, wit_kv, wit_log, wit_queue, wit_search};
+use super::{
+    actor_wit, wit_ai, wit_bucket, wit_db, wit_env, wit_kv, wit_log, wit_queue, wit_search,
+};
 
 const MAX_LOG_FIELD_BYTES: usize = 16 * 1024;
 
@@ -36,6 +40,7 @@ pub(super) struct HostState {
     pub(super) svc: PlatformService,
     pub(super) ctx: RequestCtx,
     pub(super) caller: Caller,
+    pub(super) actor_ctx: Option<ActorContext>,
     pub(super) hostcalls_used: u32,
     pub(super) max_hostcalls: u32,
 }
@@ -170,6 +175,12 @@ impl HostState {
         }
         self.hostcalls_used = next;
         Ok(())
+    }
+
+    fn resolve_actor_ctx(&self) -> std::result::Result<&ActorContext, String> {
+        self.actor_ctx
+            .as_ref()
+            .ok_or_else(|| "actor storage is only available inside an actor context".to_string())
     }
 
     fn effective_max_memory_bytes(&self) -> usize {
@@ -914,5 +925,137 @@ impl wit_ai::Host for HostState {
             cached: res.cached,
             body_json: res.body.to_string(),
         })
+    }
+}
+
+impl actor_wit::ferropod::actor::storage::Host for HostState {
+    async fn get(&mut self, key: String) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.consume_hostcall("actor.storage.get")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        self.svc
+            .actors
+            .get(&actor.project_id, &actor.actor_class, &actor.actor_id, &key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn put(&mut self, key: String, value: Vec<u8>) -> std::result::Result<(), String> {
+        self.consume_hostcall("actor.storage.put")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        self.svc
+            .actors
+            .put(
+                &actor.project_id,
+                &actor.actor_class,
+                &actor.actor_id,
+                &key,
+                &value,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn delete(&mut self, key: String) -> std::result::Result<(), String> {
+        self.consume_hostcall("actor.storage.delete")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        self.svc
+            .actors
+            .delete(&actor.project_id, &actor.actor_class, &actor.actor_id, &key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn list(
+        &mut self,
+        prefix: Option<String>,
+        limit: Option<u32>,
+    ) -> std::result::Result<Vec<actor_wit::ferropod::actor::storage::KvEntry>, String> {
+        self.consume_hostcall("actor.storage.list")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        let entries = self
+            .svc
+            .actors
+            .list(
+                &actor.project_id,
+                &actor.actor_class,
+                &actor.actor_id,
+                prefix.as_deref(),
+                limit,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(entries
+            .into_iter()
+            .map(|e| actor_wit::ferropod::actor::storage::KvEntry {
+                key: e.key,
+                value: e.value,
+                updated_at: e.updated_at,
+            })
+            .collect())
+    }
+
+    async fn commit_tx(
+        &mut self,
+        ops: Vec<actor_wit::ferropod::actor::storage::TxOp>,
+    ) -> std::result::Result<(), String> {
+        self.consume_hostcall("actor.storage.commit_tx")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        let mapped: Vec<ActorTxOp> = ops
+            .into_iter()
+            .map(|op| match op {
+                actor_wit::ferropod::actor::storage::TxOp::Put(p) => ActorTxOp::Put {
+                    key: p.key,
+                    value: p.value,
+                },
+                actor_wit::ferropod::actor::storage::TxOp::Delete(k) => {
+                    ActorTxOp::Delete { key: k }
+                }
+            })
+            .collect();
+        self.svc
+            .actors
+            .commit_tx(
+                &actor.project_id,
+                &actor.actor_class,
+                &actor.actor_id,
+                mapped,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn set_alarm(&mut self, scheduled_at_ms: i64) -> std::result::Result<(), String> {
+        self.consume_hostcall("actor.storage.set_alarm")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        self.svc
+            .actors
+            .set_alarm(
+                &actor.project_id,
+                &actor.actor_class,
+                &actor.actor_id,
+                scheduled_at_ms,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn get_alarm(&mut self) -> std::result::Result<Option<i64>, String> {
+        self.consume_hostcall("actor.storage.get_alarm")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        self.svc
+            .actors
+            .get_alarm(&actor.project_id, &actor.actor_class, &actor.actor_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn delete_alarm(&mut self) -> std::result::Result<(), String> {
+        self.consume_hostcall("actor.storage.delete_alarm")?;
+        let actor = self.resolve_actor_ctx()?.clone();
+        self.svc
+            .actors
+            .delete_alarm(&actor.project_id, &actor.actor_class, &actor.actor_id)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
