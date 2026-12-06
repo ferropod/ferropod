@@ -6,6 +6,8 @@ pub mod guard;
 pub(crate) mod local_api;
 pub mod resp;
 pub mod router;
+pub mod s3_api;
+pub mod s3_sigv4;
 pub mod tls;
 
 /// Extract the request target host from the HTTP `Host` header, falling back to HTTP/2 `:authority`.

@@ -191,6 +191,17 @@ pub fn router() -> Router<PlatformService> {
         )
         .route("/tokens/{id}", delete(projects::revoke_token))
         .route(
+            "/s3/credentials",
+            get(crate::gateway::s3_sigv4::list_s3_credentials)
+                .post(crate::gateway::s3_sigv4::create_s3_credential),
+        )
+        .route(
+            "/s3/credentials/{id}",
+            get(crate::gateway::s3_sigv4::get_s3_credential)
+                .patch(crate::gateway::s3_sigv4::update_s3_credential)
+                .delete(crate::gateway::s3_sigv4::revoke_s3_credential),
+        )
+        .route(
             "/kv",
             get(kv::kv_list_namespaces).post(kv::kv_create_namespace),
         )

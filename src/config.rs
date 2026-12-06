@@ -125,6 +125,7 @@ pub const RESERVED_LOCAL_API_PREFIXES: &[&str] = &[
     "/_mcp",
     "/_realtime",
     "/_ai",
+    "/_s3",
 ];
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -375,6 +376,12 @@ pub struct Config {
     /// Default KV namespace selected upon Redis RESP connection (`"default"` by default).
     #[serde(default = "default_redis_default_ns")]
     pub redis_default_ns: String,
+    #[serde(default)]
+    pub s3_bind: Option<SocketAddr>,
+    #[serde(default)]
+    pub s3_access_key: Option<String>,
+    #[serde(default)]
+    pub s3_secret_key: Option<String>,
 }
 
 impl Config {
@@ -448,6 +455,9 @@ impl Config {
                         otlp: OtlpConfig::default(),
                         redis_bind: None,
                         redis_default_ns: default_redis_default_ns(),
+                        s3_bind: None,
+                        s3_access_key: None,
+                        s3_secret_key: None,
                     }
                 } else if resolved == Profile::Standard {
                     Self {
@@ -495,6 +505,9 @@ impl Config {
                         otlp: OtlpConfig::default(),
                         redis_bind: None,
                         redis_default_ns: default_redis_default_ns(),
+                        s3_bind: None,
+                        s3_access_key: None,
+                        s3_secret_key: None,
                     }
                 } else {
                     Self {
@@ -534,6 +547,9 @@ impl Config {
                         otlp: OtlpConfig::default(),
                         redis_bind: None,
                         redis_default_ns: default_redis_default_ns(),
+                        s3_bind: None,
+                        s3_access_key: None,
+                        s3_secret_key: None,
                     }
                 }
             }
@@ -574,6 +590,9 @@ impl Config {
                 otlp: OtlpConfig::default(),
                 redis_bind: None,
                 redis_default_ns: default_redis_default_ns(),
+                s3_bind: None,
+                s3_access_key: None,
+                s3_secret_key: None,
             },
             Profile::Standard => Self {
                 profile,
@@ -612,6 +631,9 @@ impl Config {
                 otlp: OtlpConfig::default(),
                 redis_bind: None,
                 redis_default_ns: default_redis_default_ns(),
+                s3_bind: None,
+                s3_access_key: None,
+                s3_secret_key: None,
             },
             Profile::HighPerf => Self {
                 profile,
@@ -650,6 +672,9 @@ impl Config {
                 otlp: OtlpConfig::default(),
                 redis_bind: None,
                 redis_default_ns: default_redis_default_ns(),
+                s3_bind: None,
+                s3_access_key: None,
+                s3_secret_key: None,
             },
         }
     }
