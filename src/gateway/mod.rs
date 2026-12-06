@@ -4,6 +4,7 @@ pub mod blob_api;
 pub mod fd_handoff;
 pub mod guard;
 pub(crate) mod local_api;
+pub mod resp;
 pub mod router;
 pub mod tls;
 

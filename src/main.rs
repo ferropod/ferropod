@@ -18,7 +18,7 @@ use ferropod::dispatcher::{
     maintenance::run_maintenance_loop,
     shutdown::{shutdown_or_reload_signal, ShutdownReason},
 };
-use ferropod::gateway::{fd_handoff, router::build_router, tls::serve_http_and_https};
+use ferropod::gateway::{fd_handoff, resp, router::build_router, tls::serve_http_and_https};
 use ferropod::storage::{
     blob_fs::FsBlobStore, core_store::TursoCoreStore, kv_store::TursoKvStore,
     log_store::DailyLogStore, queue_store::TursoQueueStore, user_db::TursoUserDbManager,
@@ -103,6 +103,12 @@ enum Commands {
         /// Logical OpenTelemetry `service.name` resource attribute (defaults to `ferropod`).
         #[arg(long, env = "FERROPOD_OTLP_SERVICE_NAME")]
         otlp_service_name: Option<String>,
+        /// Optional Redis RESP2/RESP3 TCP listen address (disabled when unset).
+        #[arg(long, env = "FERROPOD_REDIS_BIND")]
+        redis_bind: Option<SocketAddr>,
+        /// Default KV namespace selected upon Redis RESP connection.
+        #[arg(long, env = "FERROPOD_REDIS_DEFAULT_NS", default_value = "default")]
+        redis_default_ns: String,
     },
     /// Start a local development instance using ./.ferropod-dev and auto-create a dev admin token.
     Dev {
@@ -824,11 +830,18 @@ async fn async_main(
             otlp_endpoint: _,
             otlp_headers: _,
             otlp_service_name: _,
+            redis_bind,
+            redis_default_ns,
         } => {
             let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
             cfg.otlp = otlp_cfg;
+            cfg.redis_bind = redis_bind;
+            let trimmed_ns = redis_default_ns.trim();
+            if !trimmed_ns.is_empty() {
+                cfg.redis_default_ns = trimmed_ns.to_string();
+            }
             let tls_active = tls_cert.is_some()
                 || tls_key.is_some()
                 || !acme_domain.is_empty()
@@ -1214,7 +1227,21 @@ async fn run_server(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let maint_handle = tokio::spawn(run_maintenance_loop(svc.clone(), shutdown_rx.clone()));
-    let otlp_handle = otlp_exporter.map(|exp| exp.spawn(svc.metrics().clone(), shutdown_rx));
+    let otlp_handle =
+        otlp_exporter.map(|exp| exp.spawn(svc.metrics().clone(), shutdown_rx.clone()));
+    let resp_handle = if let Some(redis_addr) = cfg.redis_bind {
+        Some(
+            resp::bind_and_spawn_resp_server(
+                redis_addr,
+                svc.clone(),
+                cfg.redis_default_ns.clone(),
+                shutdown_rx,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let mut restart_rx = update::init_restart_channel();
 
     let app = build_router(svc.clone());
@@ -1241,6 +1268,9 @@ async fn run_server(
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), maint_handle).await;
     if let Some(handle) = otlp_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    }
+    if let Some(handle) = resp_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
     }
     let _ = svc.flush_and_checkpoint().await;
