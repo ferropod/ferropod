@@ -17,8 +17,7 @@
     var confirmAction = ctx.confirmAction;
     var withSubmitLock = ctx.withSubmitLock;
     var isAdmin = ctx.isAdmin;
-    var isReadonly = ctx.isReadonly;
-    var canWriteResource = ctx.canWriteResource;
+    var hasResourceGrant = ctx.hasResourceGrant;
     var projectNameById = ctx.projectNameById;
     var beginViewRender = ctx.beginViewRender;
     var showViewLoadingIfNeeded = ctx.showViewLoadingIfNeeded;
@@ -96,7 +95,7 @@
       var slot = $('kv-table-slot');
       if (!slot) return renderKv(false);
       var nsMeta = state.kvNamespaces.find(function (n) { return n.name === state.selectedKvNs; });
-      var canWriteNs = !isReadonly() && (isAdmin() || (nsMeta && canWriteResource(nsMeta.project_id)));
+      var canWriteNs = hasResourceGrant(nsMeta && nsMeta.project_id, 'kv', null, state.selectedKvNs, 'write');
       slot.innerHTML = buildKvTableHtml(canWriteNs);
       bindKvTableEvents(slot, canWriteNs);
     }
@@ -148,7 +147,7 @@
       if (!isCurrent()) return;
 
       var nsMeta = state.kvNamespaces.find(function (n) { return n.name === state.selectedKvNs; });
-      var canWriteNs = !isReadonly() && (isAdmin() || (nsMeta && canWriteResource(nsMeta.project_id)));
+      var canWriteNs = hasResourceGrant(nsMeta && nsMeta.project_id, 'kv', null, state.selectedKvNs, 'write');
       var createKvBtnHtml = isAdmin() ? '<button type="button" class="btn btn-primary btn-sm" id="new-kv-ns-btn">+ ' + esc(t('kv.newNamespace')) + '</button>' : '';
       var manualFormHtml = '<form id="kv-manual-form" class="resource-inline-form">' +
         '<input type="text" id="kv-manual-ns" placeholder="' + esc(t('kv.manualNamespace')) + '">' +
@@ -264,6 +263,11 @@
     }
 
     async function loadKvKeys() {
+      var namespace = state.kvNamespaces.find(function (item) { return item.name === state.selectedKvNs; });
+      if (namespace && !hasResourceGrant(namespace.project_id, 'kv', null, namespace.name, 'read')) {
+        state.kvKeys = [];
+        return;
+      }
       var qs = '?limit=200' + (state.kvPrefix ? '&prefix=' + enc(state.kvPrefix) : '');
       state.kvKeys = (await api('/_api/v1/kv/' + enc(state.selectedKvNs) + qs)) || [];
     }

@@ -17,7 +17,6 @@
     var confirmAction = ctx.confirmAction;
     var withSubmitLock = ctx.withSubmitLock;
     var isAdmin = ctx.isAdmin;
-    var canWriteResource = ctx.canWriteResource;
     var projectNameById = ctx.projectNameById;
     var beginViewRender = ctx.beginViewRender;
     var showViewLoadingIfNeeded = ctx.showViewLoadingIfNeeded;
@@ -59,6 +58,7 @@
         return '<tr>' +
           '<td data-label="' + esc(t('queues.jobId')) + '" class="mono">#' + esc(j.id) + '</td>' +
           '<td data-label="' + esc(t('queues.payload')) + '"><pre class="code-block" style="max-height:90px;">' + esc(decoded) + '</pre></td>' +
+          '<td data-label="' + esc(t('advanced.orderingKey')) + '" class="mono break-all">' + esc(j.ordering_key || '—') + '</td>' +
           '<td data-label="' + esc(t('queues.attempts')) + '">' + esc(j.attempts + ' / ' + j.max_attempts) + '</td>' +
           '<td data-label="' + esc(t('queues.lastError')) + '" class="text-xs muted break-all">' + esc(j.last_error || '-') + '</td>' +
           '<td data-label="' + esc(t('queues.runAt')) + '" class="text-xs muted">' + esc(formatTime(j.run_at)) + '</td>' +
@@ -69,7 +69,7 @@
           '</div></td></tr>';
       }).join('');
       return jobRows
-        ? '<div class="table-wrap"><table class="data-table stack-mobile"><thead><tr><th>' + esc(t('queues.jobId')) + '</th><th>' + esc(t('queues.payload')) + '</th><th>' + esc(t('queues.attempts')) + '</th><th>' + esc(t('queues.lastError')) + '</th><th>' + esc(t('queues.runAt')) + '</th><th class="th-actions">' + esc(t('common.actions')) + '</th></tr></thead><tbody>' + jobRows + '</tbody></table></div>'
+        ? '<div class="table-wrap"><table class="data-table stack-mobile"><thead><tr><th>' + esc(t('queues.jobId')) + '</th><th>' + esc(t('queues.payload')) + '</th><th>' + esc(t('advanced.orderingKey')) + '</th><th>' + esc(t('queues.attempts')) + '</th><th>' + esc(t('queues.lastError')) + '</th><th>' + esc(t('queues.runAt')) + '</th><th class="th-actions">' + esc(t('common.actions')) + '</th></tr></thead><tbody>' + jobRows + '</tbody></table></div>'
         : '<div class="empty-state">' + esc(t('queues.noJobs')) + '</div>';
     }
 
@@ -104,11 +104,12 @@
     }
 
     function renderQueueDetailPartial() {
+      if (state.currentRoute !== 'queues') return;
       var statsSlot = $('queue-stats-slot');
       var jobsSlot = $('queue-jobs-slot');
       var qCfg = state.queues.find(function (q) { return q.name === state.selectedQueue; });
       if (!statsSlot || !jobsSlot || !qCfg) return renderQueues(false);
-      var canWriteQ = canWriteResource(qCfg.project_id);
+      var canWriteQ = ctx.hasResourceGrant(qCfg.project_id, 'queue', null, qCfg.name, 'write');
       var st = state.queueStats || { pending: 0, running: 0, dead: 0 };
       statsSlot.innerHTML = buildQueueStatsHtml(st);
       var replaySlot = $('queue-replay-all-slot');
@@ -136,10 +137,15 @@
       }
     }
 
+    function canReadQueue(queue) {
+      return ctx.hasResourceGrant(queue.project_id, 'queue', null, queue.name, 'read') ||
+        Boolean(queue.consumer_project_id && ctx.hasResourceGrant(queue.consumer_project_id, 'queue', null, queue.name, 'read'));
+    }
+
     async function renderQueues(fetchData) {
+      if (state.currentRoute !== 'queues') return;
       var root = $('view-root');
       var isCurrent = beginViewRender('queues');
-      if (state.currentRoute !== 'queues') return;
       if (fetchData) {
         showViewLoadingIfNeeded(root, 'queues');
         try {
@@ -165,7 +171,9 @@
       if (!isCurrent()) return;
 
       var qCfg = state.queues.find(function (q) { return q.name === state.selectedQueue; });
-      var canWriteQ = qCfg && canWriteResource(qCfg.project_id);
+      var canWriteQ = qCfg && ctx.hasResourceGrant(qCfg.project_id, 'queue', null, qCfg.name, 'write');
+      var canReadQ = qCfg && canReadQueue(qCfg);
+      var canEnqueue = qCfg && ctx.hasResourceGrant(qCfg.project_id, 'queue', null, qCfg.name, 'enqueue');
       var createQBtnHtml = isAdmin() ? '<button type="button" class="btn btn-primary btn-sm" id="new-queue-btn">+ ' + esc(t('queues.new')) + '</button>' : '';
 
       var detailHtml = '';
@@ -176,29 +184,29 @@
 
         detailHtml =
           '<div class="stack gap-md">' +
-          '<div id="queue-stats-slot">' + buildQueueStatsHtml(st) + '</div>' +
+          (canReadQ ? '<div id="queue-stats-slot">' + buildQueueStatsHtml(st) + '</div>' : '') +
           '<div class="panel"><div class="panel-header"><div class="toolbar">' +
           '<div class="row">' +
           '<h3 class="panel-title mono">' + esc(qCfg.name) + '</h3>' +
           '<span id="queue-header-badges" class="row gap-xs">' + buildQueueBadgesHtml(qCfg) + '</span>' +
-          '<select id="queue-inspect-status" style="width:auto;min-width:150px;">' +
+          (canReadQ ? '<select id="queue-inspect-status" style="width:auto;min-width:150px;">' +
           '<option value="dead"' + (state.queueInspectStatus === 'dead' ? ' selected' : '') + '>' + esc(t('queues.statusDead')) + '</option>' +
           '<option value="pending"' + (state.queueInspectStatus === 'pending' ? ' selected' : '') + '>' + esc(t('queues.statusPending')) + '</option>' +
           '<option value="running"' + (state.queueInspectStatus === 'running' ? ' selected' : '') + '>' + esc(t('queues.statusRunning')) + '</option>' +
-          '</select>' +
+          '</select>' : '') +
           '</div>' +
+          '<div class="row">' +
+          (canEnqueue ? '<button type="button" class="btn btn-primary btn-sm" id="q-enqueue-btn">' + esc(t('queues.enqueue')) + '</button>' : '') +
           (canWriteQ
-            ? '<div class="row">' +
-              '<button type="button" class="btn btn-primary btn-sm" id="q-enqueue-btn">' + esc(t('queues.enqueue')) + '</button>' +
+            ?
               '<button type="button" class="btn btn-sm" id="q-edit-btn">' + esc(t('queues.editConfig')) + '</button>' +
               '<span id="queue-replay-all-slot">' + buildQueueReplayAllHtml(qCfg, canWriteQ, st) + '</span>' +
               '<button type="button" class="btn btn-danger btn-sm" id="q-purge-btn">' + esc(t('queues.purge')) + '</button>' +
-              '<button type="button" class="btn btn-danger btn-sm" id="q-delete-btn">' + esc(t('queues.deleteQueue')) + '</button>' +
-              '</div>'
+              '<button type="button" class="btn btn-danger btn-sm" id="q-delete-btn">' + esc(t('queues.deleteQueue')) + '</button>'
             : '') +
-          '</div></div>' +
-          '<div id="queue-jobs-slot">' + buildQueueJobsHtml(canWriteQ) + '</div>' +
-          '</div></div>';
+          '</div></div></div>' +
+          (canReadQ ? '<div id="queue-jobs-slot">' + buildQueueJobsHtml(canWriteQ) + '</div>' : '') +
+          '</div><div id="queue-groups-panel"></div></div>';
       }
 
       var snap = captureUiSnapshot(root);
@@ -270,7 +278,10 @@
           });
         });
       }
-      if (qCfg) bindQueueReplayEvents(qCfg, canWriteQ);
+      if (qCfg) {
+        bindQueueReplayEvents(qCfg, canWriteQ);
+        if (canReadQ || canWriteQ) ctx.operations.queueGroups($('queue-groups-panel'), qCfg, canReadQ, canWriteQ);
+      }
       markViewRendered(root, 'queues');
       restoreUiSnapshot(root, snap);
     }
@@ -355,6 +366,12 @@
 
     async function loadSelectedQueue() {
       var name = state.selectedQueue;
+      var queue = state.queues.find(function (item) { return item.name === name; });
+      if (!queue || !canReadQueue(queue)) {
+        state.queueStats = null;
+        state.queueJobs = [];
+        return;
+      }
       var status = state.queueInspectStatus;
       var res = await Promise.all([
         api('/_api/v1/queues/' + enc(name) + '/stats'),
@@ -442,6 +459,7 @@
           '<div class="field"><label>' + esc(t('queues.delaySecs')) + '</label><input type="number" id="enq-delay" min="0" placeholder="0"></div>' +
           '<div class="field"><label>' + esc(t('queues.priority')) + '</label><input type="number" id="enq-prio" placeholder="0"></div>' +
           '<div class="field"><label>' + esc(t('queues.dedupKey')) + '</label><input type="text" id="enq-dedup"></div>' +
+          '<div class="field"><label for="enq-ordering">' + esc(t('advanced.orderingKey')) + '</label><input type="text" id="enq-ordering"></div>' +
           '<div class="field"><label>' + esc(t('queues.maxAttempts')) + '</label><input type="number" id="enq-attempts" min="1"></div>' +
           '</form>',
         footer:
@@ -469,6 +487,7 @@
                   delay_secs: delay ? Number(delay) : null,
                   priority: prio ? Number(prio) : null,
                   dedup_key: dedup || null,
+                  ordering_key: $('enq-ordering').value.trim() || null,
                   max_attempts: attempts ? Number(attempts) : null
                 }
               });

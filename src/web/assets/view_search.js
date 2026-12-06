@@ -14,8 +14,9 @@
     var closeModal = ctx.closeModal;
     var confirmAction = ctx.confirmAction;
     var withSubmitLock = ctx.withSubmitLock;
-    var isReadonly = ctx.isReadonly;
-    var canWriteResource = ctx.canWriteResource;
+    var canInvokeAi = ctx.canInvokeAi;
+    var isAdmin = ctx.isAdmin;
+    var hasResourceGrant = ctx.hasResourceGrant;
     var beginViewRender = ctx.beginViewRender;
     var showViewLoadingIfNeeded = ctx.showViewLoadingIfNeeded;
     var markViewRendered = ctx.markViewRendered;
@@ -37,12 +38,100 @@
       query: '',
       fuzzy: true,
       sort: '',
+      ranking: '',
+      autoEmbed: true,
       vectorText: '',
       alpha: '0.5',
       facets: {},
       result: null,
       offset: 0
     };
+
+    function retrievalFields(retrieval) {
+      if (!canInvokeAi()) return '';
+      retrieval = retrieval || {};
+
+      function bindingFields(kind, title) {
+        var binding = retrieval[kind] || {};
+        var prefix = 'retrieval-' + kind;
+        return '<div class="stack gap-sm">' +
+          '<label class="checkbox-row"><input type="checkbox" id="' + prefix + '-enabled"' +
+            (retrieval[kind] ? ' checked' : '') + '> ' + esc(t(title)) + '</label>' +
+          '<fieldset class="form-grid search-retrieval-fields" id="' + prefix + '-fields"' +
+            (retrieval[kind] ? '' : ' disabled') + '>' +
+          '<div class="field"><label for="' + prefix + '-provider">' + esc(t('search.providerRef')) +
+            '</label><input id="' + prefix + '-provider" required maxlength="256" value="' + esc(binding.provider || '') + '"></div>' +
+          '<div class="field"><label for="' + prefix + '-model">' + esc(t('search.retrievalModel')) +
+            '</label><input id="' + prefix + '-model" required maxlength="256" value="' + esc(binding.model || '') + '"></div>' +
+          '<div class="field"><label for="' + prefix + '-sources">' + esc(t('search.sourceFields')) +
+            '</label><input id="' + prefix + '-sources" required value="' + esc((binding.fields || []).join(', ')) + '" placeholder="title, body"></div>' +
+          (kind === 'reranker'
+            ? '<div class="field"><label for="' + prefix + '-top-n">' + esc(t('search.rerankWindow')) +
+              '</label><input id="' + prefix + '-top-n" type="number" min="1" max="200" value="' + esc(binding.top_n || 50) + '" required></div>'
+            : '') +
+          '</fieldset></div>';
+      }
+
+      return '<details class="adv-options"' + (retrieval.embedding || retrieval.reranker ? ' open' : '') +
+        '><summary>' + esc(t('search.retrievalSettings')) + '</summary>' +
+        '<div class="adv-options-body stack gap-md">' +
+        bindingFields('embedding', 'search.autoEmbedding') +
+        bindingFields('reranker', 'search.externalReranker') +
+        '</div></details>';
+    }
+
+    function bindRetrievalFields() {
+      ['embedding', 'reranker'].forEach(function (kind) {
+        var prefix = 'retrieval-' + kind;
+        var enabled = $(prefix + '-enabled');
+        if (!enabled) return;
+        enabled.addEventListener('change', function () {
+          $(prefix + '-fields').disabled = !enabled.checked;
+        });
+      });
+    }
+
+    function readRetrieval() {
+      if (!$('retrieval-embedding-enabled')) return undefined;
+      var retrieval = {};
+      ['embedding', 'reranker'].forEach(function (kind) {
+        var prefix = 'retrieval-' + kind;
+        if (!$(prefix + '-enabled').checked) return;
+        var provider = $(prefix + '-provider').value.trim();
+        var model = $(prefix + '-model').value.trim();
+        var fields = $(prefix + '-sources').value.split(',').map(function (field) {
+          return field.trim();
+        }).filter(Boolean);
+        if (!provider || !model || !fields.length || fields.length > 32 ||
+            fields.some(function (field) { return field.length > 256; }) ||
+            new Set(fields).size !== fields.length) {
+          throw new Error(t('search.invalidRetrievalBinding'));
+        }
+        var binding = { provider: provider, model: model, fields: fields };
+        if (kind === 'reranker') binding.top_n = Number($(prefix + '-top-n').value);
+        retrieval[kind] = binding;
+      });
+      return retrieval;
+    }
+
+    function readSearchForm() {
+      searchState.query = $('real-search-query').value;
+      searchState.fuzzy = $('real-search-fuzzy').checked;
+      searchState.sort = $('real-search-sort').value;
+      if ($('real-search-ranking')) searchState.ranking = $('real-search-ranking').value;
+      if ($('real-search-auto-embed')) searchState.autoEmbed = $('real-search-auto-embed').checked;
+      searchState.vectorText = $('real-search-vector').value;
+      searchState.alpha = $('real-search-alpha').value;
+    }
+
+    function updateSearchControls() {
+      var sorted = Boolean($('real-search-sort').value);
+      var ranking = $('real-search-ranking').value;
+      ['real-search-ranking', 'real-search-auto-embed', 'real-search-vector'].forEach(function (id) {
+        if ($(id)) $(id).disabled = sorted;
+      });
+      $('real-search-alpha').disabled = sorted || ranking === 'rrf' || ranking === 'rerank';
+    }
 
     async function runRealSearchQuery(selectedId) {
       var reqToken = state.token;
@@ -52,16 +141,30 @@
         fuzzy: Boolean(searchState.fuzzy),
         facets: searchState.facets || {}
       };
-      if (searchState.sort) payload.sort = searchState.sort;
-      var vecRaw = (searchState.vectorText || '').trim();
-      if (vecRaw) {
-        var parsedVec = JSON.parse(vecRaw);
-        if (!Array.isArray(parsedVec)) {
-          throw new Error('Vector must be a JSON array of floats');
+      if (searchState.sort) {
+        payload.sort = searchState.sort;
+      } else {
+        if (searchState.ranking) payload.ranking = searchState.ranking;
+        if (!canInvokeAi()) {
+          payload.ranking = searchState.ranking === 'rrf' ? 'rrf' : 'weighted';
+          payload.auto_embed = false;
+        } else if (!searchState.autoEmbed) {
+          payload.auto_embed = false;
         }
-        payload.vector = parsedVec.map(Number);
-        var alphaNum = Number(searchState.alpha);
-        if (!Number.isNaN(alphaNum)) payload.alpha = alphaNum;
+        var vecRaw = searchState.vectorText.trim();
+        if (vecRaw) {
+          var parsedVec = JSON.parse(vecRaw);
+          if (!Array.isArray(parsedVec) || !parsedVec.length || parsedVec.length > 4096 ||
+              parsedVec.some(function (value) { return typeof value !== 'number' || !Number.isFinite(Math.fround(value)); })) {
+            throw new Error(t('search.invalidVector'));
+          }
+          payload.vector = parsedVec;
+        }
+        if (searchState.alpha !== '' &&
+            ((vecRaw && !payload.ranking) || (payload.ranking === 'weighted' &&
+              (vecRaw || (canInvokeAi() && searchState.autoEmbed))))) {
+          payload.alpha = Number(searchState.alpha);
+        }
       }
       var result = await api('/_api/v1/search/' + enc(selectedId) + '/query', {
         method: 'POST',
@@ -135,14 +238,22 @@
         if (selected && searchState.offset >= selected.doc_count) {
           searchState.offset = Math.max(0, Math.ceil(selected.doc_count / 100) * 100 - 100);
         }
-        var docs = (selected && searchState.tab === 'docs')
+        var readable = selected && hasResourceGrant(selected.project_id, 'search', selected.id, selected.name, 'read');
+        var docs = (readable && searchState.tab === 'docs')
           ? await api('/_api/v1/search/' + enc(selected.id) + '/docs?limit=101&offset=' + searchState.offset)
           : [];
         if (!isCurrentSearch()) return;
         var hasMoreDocs = docs.length > 100;
         docs = docs.slice(0, 100);
-        var writable = selected && canWriteResource(selected.project_id);
-        var createSearchBtnHtml = !isReadonly() ? '<button type="button" class="btn btn-primary btn-sm" id="search-create-index">+ ' + esc(t('search.newIndex')) + '</button>' : '';
+        var retrieval = selected && selected.retrieval || {};
+        if (searchState.ranking === 'rerank' && (!retrieval.reranker || !canInvokeAi())) {
+          searchState.ranking = '';
+        }
+        var writable = selected && hasResourceGrant(selected.project_id, 'search', selected.id, selected.name, 'write');
+        var canCreate = isAdmin() || state.projects.some(function (project) {
+          return hasResourceGrant(project.id, 'search', null, null, 'write');
+        });
+        var createSearchBtnHtml = canCreate ? '<button type="button" class="btn btn-primary btn-sm" id="search-create-index">+ ' + esc(t('search.newIndex')) + '</button>' : '';
 
         var facetEntries = (searchState.result && searchState.result.facets) ? Object.keys(searchState.result.facets) : [];
         var facetsHtml = facetEntries.length ? '<div class="row gap-xs">' + facetEntries.map(function (field) {
@@ -191,10 +302,19 @@
               '</select>' +
               '<button class="btn btn-primary" type="submit">' + esc(t('common.search')) + '</button>' +
               '</div>' +
-              '<details class="adv-options"' + (searchState.vectorText ? ' open' : '') + '><summary>' + esc(t('search.hybridVector')) + '</summary>' +
+              '<details class="adv-options"' + (searchState.vectorText || searchState.ranking ? ' open' : '') + '><summary>' + esc(t('search.hybridVector')) + '</summary>' +
               '<div class="adv-options-body form-grid">' +
-              '<div class="field"><label for="real-search-vector">' + esc(t('search.vectorArray')) + '</label><input type="text" id="real-search-vector" class="mono" value="' + esc(searchState.vectorText) + '" placeholder="[0.12, -0.34, 0.56]"></div>' +
-              '<div class="field"><label for="real-search-alpha">' + esc(t('search.vectorAlpha')) + '</label><input type="number" id="real-search-alpha" min="0" max="1" step="0.05" value="' + esc(searchState.alpha) + '"></div>' +
+              '<div class="field"><label for="real-search-ranking">' + esc(t('search.ranking')) + '</label><select id="real-search-ranking"' + (searchState.sort ? ' disabled' : '') + '>' +
+              '<option value=""' + (!searchState.ranking ? ' selected' : '') + '>' + esc(t(canInvokeAi() ? 'search.rankingDefault' : 'search.rankingWeighted')) + '</option>' +
+              (canInvokeAi() ? '<option value="weighted"' + (searchState.ranking === 'weighted' ? ' selected' : '') + '>' + esc(t('search.rankingWeighted')) + '</option>' : '') +
+              '<option value="rrf"' + (searchState.ranking === 'rrf' ? ' selected' : '') + '>RRF</option>' +
+              (retrieval.reranker && canInvokeAi()
+                ? '<option value="rerank"' + (searchState.ranking === 'rerank' ? ' selected' : '') + '>' + esc(t('search.externalReranker')) + '</option>' : '') +
+              '</select></div>' +
+              (retrieval.embedding && canInvokeAi()
+                ? '<label class="checkbox-row"><input type="checkbox" id="real-search-auto-embed"' + (searchState.autoEmbed ? ' checked' : '') + (searchState.sort ? ' disabled' : '') + '> ' + esc(t('search.autoEmbedQuery')) + '</label>' : '') +
+              '<div class="field"><label for="real-search-vector">' + esc(t('search.vectorArray')) + '</label><input type="text" id="real-search-vector" class="mono" value="' + esc(searchState.vectorText) + '" placeholder="[0.12, -0.34, 0.56]"' + (searchState.sort ? ' disabled' : '') + '></div>' +
+              '<div class="field"><label for="real-search-alpha">' + esc(t('search.vectorAlpha')) + '</label><input type="number" id="real-search-alpha" min="0" max="1" step="0.05" value="' + esc(searchState.alpha) + '"' + (searchState.sort ? ' disabled' : '') + '></div>' +
               '</div></details></form>' +
               facetsHtml +
               (searchState.result ? '<pre class="code-block">' + esc(JSON.stringify(searchState.result, null, 2)) + '</pre>' : '');
@@ -208,6 +328,8 @@
             '<span class="badge badge-accent mono">' + esc(selected.engine || 'tantivy') + '</span>' +
             (selected.tokenizer ? '<span class="badge badge-info mono">' + esc(selected.tokenizer) + '</span>' : '') +
             '<span class="badge badge-neutral mono">' + esc(t('search.statDocs')) + ': ' + esc(selected.doc_count || 0) + '</span>' +
+            (retrieval.embedding ? '<span class="badge badge-info">' + esc(t('search.autoEmbedding')) + '</span>' : '') +
+            (retrieval.reranker ? '<span class="badge badge-info">' + esc(t('search.externalReranker')) + '</span>' : '') +
             '</div>' +
             (selected.description ? '<div class="muted text-xs">' + esc(selected.description) + '</div>' : '') +
             '</div>' +
@@ -246,6 +368,8 @@
         if ($('search-switcher')) {
           $('search-switcher').addEventListener('change', function (ev) {
             searchState.selected = ev.target.value;
+            searchState.ranking = '';
+            searchState.autoEmbed = true;
             searchState.offset = 0;
             searchState.facets = {};
             searchState.result = null;
@@ -286,6 +410,7 @@
         }
         root.querySelectorAll('[data-search-facet]').forEach(function (btn) {
           btn.addEventListener('click', async function () {
+            readSearchForm();
             var field = btn.getAttribute('data-search-facet');
             var val = btn.getAttribute('data-facet-val');
             if (searchState.facets[field] === val) delete searchState.facets[field];
@@ -314,6 +439,7 @@
               '<div class="field"><label>' + esc(t('search.rateLimitRpm')) + '</label><input type="number" id="esi-rpm" min="0" value="' + esc(selected.rate_limit_rpm || '') + '" placeholder="' + esc(t('common.unlimited')) + '"></div>' +
               '</div>' +
               '<label class="checkbox-row"><input type="checkbox" id="esi-exclude-snap"' + (selected.exclude_from_snapshot ? ' checked' : '') + '> ' + esc(t('search.excludeFromSnapshot')) + '</label>' +
+              retrievalFields(retrieval) +
               '</form>',
             footer:
               '<button type="button" class="btn" id="esi-cancel">' + esc(t('common.cancel')) + '</button>' +
@@ -321,6 +447,7 @@
             onMount: function () {
               loadResourceGroupOptions();
               $('esi-cancel').addEventListener('click', closeModal);
+              bindRetrievalFields();
               withSubmitLock('edit-search-index-form', async function () {
                 var maxDocsRaw = $('esi-max-docs').value.trim();
                 var rpmRaw = $('esi-rpm').value.trim();
@@ -333,10 +460,13 @@
                       writer_budget_mb: Number($('esi-budget').value || 15),
                       max_docs: maxDocsRaw ? Number(maxDocsRaw) : 0,
                       rate_limit_rpm: rpmRaw ? Number(rpmRaw) : 0,
-                      exclude_from_snapshot: Boolean($('esi-exclude-snap') && $('esi-exclude-snap').checked)
+                      exclude_from_snapshot: $('esi-exclude-snap').checked,
+                      retrieval: readRetrieval()
                     }
                   });
                   closeModal();
+                  searchQuerySeq++;
+                  searchState.result = null;
                   toast(t('search.indexUpdated'), 'success');
                   renderSearch();
                 } catch (e) { toast(e.message, 'error'); }
@@ -369,6 +499,7 @@
               '<div class="field"><label>' + esc(t('search.facetFields')) + '</label><input type="text" id="search-index-facets" placeholder="category,status,lang,source,level"></div>' +
               '<label class="checkbox-row"><input type="checkbox" id="search-index-exclude-snap"> ' + esc(t('search.excludeFromSnapshot')) + '</label>' +
               '</div></details>' +
+              retrievalFields() +
               '</form>',
             footer:
               '<button type="button" class="btn" id="si-cancel">' + esc(t('common.cancel')) + '</button>' +
@@ -376,6 +507,7 @@
             onMount: function () {
               loadResourceGroupOptions();
               $('si-cancel').addEventListener('click', closeModal);
+              bindRetrievalFields();
               withSubmitLock('search-index-form', async function () {
                 var facetsRaw = $('search-index-facets').value.trim();
                 var facets = facetsRaw ? facetsRaw.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : null;
@@ -393,9 +525,14 @@
                     max_docs: maxDocsRaw ? Number(maxDocsRaw) : null,
                     rate_limit_rpm: rpmRaw ? Number(rpmRaw) : null,
                     exclude_from_snapshot: Boolean($('search-index-exclude-snap') && $('search-index-exclude-snap').checked),
-                    facet_fields: facets
+                    facet_fields: facets,
+                    retrieval: readRetrieval()
                   } });
                   searchState.selected = created.id;
+                  searchState.ranking = '';
+                  searchState.autoEmbed = true;
+                  searchState.result = null;
+                  searchState.facets = {};
                   searchState.offset = 0;
                   closeModal();
                   renderSearch();
@@ -404,33 +541,23 @@
             }
           });
         });
-        if ($('real-search-sort')) {
-        $('real-search-sort').addEventListener('change', async function () {
-          if ($('real-search-query')) searchState.query = $('real-search-query').value;
-          searchState.fuzzy = Boolean($('real-search-fuzzy') && $('real-search-fuzzy').checked);
-          searchState.sort = $('real-search-sort').value;
+        async function submitSearch() {
+          readSearchForm();
           try { await runRealSearchQuery(selected.id); } catch (e) { toast(e.message, 'error'); }
-        });
-      }
-      if ($('real-search-fuzzy')) {
-        $('real-search-fuzzy').addEventListener('change', async function () {
-          if ($('real-search-query')) searchState.query = $('real-search-query').value;
-          searchState.fuzzy = Boolean($('real-search-fuzzy').checked);
-          searchState.sort = $('real-search-sort') ? $('real-search-sort').value : '';
-          try { await runRealSearchQuery(selected.id); } catch (e) { toast(e.message, 'error'); }
-        });
-      }
-        if ($('real-search-form')) $('real-search-form').addEventListener('submit', async function (event) {
-          event.preventDefault();
-          searchState.query = $('real-search-query').value;
-          searchState.fuzzy = Boolean($('real-search-fuzzy') && $('real-search-fuzzy').checked);
-          searchState.sort = $('real-search-sort') ? $('real-search-sort').value : '';
-          searchState.vectorText = $('real-search-vector') ? $('real-search-vector').value : '';
-          searchState.alpha = $('real-search-alpha') ? $('real-search-alpha').value : '0.5';
-          try {
-            await runRealSearchQuery(selected.id);
-          } catch (e) { toast(e.message, 'error'); }
-        });
+        }
+        if ($('real-search-form')) {
+          updateSearchControls();
+          $('real-search-ranking').addEventListener('change', updateSearchControls);
+          $('real-search-sort').addEventListener('change', function () {
+            updateSearchControls();
+            submitSearch();
+          });
+          $('real-search-fuzzy').addEventListener('change', submitSearch);
+          $('real-search-form').addEventListener('submit', function (event) {
+            event.preventDefault();
+            submitSearch();
+          });
+        }
         root.querySelectorAll('[data-search-doc-delete]').forEach(function (button) {
           button.addEventListener('click', function () {
             var targetIndexId = selected.id;

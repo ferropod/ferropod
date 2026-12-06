@@ -15,7 +15,7 @@
     var confirmAction = ctx.confirmAction;
     var withSubmitLock = ctx.withSubmitLock;
     var isAdmin = ctx.isAdmin;
-    var canWriteResource = ctx.canWriteResource;
+    var hasResourceGrant = ctx.hasResourceGrant;
     var projectNameById = ctx.projectNameById;
     var beginViewRender = ctx.beginViewRender;
     var showViewLoadingIfNeeded = ctx.showViewLoadingIfNeeded;
@@ -124,7 +124,7 @@
       if (!isCurrent()) return;
 
       var dbMeta = state.dbs.find(function (d) { return d.id === state.selectedDbId; });
-      var canWriteDb = dbMeta && canWriteResource(dbMeta.project_id);
+      var canWriteDb = dbMeta && hasResourceGrant(dbMeta.project_id, 'db', dbMeta.id, dbMeta.name, 'write');
       var createDbBtnHtml = isAdmin() ? '<button type="button" class="btn btn-primary btn-sm" id="new-db-btn">+ ' + esc(t('dbs.newDb')) + '</button>' : '';
 
       var rightHtml = '';
@@ -136,10 +136,13 @@
           '<button type="button" class="tab-btn' + (state.dbTab === 'console' ? ' active' : '') + '" data-db-tab="console">' + esc(t('dbs.tabConsole')) + '</button>' +
           '<button type="button" class="tab-btn' + (state.dbTab === 'schema' ? ' active' : '') + '" data-db-tab="schema">' + esc(t('dbs.tabSchema')) + '</button>' +
           '<button type="button" class="tab-btn' + (state.dbTab === 'fts' ? ' active' : '') + '" data-db-tab="fts">' + esc(t('dbs.tabFts')) + '</button>' +
+          '<button type="button" class="tab-btn' + (state.dbTab === 'outbox' ? ' active' : '') + '" data-db-tab="outbox">' + esc(t('advanced.outbox')) + '</button>' +
           '</div>';
 
         var bodyHtml = '';
-        if (state.dbTab === 'fts') {
+        if (state.dbTab === 'outbox') {
+          bodyHtml = '<div id="db-outbox-panel"></div>';
+        } else if (state.dbTab === 'fts') {
           bodyHtml = '<div id="db-fts-panel" class="panel"></div>';
         } else if (state.dbTab === 'schema') {
           bodyHtml =
@@ -266,6 +269,9 @@
       }
       if ($('db-fts-panel') && dbMeta) {
         renderDbFts(dbMeta, canWriteDb);
+      }
+      if ($('db-outbox-panel')) {
+        ctx.operations.dbOutbox($('db-outbox-panel'), dbMeta, canWriteDb);
       }
       markViewRendered(root, 'dbs');
       restoreUiSnapshot(root, snap);

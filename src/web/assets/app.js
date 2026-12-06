@@ -22,6 +22,7 @@
     'tokens',
     'logs',
     'ops',
+    'recovery',
     'updates',
     'settings'
   ];
@@ -184,21 +185,51 @@
   }
 
   function isAdmin() {
-    return getScope() === 'admin';
+    return getScope().split(',').includes('admin');
   }
 
   function isReadonly() {
-    return getScope() === 'readonly';
+    return getScope().split(',').includes('readonly');
+  }
+
+  function canInvokeAi() {
+    return getScope().split(',').some(function (grant) {
+      return grant === 'admin' || /^project:[^:]+$/.test(grant)
+        || /^(?:project:[^:]+:)?ai(?::[^:]+)?:(?:invoke|write)$/.test(grant);
+    });
   }
 
   function canWriteProject(pid) {
-    var s = getScope();
-    return s === 'admin' || (pid && s === 'project:' + pid);
+    return isAdmin() || Boolean(pid && getScope().split(',').includes('project:' + pid));
+  }
+
+  function canDeployProject(pid) {
+    var prefix = 'project:' + pid + ':';
+    return canWriteProject(pid) || getScope().split(',').some(function (grant) {
+      return grant === prefix + 'deploy' || (grant.startsWith(prefix + 'deploy:') && grant.endsWith(':write'));
+    });
   }
 
   function canWriteResource(ownerPid) {
-    var s = getScope();
-    return s === 'admin' || (ownerPid && s === 'project:' + ownerPid);
+    return canWriteProject(ownerPid);
+  }
+
+  function hasResourceGrant(ownerPid, kind, id, name, action) {
+    if (canWriteResource(ownerPid)) return true;
+    if (action === 'read' && (isReadonly() || (ownerPid && getScope().split(',').includes('project:' + ownerPid + ':read')))) return true;
+    return getScope().split(',').some(function (grant) {
+      var parts = grant.split(':');
+      if (parts[0] === 'project') {
+        if (parts[1] !== ownerPid) return false;
+        parts = parts.slice(2);
+      } else if (parts.length !== 3) {
+        return false;
+      }
+      var allowed = parts[parts.length - 1];
+      if (parts[0] !== kind || (allowed !== action &&
+          !(kind === 'queue' && action === 'enqueue' && allowed === 'write'))) return false;
+      return parts.length === 2 || parts[1] === id || parts[1] === name;
+    });
   }
 
   function projectNameById(pid) {
@@ -595,7 +626,7 @@
       parts = ['dbs'];
     }
     if (ROUTES.indexOf(route) === -1) route = 'overview';
-    if (route === 'tokens' && !isAdmin()) route = 'overview';
+    if (['tokens', 'recovery'].includes(route) && !isAdmin()) route = 'overview';
     if (route === 'settings' && !isAdmin() && !isReadonly()) route = 'overview';
     state.currentRoute = route;
     var runtimeId = route === 'apps' && parts[1] ? decodeURIComponent(parts[1]) : null;
@@ -604,7 +635,7 @@
       state.envDeploymentId = null;
     }
     var hashTab = route === 'apps' && parts[2] ? decodeURIComponent(parts[2]) : null;
-    if (['deployments', 'bindings', 'secrets', 'routes'].indexOf(hashTab) !== -1) {
+    if (['deployments', 'bindings', 'secrets', 'routes', 'realtime'].indexOf(hashTab) !== -1) {
       state.projectTab = hashTab;
     }
     if (state.pendingRuntimeTab) state.projectTab = state.pendingRuntimeTab;
@@ -629,7 +660,7 @@
   }
 
   function navSectionForRoute(route) {
-    if (['logs', 'ops'].indexOf(route) !== -1) return 'ops';
+    if (['logs', 'ops', 'recovery'].indexOf(route) !== -1) return 'ops';
     if (['settings', 'tokens', 'updates'].indexOf(route) !== -1) return 'settings';
     return route;
   }
@@ -655,6 +686,7 @@
         { route: 'logs', href: '#/logs', label: t('nav.logs') },
         { route: 'ops', href: '#/ops', label: t('nav.ops') }
       ];
+      if (isAdmin()) items.push({ route: 'recovery', href: '#/recovery', label: t('nav.recovery') });
     } else if (section === 'settings') {
       items = [
         { route: 'settings', href: '#/settings', label: t('nav.settings') }
@@ -859,6 +891,7 @@
     if (state.currentRoute === 'tokens') return renderTokens(fetchData);
     if (state.currentRoute === 'logs') return renderLogs(fetchData);
     if (state.currentRoute === 'ops') return renderOps(fetchData);
+    if (state.currentRoute === 'recovery') return renderRecovery();
     if (state.currentRoute === 'updates') return renderUpdates(fetchData);
     if (state.currentRoute === 'settings') return renderSettings();
   }
@@ -1277,10 +1310,13 @@
       '<button type="button" class="tab-btn' + (state.projectTab === 'bindings' ? ' active' : '') + '" data-pd-tab="bindings">' + esc(t('projectDetail.tabBindings')) + '</button>' +
       '<button type="button" class="tab-btn' + (state.projectTab === 'secrets' ? ' active' : '') + '" data-pd-tab="secrets">' + esc(t('projectDetail.tabSecrets')) + '</button>' +
       '<button type="button" class="tab-btn' + (state.projectTab === 'routes' ? ' active' : '') + '" data-pd-tab="routes">' + esc(t('projectDetail.tabRoutes')) + ' (' + projRoutes.length + ')</button>' +
+      '<button type="button" class="tab-btn' + (state.projectTab === 'realtime' ? ' active' : '') + '" data-pd-tab="realtime">' + esc(t('advanced.realtime')) + '</button>' +
       '</div>';
 
     var bodyHtml = '';
-    if (state.projectTab === 'bindings') {
+    if (state.projectTab === 'realtime') {
+      bodyHtml = '<div id="pd-realtime" class="stack gap-md"></div>';
+    } else if (state.projectTab === 'bindings') {
       bodyHtml = '<fp-project-bindings id="pd-bindings-panel"></fp-project-bindings>';
     } else if (state.projectTab === 'deployments') {
       var depRows = deps.map(function (d) {
@@ -1373,6 +1409,13 @@
         renderProjectDetail(p.id, false);
       });
     });
+
+    if ($('pd-realtime')) {
+      var canBroadcast = writable || getScope().split(',').some(function (grant) {
+        return grant === 'project:' + p.id + ':realtime:write' || grant === 'project:' + p.id + ':realtime:' + p.id + ':write';
+      });
+      operationsView.projectRealtime($('pd-realtime'), p, canDeployProject(p.id), canBroadcast);
+    }
 
     if ($('pd-bindings-panel')) {
       var bp = $('pd-bindings-panel');
@@ -2009,7 +2052,8 @@
     withSubmitLock: withSubmitLock,
     isAdmin: isAdmin,
     isReadonly: isReadonly,
-    canWriteResource: canWriteResource,
+    canInvokeAi: canInvokeAi,
+    hasResourceGrant: hasResourceGrant,
     projectNameById: projectNameById,
     beginViewRender: beginViewRender,
     showViewLoadingIfNeeded: showViewLoadingIfNeeded,
@@ -2025,6 +2069,8 @@
   };
 
   var fpViews = window.__FP_VIEWS || {};
+  var operationsView = fpViews.operations(viewCtx);
+  viewCtx.operations = operationsView;
   var kvView = fpViews.kv ? fpViews.kv(viewCtx) : null;
   var queuesView = fpViews.queues ? fpViews.queues(viewCtx) : null;
   var blobsView = fpViews.blobs ? fpViews.blobs(viewCtx) : null;
@@ -2093,10 +2139,18 @@
     root.innerHTML = renderSectionTabs('ops') + '<div class="subnav-content"></div>';
     var ops = document.createElement('fp-ops-center');
     ops.token = state.token || readStoredToken();
-    ops.scope = getScope();
+    ops.scope = isAdmin() ? 'admin' : getScope();
     ops.projects = state.projects;
     root.querySelector('.subnav-content').appendChild(ops);
     markViewRendered(root, 'ops');
+  }
+
+  function renderRecovery() {
+    var root = $('view-root');
+    beginViewRender('recovery');
+    root.innerHTML = renderSectionTabs('ops') + '<div class="subnav-content stack gap-md"></div>';
+    operationsView.recovery(root.querySelector('.subnav-content'));
+    markViewRendered(root, 'recovery');
   }
 
   async function renderUpdates() {
@@ -2140,6 +2194,7 @@
     root.innerHTML = '';
     var panel = document.createElement('fp-ai-gateway');
     panel.token = state.token || readStoredToken();
+    panel.aiInvocationAllowed = canInvokeAi();
     panel.scope = getScope();
     root.appendChild(panel);
     markViewRendered(root, 'ai');
@@ -2163,21 +2218,40 @@
     root.innerHTML = renderSectionTabs('settings') + '<div class="subnav-content"></div>';
     var panel = document.createElement('fp-platform-settings');
     panel.token = state.token || readStoredToken();
-    panel.scope = getScope();
-    root.querySelector('.subnav-content').appendChild(panel);
+    panel.scope = isAdmin() ? 'admin' : getScope();
+    var content = root.querySelector('.subnav-content');
+    content.classList.add('stack', 'gap-md');
+    content.appendChild(panel);
+    var features = document.createElement('div');
+    features.className = 'stack gap-md';
+    content.appendChild(features);
+    operationsView.settings(features);
     markViewRendered(root, 'settings');
   }
 
   // --- 8. Tokens (Admin Only) ---
 
+  function displayTokenScope(scope) {
+    if (typeof scope === 'string') return scope;
+    if (scope.project) return 'project:' + scope.project;
+    if (!Array.isArray(scope.scoped)) return JSON.stringify(scope);
+    return scope.scoped.map(function (grant) {
+      if (typeof grant === 'string') return grant;
+      if (grant.project_full) return 'project:' + grant.project_full.project_id;
+      if (grant.project_read) return 'project:' + grant.project_read.project_id + ':read';
+      if (grant.project_deploy) return 'project:' + grant.project_deploy.project_id + ':deploy';
+      var resource = grant.resource;
+      var prefix = resource.project_id ? ['project', resource.project_id] : [];
+      return prefix.concat(resource.kind, resource.target || [], resource.action).join(':');
+    }).join(', ');
+  }
+
   function buildTokensTableHtml() {
     var rows = state.tokens.map(function (tok) {
-      var scopeStr = typeof tok.scope === 'string'
-        ? tok.scope
-        : (tok.scope && tok.scope.project ? 'project:' + tok.scope.project : JSON.stringify(tok.scope));
+      var scopeStr = displayTokenScope(tok.scope);
       return '<tr>' +
         '<td data-label="' + esc(t('common.name')) + '"><div class="text-strong">' + esc(tok.name) + '</div><div class="muted mono text-xs">' + esc(tok.id) + '</div></td>' +
-        '<td data-label="' + esc(t('tokens.scope')) + '"><span class="badge badge-accent">' + esc(scopeStr) + '</span></td>' +
+        '<td data-label="' + esc(t('tokens.scope')) + '"><code class="break-all">' + esc(scopeStr) + '</code></td>' +
         '<td data-label="' + esc(t('common.expiresAt')) + '" class="text-xs muted">' + esc(tok.expires_at ? formatTime(tok.expires_at) : t('common.never')) + '</td>' +
         '<td data-label="' + esc(t('tokens.lastUsed')) + '" class="text-xs muted">' + esc(tok.last_used_at ? formatTime(tok.last_used_at) : '-') + '</td>' +
         '<td data-label="' + esc(t('common.createdAt')) + '" class="text-xs muted">' + esc(formatTime(tok.created_at)) + '</td>' +
@@ -2251,6 +2325,51 @@
     restoreUiSnapshot(root, snap);
   }
 
+  function bindTokenGrantBuilder() {
+    var projectSelect = $('ct-grant-project');
+    var kinds = $('ct-grant-kind');
+    var actionSelect = $('ct-grant-action');
+    var targetInput = $('ct-grant-target');
+
+    function refreshActions() {
+      var kind = kinds.value;
+      var actions = { project: ['read', 'deploy'], logs: ['read'], queue: ['read', 'write', 'enqueue'], ai: ['read', 'write', 'invoke'] };
+      actionSelect.replaceChildren(...(actions[kind] || ['read', 'write']).map(function (action) {
+        return new Option(action, action);
+      }));
+      targetInput.disabled = kind === 'project';
+    }
+
+    function refreshKinds() {
+      var resources = ['blob', 'queue', 'db', 'kv', 'search'];
+      if (projectSelect.value) resources = ['project'].concat(resources, ['deploy', 'route', 'secrets', 'logs', 'cron', 'realtime', 'ai']);
+      kinds.replaceChildren(...resources.map(function (resource) { return new Option(resource, resource); }));
+      refreshActions();
+    }
+
+    projectSelect.onchange = refreshKinds;
+    kinds.onchange = refreshActions;
+    $('ct-grant-add').onclick = function () {
+      var project = projectSelect.value;
+      var kind = kinds.value;
+      var target = kind === 'project' ? '' : targetInput.value.trim();
+      if ((!project && !target) || /[\s:,]/.test(target)) {
+        toast(t('advanced.grantTargetError'), 'error');
+        return;
+      }
+      var parts = project ? ['project', project] : [];
+      if (kind !== 'project') parts.push(kind);
+      if (target) parts.push(target);
+      parts.push(actionSelect.value);
+      var input = $('ct-grants');
+      var grants = input.value.split(',').map(function (grant) { return grant.trim(); }).filter(Boolean);
+      var grant = parts.join(':');
+      if (!grants.includes(grant)) grants.push(grant);
+      input.value = grants.join(', ');
+    };
+    refreshKinds();
+  }
+
   function openCreateTokenModal() {
     openModal({
       title: t('tokens.new'),
@@ -2258,10 +2377,20 @@
         '<form id="create-tok-form" class="stack gap-md">' +
         '<div class="field"><label>' + esc(t('tokens.name')) + '</label><input type="text" id="ct-name" required placeholder="' + esc(t('tokens.namePlaceholder')) + '"></div>' +
         '<div class="field"><label>' + esc(t('tokens.scope')) + '</label><select id="ct-scope">' +
-        '<option value="admin">' + esc(t('tokens.scopeAdmin')) + '</option>' +
+        '<option value="scoped">' + esc(t('advanced.scoped')) + '</option>' +
         '<option value="readonly">' + esc(t('tokens.scopeReadonly')) + '</option>' +
+        '<option value="admin">' + esc(t('tokens.scopeAdmin')) + '</option>' +
         (state.projects.length ? '<option value="project">' + esc(t('tokens.scopeProject')) + '</option>' : '') +
         '</select></div>' +
+        '<label class="field" id="ct-grants-wrap"><span>' + esc(t('advanced.grants')) + '</span>' +
+        '<input type="text" class="mono" id="ct-grants" required placeholder="blob:assets:read,queue:jobs:enqueue"></label>' +
+        '<div id="ct-grant-builder" class="form-grid">' +
+        '<label class="field"><span>' + esc(t('tokens.selectProject')) + '</span><select id="ct-grant-project">' +
+        '<option value="">' + esc(t('advanced.anyProject')) + '</option>' + renderProjectSelectOptions('', false) + '</select></label>' +
+        '<label class="field"><span>' + esc(t('advanced.resource')) + '</span><select id="ct-grant-kind"></select></label>' +
+        '<label class="field"><span>' + esc(t('advanced.resourceTarget')) + '</span><input id="ct-grant-target" class="mono"></label>' +
+        '<label class="field"><span>' + esc(t('common.actions')) + '</span><select id="ct-grant-action"></select></label>' +
+        '<button class="btn" type="button" id="ct-grant-add">' + esc(t('advanced.addGrant')) + '</button></div>' +
         '<div class="field hidden" id="ct-proj-wrap"><label>' + esc(t('tokens.selectProject')) + '</label><select id="ct-proj">' + renderProjectSelectOptions('', false) + '</select></div>' +
         '<div class="field"><label>' + esc(t('tokens.expiresDays')) + '</label><input type="number" id="ct-exp" min="1" placeholder="' + esc(t('tokens.expiresPlaceholder')) + '"></div>' +
         '</form>',
@@ -2271,11 +2400,16 @@
       onMount: function () {
         $('ct-cancel').addEventListener('click', closeModal);
         $('ct-scope').addEventListener('change', function (e) {
+          var scoped = e.target.value === 'scoped';
           $('ct-proj-wrap').classList.toggle('hidden', e.target.value !== 'project');
+          $('ct-grants-wrap').classList.toggle('hidden', !scoped);
+          $('ct-grant-builder').classList.toggle('hidden', !scoped);
+          $('ct-grants').disabled = !scoped;
         });
+        bindTokenGrantBuilder();
         withSubmitLock('create-tok-form', async function () {
           var sType = $('ct-scope').value;
-          var scope = sType === 'project' ? 'project:' + $('ct-proj').value : sType;
+          var scope = sType === 'project' ? 'project:' + $('ct-proj').value : (sType === 'scoped' ? $('ct-grants').value.trim() : sType);
           var expRaw = $('ct-exp').value.trim();
           try {
             var res = await api('/_api/v1/tokens', {

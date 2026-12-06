@@ -19,7 +19,7 @@
     var confirmAction = ctx.confirmAction;
     var withSubmitLock = ctx.withSubmitLock;
     var isAdmin = ctx.isAdmin;
-    var canWriteResource = ctx.canWriteResource;
+    var hasResourceGrant = ctx.hasResourceGrant;
     var beginViewRender = ctx.beginViewRender;
     var showViewLoadingIfNeeded = ctx.showViewLoadingIfNeeded;
     var markViewRendered = ctx.markViewRendered;
@@ -264,7 +264,7 @@
       if (!pathLeft || !bannersSlot || !tableSlot || !bCfg) {
         return renderBlobs(false);
       }
-      var canWriteBkt = canWriteResource(bCfg.project_id);
+      var canWriteBkt = hasResourceGrant(bCfg.project_id, 'blob', null, bCfg.name, 'write');
       var parts = buildBlobParts(bCfg, canWriteBkt);
       pathLeft.innerHTML = parts.pathbarLeftHtml;
       bannersSlot.innerHTML = parts.bannersHtml;
@@ -327,7 +327,7 @@
       if (!isCurrent()) return;
 
       var bCfg = state.buckets.find(function (b) { return b.name === state.selectedBucket; });
-      var canWriteBkt = bCfg && canWriteResource(bCfg.project_id);
+      var canWriteBkt = bCfg && hasResourceGrant(bCfg.project_id, 'blob', null, bCfg.name, 'write');
       var createBktBtnHtml = isAdmin() ? '<button type="button" class="btn btn-primary btn-sm" id="new-bucket-btn">+ ' + esc(t('blobs.newBucket')) + '</button>' : '';
 
       var rightHtml = '';
@@ -542,6 +542,13 @@
     }
 
     async function loadBucketObjects() {
+      var bucket = state.buckets.find(function (item) { return item.name === state.selectedBucket; });
+      if (bucket && !hasResourceGrant(bucket.project_id, 'blob', null, bucket.name, 'read')) {
+        state.blobFolders = [];
+        state.blobObjects = [];
+        state.blobTruncated = false;
+        return;
+      }
       var params = [];
       if (state.blobDir) params.push('prefix=' + enc(state.blobDir));
       if (state.blobSearch) params.push('search=' + enc(state.blobSearch));

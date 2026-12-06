@@ -31,6 +31,7 @@ const ADMIN_VIEW_QUEUES: &str = include_str!("assets/view_queues.js");
 const ADMIN_VIEW_BLOBS: &str = include_str!("assets/view_blobs.js");
 const ADMIN_VIEW_DBS: &str = include_str!("assets/view_dbs.js");
 const ADMIN_VIEW_SEARCH: &str = include_str!("assets/view_search.js");
+const ADMIN_VIEW_OPERATIONS: &str = include_str!("assets/view_operations.js");
 const ADMIN_JS: &str = include_str!("assets/app.js");
 
 fn asset_etags() -> &'static HashMap<&'static str, String> {
@@ -56,6 +57,7 @@ fn asset_etags() -> &'static HashMap<&'static str, String> {
             ("view_blobs.js", ADMIN_VIEW_BLOBS),
             ("view_dbs.js", ADMIN_VIEW_DBS),
             ("view_search.js", ADMIN_VIEW_SEARCH),
+            ("view_operations.js", ADMIN_VIEW_OPERATIONS),
             ("app.js", ADMIN_JS),
         ];
         items
@@ -228,6 +230,11 @@ pub async fn admin_asset(Path(file): Path<String>, headers: HeaderMap) -> Respon
             "view_search.js",
             "application/javascript; charset=utf-8",
             ADMIN_VIEW_SEARCH,
+        ),
+        "view_operations.js" => (
+            "view_operations.js",
+            "application/javascript; charset=utf-8",
+            ADMIN_VIEW_OPERATIONS,
         ),
         "app.js" => ("app.js", "application/javascript; charset=utf-8", ADMIN_JS),
         _ => return StatusCode::NOT_FOUND.into_response(),

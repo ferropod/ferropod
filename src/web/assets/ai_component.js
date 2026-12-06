@@ -1,5 +1,5 @@
 // Native HTML Web Component: <fp-ai-gateway>
-// Manage AI Gateway upstream providers, token budgets & usage telemetry, and live Chat/Embeddings Playground (with SSE streaming).
+// Manage AI Gateway providers, usage, and the chat, embeddings, and rerank playground.
 
 const aiSheet = new CSSStyleSheet();
 aiSheet.replaceSync(`
@@ -371,6 +371,7 @@ class FpAiGateway extends HTMLElement {
     this.shadowRoot.adoptedStyleSheets = [aiSheet];
     this._token = '';
     this._scope = 'admin';
+    this.aiInvocationAllowed = false;
     this._tab = 'providers';
     this._providers = [];
     this._loadingProviders = false;
@@ -384,6 +385,9 @@ class FpAiGateway extends HTMLElement {
       model: '',
       stream: true,
       prompt: 'Hello! Reply in one short sentence.',
+      query: '',
+      documents: '',
+      topN: '',
       running: false,
       meta: '',
       output: ''
@@ -406,7 +410,7 @@ class FpAiGateway extends HTMLElement {
   }
 
   _canInvoke() {
-    return this._scope !== 'readonly';
+    return this.aiInvocationAllowed;
   }
 
   _authHeaders(json = false) {
@@ -518,23 +522,67 @@ class FpAiGateway extends HTMLElement {
     }
   }
 
+  _playgroundPath() {
+    return '/_ai/v1/' + (this._pg.mode === 'chat' ? 'chat/completions' : this._pg.mode);
+  }
+
+  _readPlaygroundForm() {
+    const sr = this.shadowRoot;
+    this._pg.provider = sr.getElementById('ai-pg-provider').value;
+    this._pg.mode = sr.getElementById('ai-pg-mode').value;
+    this._pg.model = sr.getElementById('ai-pg-model').value;
+    const prompt = sr.getElementById('ai-pg-prompt');
+    const stream = sr.getElementById('ai-pg-stream');
+    if (prompt) this._pg.prompt = prompt.value;
+    if (stream) this._pg.stream = stream.checked;
+    const query = sr.getElementById('ai-pg-query');
+    if (query) {
+      this._pg.query = query.value;
+      this._pg.documents = sr.getElementById('ai-pg-documents').value;
+      this._pg.topN = sr.getElementById('ai-pg-top-n').value;
+    }
+  }
+
   async runPlayground() {
-    if (!this._canInvoke()) return;
+    if (!this._canInvoke() || this._pg.running) return;
+    const { t } = getI18n();
+    const subpath = this._playgroundPath();
+    let body;
+    if (this._pg.mode === 'rerank') {
+      let documents;
+      try { documents = JSON.parse(this._pg.documents); } catch (_) {}
+      if (!Array.isArray(documents) || !documents.length ||
+          documents.some((document) => typeof document !== 'string' || !document.trim())) {
+        emitToast(this, t('ai.invalidRerankDocuments'), 'error');
+        return;
+      }
+      const query = this._pg.query.trim();
+      if (!query) {
+        emitToast(this, t('ai.invalidRerankQuery'), 'error');
+        return;
+      }
+      body = { query, documents };
+      if (this._pg.topN !== '') {
+        const topN = Number(this._pg.topN);
+        if (!Number.isInteger(topN) || topN < 1 || topN > documents.length) {
+          emitToast(this, t('ai.invalidRerankTopN'), 'error');
+          return;
+        }
+        body.top_n = topN;
+      }
+    } else if (this._pg.mode === 'embeddings') {
+      body = { input: this._pg.prompt };
+    } else {
+      body = {
+        messages: [{ role: 'user', content: this._pg.prompt }],
+        stream: this._pg.stream
+      };
+    }
+    if (this._pg.model.trim()) body.model = this._pg.model.trim();
     this._pg.running = true;
     this._pg.output = '';
     this._pg.meta = '';
     this.render();
-
-    const subpath = this._pg.mode === 'embeddings' ? '/_ai/v1/embeddings' : '/_ai/v1/chat/completions';
-    const body = this._pg.mode === 'embeddings'
-      ? { input: this._pg.prompt }
-      : {
-          messages: [{ role: 'user', content: this._pg.prompt }],
-          stream: Boolean(this._pg.stream)
-        };
-    if (this._pg.model.trim()) {
-      body.model = this._pg.model.trim();
-    }
 
     const headers = this._authHeaders(true);
     if (this._pg.provider) {
@@ -746,7 +794,7 @@ class FpAiGateway extends HTMLElement {
         <div class="panel">
           <div class="panel-header">
             <h3 class="panel-title">${esc(t('ai.playgroundTitle'))}</h3>
-            <span class="mono text-xs muted">POST /_ai/v1/${this._pg.mode === 'embeddings' ? 'embeddings' : 'chat/completions'}</span>
+            <span class="mono text-xs muted">POST ${esc(this._playgroundPath())}</span>
           </div>
           <div class="panel-body stack gap-md">
             ${!canInvoke ? `<div class="badge badge-warn">${esc(t('ai.readonlyDisabled'))}</div>` : ''}
@@ -760,27 +808,42 @@ class FpAiGateway extends HTMLElement {
                   </select>
                 </div>
                 <div class="field">
-                  <label>${esc(t('ai.mode'))}</label>
-                  <select id="ai-pg-mode">
+                  <label for="ai-pg-mode">${esc(t('ai.mode'))}</label>
+                  <select id="ai-pg-mode" ${this._pg.running ? 'disabled' : ''}>
                     <option value="chat" ${this._pg.mode === 'chat' ? 'selected' : ''}>Chat Completions</option>
                     <option value="embeddings" ${this._pg.mode === 'embeddings' ? 'selected' : ''}>Embeddings</option>
+                    <option value="rerank" ${this._pg.mode === 'rerank' ? 'selected' : ''}>${esc(t('search.externalReranker'))}</option>
                   </select>
                 </div>
                 <div class="field">
                   <label>${esc(t('ai.modelOverride'))}</label>
-                  <input type="text" id="ai-pg-model" value="${esc(this._pg.model)}" placeholder="gpt-4o-mini">
+                  <input type="text" id="ai-pg-model" value="${esc(this._pg.model)}" placeholder="${esc(this._pg.mode === 'chat' ? 'gpt-4o-mini' : '')}">
                 </div>
+                ${this._pg.mode === 'chat' ? `
                 <div class="field" style="justify-content:flex-end;">
                   <label class="checkbox-row">
-                    <input type="checkbox" id="ai-pg-stream" ${this._pg.stream ? 'checked' : ''} ${this._pg.mode === 'embeddings' ? 'disabled' : ''}>
+                    <input type="checkbox" id="ai-pg-stream" ${this._pg.stream ? 'checked' : ''}>
                     <span>${esc(t('ai.streamSse'))}</span>
                   </label>
-                </div>
+                </div>` : ''}
+              </div>
+              ${this._pg.mode === 'rerank' ? `
+              <div class="field">
+                <label for="ai-pg-query">${esc(t('ai.rerankQuery'))}</label>
+                <input type="search" id="ai-pg-query" value="${esc(this._pg.query)}" required>
               </div>
               <div class="field">
-                <label>${esc(t('ai.prompt'))}</label>
-                <textarea id="ai-pg-prompt" rows="4" required>${esc(this._pg.prompt)}</textarea>
+                <label for="ai-pg-documents">${esc(t('ai.rerankDocuments'))}</label>
+                <textarea class="mono" id="ai-pg-documents" rows="5" required>${esc(this._pg.documents)}</textarea>
               </div>
+              <div class="field">
+                <label for="ai-pg-top-n">${esc(t('ai.rerankTopN'))}</label>
+                <input type="number" id="ai-pg-top-n" min="1" value="${esc(this._pg.topN)}" placeholder="${esc(t('ai.rerankAll'))}">
+              </div>` : `
+              <div class="field">
+                <label for="ai-pg-prompt">${esc(t('ai.prompt'))}</label>
+                <textarea id="ai-pg-prompt" rows="4" required>${esc(this._pg.prompt)}</textarea>
+              </div>`}
               <div class="row">
                 <button type="submit" class="btn btn-primary" ${!canInvoke || this._pg.running ? 'disabled' : ''}>${esc(this._pg.running ? t('common.loading') : t('ai.sendRequest'))}</button>
                 ${this._pg.meta ? `<span class="badge badge-info mono">${esc(this._pg.meta)}</span>` : ''}
@@ -965,19 +1028,12 @@ class FpAiGateway extends HTMLElement {
     if (pgForm) {
       const modeSel = sr.getElementById('ai-pg-mode');
       modeSel.addEventListener('change', () => {
-        this._pg.mode = modeSel.value;
-        this._pg.provider = sr.getElementById('ai-pg-provider').value;
-        this._pg.model = sr.getElementById('ai-pg-model').value;
-        this._pg.prompt = sr.getElementById('ai-pg-prompt').value;
+        this._readPlaygroundForm();
         this.render();
       });
       pgForm.addEventListener('submit', (ev) => {
         ev.preventDefault();
-        this._pg.provider = sr.getElementById('ai-pg-provider').value;
-        this._pg.mode = sr.getElementById('ai-pg-mode').value;
-        this._pg.model = sr.getElementById('ai-pg-model').value;
-        this._pg.stream = sr.getElementById('ai-pg-stream').checked;
-        this._pg.prompt = sr.getElementById('ai-pg-prompt').value;
+        this._readPlaygroundForm();
         this.runPlayground();
       });
     }

@@ -749,6 +749,30 @@ pub(super) async fn update_backup_schedule(
     Ok(Json(saved))
 }
 
+/// Effective startup options for the administration panel. Credentials and
+/// collector URLs/headers are intentionally excluded.
+pub(super) async fn runtime_features(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+) -> Result<impl IntoResponse, ApiError> {
+    if !caller.scope.allows_host_read() {
+        return Err(ApiError(FerroError::Forbidden(
+            "host read scope required".into(),
+        )));
+    }
+    let cfg = svc.config();
+    Ok(Json(serde_json::json!({
+        "otlp_enabled": cfg.otlp.endpoint.is_some(),
+        "redis_bind": cfg.redis_bind,
+        "redis_default_ns": cfg.redis_default_ns,
+        "s3_bind": cfg.s3_bind,
+        "blob_backend": cfg.blob_backend,
+        "search_vector_quantization": cfg.search_vector_quantization,
+        "pitr_enabled": cfg.pitr.enabled,
+        "offsite_enabled": svc.offsite_backup_manager().is_some(),
+    })))
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct OffsiteBackupStatusResp {
     enabled: bool,

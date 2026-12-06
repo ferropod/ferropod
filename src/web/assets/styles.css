@@ -1766,3 +1766,31 @@ details.minimal-details[open] > summary {
 details.minimal-details .minimal-details-body {
   padding: 12px 14px;
 }
+
+.search-retrieval-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* Resource operation results share the panel's table and code styles. */
+.operations-result {
+  max-height: 22rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.operations-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: var(--sp-3, 12px);
+  margin: 0;
+}
+
+.operations-metrics dd {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
