@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, Notify, RwLock};
 use turso::{transaction::TransactionBehavior, Database, Value as TursoValue};
 
 use crate::core::model::{
-    EnqueueOpts, FerroError, Job, JobStatus, QueueConfig, QueueStats, Result,
+    EnqueueOpts, FerroError, Job, JobStatus, QueueConfig, QueueConsumerGroup, QueueStats, Result,
 };
 use crate::core::traits::QueueStore;
 use crate::storage::core_store::{opt_i64, opt_text, opt_text_param};
@@ -38,9 +38,23 @@ CREATE TABLE IF NOT EXISTS queues (
     max_pending_jobs INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS queue_consumer_groups (
+    queue TEXT NOT NULL,
+    name TEXT NOT NULL,
+    consumer_project_id TEXT,
+    max_concurrency INTEGER,
+    batch_size INTEGER,
+    lease_secs INTEGER,
+    max_attempts INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (queue, name)
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     queue TEXT NOT NULL,
+    consumer_group TEXT NOT NULL DEFAULT '',
+    ordering_key TEXT,
     payload BLOB NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     priority INTEGER NOT NULL DEFAULT 0,
@@ -59,8 +73,6 @@ CREATE INDEX IF NOT EXISTS idx_jobs_poll_prio
     ON jobs (queue, status, priority DESC, run_at, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease
     ON jobs (status, lease_until);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedup
-    ON jobs (queue, dedup_key) WHERE dedup_key IS NOT NULL AND status != 'dead';
 "#;
 
 const SELECT_QUEUE: &str =
@@ -98,6 +110,8 @@ const MEM_JOB_ID_START: i64 = 1_000_000_000_000;
 fn estimate_mem_job_bytes(job: &Job) -> usize {
     128usize
         .saturating_add(job.queue.len())
+        .saturating_add(job.consumer_group.len())
+        .saturating_add(job.ordering_key.as_ref().map_or(0, String::len))
         .saturating_add(job.payload.len())
         .saturating_add(job.dedup_key.as_ref().map_or(0, String::len))
         .saturating_add(job.last_error.as_ref().map_or(0, String::len))
@@ -107,6 +121,8 @@ fn estimate_mem_job_bytes(job: &Job) -> usize {
 struct MemQueueState {
     /// queue_name -> (ephemeral, max_pending_jobs, default_max_attempts, dlq_retention_secs)
     configs: HashMap<String, (bool, Option<i64>, i32, Option<i64>)>,
+    /// queue_name -> registered consumer groups (sorted by name)
+    groups: HashMap<String, Vec<QueueConsumerGroup>>,
     /// Persistent queue_name -> pending + running count (updated on mutations & open)
     pending_running_count: HashMap<String, i64>,
     next_id: i64,
@@ -140,9 +156,9 @@ struct IngestItem {
     queue: String,
     payload: Vec<u8>,
     opts: EnqueueOpts,
-    default_max_attempts: i32,
+    targets: Vec<(String, i32)>,
     created_ms: i64,
-    reserved: bool,
+    reserved_count: i64,
     reply: oneshot::Sender<Result<i64>>,
 }
 
@@ -180,9 +196,43 @@ impl TursoQueueStore {
         ] {
             ensure_column(&conn, "queues", col, def).await?;
         }
+        ensure_column(&conn, "jobs", "consumer_group", "TEXT NOT NULL DEFAULT ''").await?;
+        ensure_column(&conn, "jobs", "ordering_key", "TEXT").await?;
+
+        let mut idx_rows = conn
+            .query(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_jobs_dedup' LIMIT 1",
+                (),
+            )
+            .await
+            .map_err(map_turso_err)?;
+        let needs_dedup_rebuild = match idx_rows.next().await.map_err(map_turso_err)? {
+            Some(row) => {
+                let sql = opt_text(&row, 0)?.unwrap_or_default();
+                !sql.contains("consumer_group")
+            }
+            None => true,
+        };
+        drop(idx_rows);
+        if needs_dedup_rebuild {
+            conn.execute("DROP INDEX IF EXISTS idx_jobs_dedup", ())
+                .await
+                .map_err(map_turso_err)?;
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedup
+                 ON jobs (queue, consumer_group, dedup_key) WHERE dedup_key IS NOT NULL AND status != 'dead';
+             CREATE INDEX IF NOT EXISTS idx_jobs_group_poll
+                 ON jobs (queue, consumer_group, status, priority DESC, run_at, id);
+             CREATE INDEX IF NOT EXISTS idx_jobs_ordering
+                 ON jobs (queue, consumer_group, status, ordering_key, id);",
+        )
+        .await
+        .map_err(map_turso_err)?;
 
         let mut mem_state = MemQueueState {
             configs: HashMap::new(),
+            groups: HashMap::new(),
             pending_running_count: HashMap::new(),
             next_id: MEM_JOB_ID_START,
             jobs: BTreeMap::new(),
@@ -200,6 +250,24 @@ impl TursoQueueStore {
                             cfg.dlq_retention_secs.filter(|v| *v > 0),
                         ),
                     );
+                }
+            }
+        }
+        if let Ok(mut rows) = conn
+            .query(
+                "SELECT queue, name, consumer_project_id, max_concurrency, batch_size, lease_secs, max_attempts, created_at
+                 FROM queue_consumer_groups ORDER BY queue ASC, name ASC",
+                (),
+            )
+            .await
+        {
+            while let Ok(Some(row)) = rows.next().await {
+                if let Ok(grp) = row_to_consumer_group(&row) {
+                    mem_state
+                        .groups
+                        .entry(grp.queue.clone())
+                        .or_default()
+                        .push(grp);
                 }
             }
         }
@@ -608,18 +676,18 @@ async fn run_batch_ingestor(
         match results {
             Ok(ids) => {
                 for (item, id_res) in batch.drain(..).zip(ids) {
-                    match &id_res {
-                        Ok((_, inserted_new)) => {
-                            any_ok = true;
-                            if item.reserved && !*inserted_new {
-                                release_queues.push(item.queue.clone());
+                    let inserted_new = match &id_res {
+                        Ok((_, cnt)) => {
+                            if *cnt > 0 {
+                                any_ok = true;
                             }
+                            *cnt
                         }
-                        Err(_) => {
-                            if item.reserved {
-                                release_queues.push(item.queue.clone());
-                            }
-                        }
+                        Err(_) => 0,
+                    };
+                    let release = item.reserved_count.saturating_sub(inserted_new);
+                    for _ in 0..release {
+                        release_queues.push(item.queue.clone());
                     }
                     let _ = item.reply.send(id_res.map(|(id, _)| id));
                 }
@@ -627,7 +695,7 @@ async fn run_batch_ingestor(
             Err(err) => {
                 let msg = err.to_string();
                 for item in batch.drain(..) {
-                    if item.reserved {
+                    for _ in 0..item.reserved_count {
                         release_queues.push(item.queue.clone());
                     }
                     let _ = item
@@ -655,7 +723,7 @@ async fn run_batch_ingestor(
 async fn insert_batch_with_retry(
     db: &Database,
     batch: &[IngestItem],
-) -> Result<Vec<Result<(i64, bool)>>> {
+) -> Result<Vec<Result<(i64, i64)>>> {
     with_retry(|| {
         let db = db.clone();
         async move {
@@ -669,49 +737,74 @@ async fn insert_batch_with_retry(
                 let delay_secs = item.opts.delay_secs.unwrap_or(0).min(MAX_JOB_DELAY_SECS) as i64;
                 let run_at = item.created_ms.saturating_add(delay_secs * 1_000);
                 let priority = item.opts.priority.unwrap_or(0) as i64;
-                let max_attempts = item
-                    .opts
-                    .max_attempts
-                    .unwrap_or(item.default_max_attempts)
-                    .max(1) as i64;
                 let dedup = item.opts.dedup_key.clone();
+                let ordering = item.opts.ordering_key.clone();
 
-                let res = tx
-                    .execute(
-                        "INSERT INTO jobs (queue, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, created_at)
-                         VALUES (?1, ?2, 'pending', ?3, ?4, 0, 0, ?5, ?6, ?7)",
-                        vec![
-                            TursoValue::Text(item.queue.clone()),
-                            TursoValue::Blob(item.payload.clone()),
-                            TursoValue::Integer(priority),
-                            TursoValue::Integer(run_at),
-                            TursoValue::Integer(max_attempts),
-                            dedup.clone().map(TursoValue::Text).unwrap_or(TursoValue::Null),
-                            TursoValue::Integer(item.created_ms),
-                        ],
-                    )
-                    .await;
+                let mut first_id: Option<i64> = None;
+                let mut inserted_new_count: i64 = 0;
+                let mut first_err: Option<FerroError> = None;
 
-                match res {
-                    Ok(_) => {
-                        out.push(Ok((tx.last_insert_rowid(), true)));
-                    }
-                    Err(turso::Error::Constraint(_)) if dedup.is_some() => {
-                        let dk = dedup.unwrap();
-                        let mut existing = tx
-                            .query(
-                                "SELECT id FROM jobs WHERE queue = ?1 AND dedup_key = ?2 AND status != 'dead' LIMIT 1",
-                                (item.queue.as_str(), dk.as_str()),
-                            )
-                            .await?;
-                        if let Some(row) = existing.next().await? {
-                            let existing_id: i64 = row.get(0)?;
-                            out.push(Ok((existing_id, false)));
-                        } else {
-                            out.push(Err(FerroError::Conflict("duplicate dedup_key".into())));
+                for (group_name, default_max_attempts) in &item.targets {
+                    let max_attempts = item
+                        .opts
+                        .max_attempts
+                        .unwrap_or(*default_max_attempts)
+                        .max(1) as i64;
+
+                    let res = tx
+                        .execute(
+                            "INSERT INTO jobs (queue, consumer_group, ordering_key, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, created_at)
+                             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, 0, 0, ?7, ?8, ?9)",
+                            vec![
+                                TursoValue::Text(item.queue.clone()),
+                                TursoValue::Text(group_name.clone()),
+                                ordering.clone().map(TursoValue::Text).unwrap_or(TursoValue::Null),
+                                TursoValue::Blob(item.payload.clone()),
+                                TursoValue::Integer(priority),
+                                TursoValue::Integer(run_at),
+                                TursoValue::Integer(max_attempts),
+                                dedup.clone().map(TursoValue::Text).unwrap_or(TursoValue::Null),
+                                TursoValue::Integer(item.created_ms),
+                            ],
+                        )
+                        .await;
+
+                    match res {
+                        Ok(_) => {
+                            let row_id = tx.last_insert_rowid();
+                            if first_id.is_none() {
+                                first_id = Some(row_id);
+                            }
+                            inserted_new_count += 1;
                         }
+                        Err(turso::Error::Constraint(_)) if dedup.is_some() => {
+                            let dk = dedup.as_deref().unwrap_or("");
+                            let mut existing = tx
+                                .query(
+                                    "SELECT id FROM jobs WHERE queue = ?1 AND consumer_group = ?2 AND dedup_key = ?3 AND status != 'dead' LIMIT 1",
+                                    (item.queue.as_str(), group_name.as_str(), dk),
+                                )
+                                .await?;
+                            if let Some(row) = existing.next().await? {
+                                let existing_id: i64 = row.get(0)?;
+                                if first_id.is_none() {
+                                    first_id = Some(existing_id);
+                                }
+                            } else if first_err.is_none() {
+                                first_err =
+                                    Some(FerroError::Conflict("duplicate dedup_key".into()));
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                }
+
+                match (first_id, first_err) {
+                    (Some(id), _) => out.push(Ok((id, inserted_new_count))),
+                    (None, Some(e)) => out.push(Err(e)),
+                    (None, None) => out.push(Err(FerroError::Internal(anyhow::anyhow!(
+                        "enqueue produced no job id"
+                    )))),
                 }
             }
 
@@ -886,13 +979,36 @@ impl QueueStore for TursoQueueStore {
             }
         }
         opts.dedup_key = opts.dedup_key.filter(|s| !s.trim().is_empty());
+        if let Some(ref ok) = opts.ordering_key {
+            if ok.len() > 256 {
+                return Err(FerroError::InvalidArgument(
+                    "ordering_key must not exceed 256 bytes".into(),
+                ));
+            }
+        }
+        opts.ordering_key = opts.ordering_key.filter(|s| !s.trim().is_empty());
 
-        let cfg_entry = self
-            .mem
-            .lock()
-            .ok()
-            .and_then(|g| g.configs.get(queue).copied());
-        if let Some((true, max_pend, def_max_att, _)) = cfg_entry {
+        let (cfg_entry, targets) = {
+            let guard = self
+                .mem
+                .lock()
+                .map_err(|_| FerroError::Internal(anyhow::anyhow!("queue state lock poisoned")))?;
+            let cfg_entry = guard.configs.get(queue).copied();
+            let def_att = cfg_entry.map(|(_, _, d, _)| d).unwrap_or(5);
+            let targets: Vec<(String, i32)> = match guard.groups.get(queue) {
+                Some(gs) if !gs.is_empty() => gs
+                    .iter()
+                    .map(|g| {
+                        let att = g.max_attempts.map(|m| m.max(1) as i32).unwrap_or(def_att);
+                        (g.name.clone(), att)
+                    })
+                    .collect(),
+                _ => vec![(String::new(), def_att)],
+            };
+            (cfg_entry, targets)
+        };
+
+        if let Some((true, max_pend, _, _)) = cfg_entry {
             let cap = max_pend
                 .filter(|v| *v > 0)
                 .unwrap_or(DEFAULT_EPHEMERAL_MAX_PENDING_JOBS) as usize;
@@ -900,60 +1016,85 @@ impl QueueStore for TursoQueueStore {
             let delay_secs = opts.delay_secs.unwrap_or(0).min(MAX_JOB_DELAY_SECS) as i64;
             let run_at = now_ms.saturating_add(delay_secs * 1_000);
             let priority = opts.priority.unwrap_or(0);
-            let max_attempts = opts.max_attempts.unwrap_or(def_max_att).max(1);
-            let id = {
+            let (first_id, any_inserted) = {
                 let mut guard = self.mem.lock().map_err(|_| {
                     FerroError::Internal(anyhow::anyhow!("ephemeral queue lock poisoned"))
                 })?;
-                if let Some(ref dk) = opts.dedup_key {
-                    if let Some(existing) = guard.jobs.values().find(|j| {
-                        j.queue == queue
-                            && j.status != JobStatus::Dead
-                            && j.dedup_key.as_deref() == Some(dk.as_str())
-                    }) {
-                        return Ok(existing.id);
+                let mut first_id: Option<i64> = None;
+                let mut new_jobs: Vec<Job> = Vec::with_capacity(targets.len());
+                let mut added_bytes = 0usize;
+                let existing_in_queue = guard.jobs.values().filter(|j| j.queue == queue).count();
+
+                for (group_name, def_att) in &targets {
+                    if let Some(ref dk) = opts.dedup_key {
+                        if let Some(existing) = guard.jobs.values().find(|j| {
+                            j.queue == queue
+                                && j.consumer_group == *group_name
+                                && j.status != JobStatus::Dead
+                                && j.dedup_key.as_deref() == Some(dk.as_str())
+                        }) {
+                            if first_id.is_none() {
+                                first_id = Some(existing.id);
+                            }
+                            continue;
+                        }
                     }
+                    if existing_in_queue.saturating_add(new_jobs.len()) >= cap {
+                        return Err(FerroError::RateLimited(format!(
+                            "ephemeral queue '{queue}' reached max_pending_jobs limit ({cap})"
+                        )));
+                    }
+                    let id = guard.next_id + new_jobs.len() as i64;
+                    let max_attempts = opts.max_attempts.unwrap_or(*def_att).max(1);
+                    let job = Job {
+                        id,
+                        queue: queue.to_string(),
+                        consumer_group: group_name.clone(),
+                        ordering_key: opts.ordering_key.clone(),
+                        payload: payload.to_vec(),
+                        status: JobStatus::Pending,
+                        priority,
+                        run_at,
+                        lease_until: 0,
+                        attempts: 0,
+                        max_attempts,
+                        dedup_key: opts.dedup_key.clone(),
+                        last_error: None,
+                        created_at: now_ms,
+                    };
+                    added_bytes = added_bytes.saturating_add(estimate_mem_job_bytes(&job));
+                    if guard.total_bytes.saturating_add(added_bytes) > MAX_EPHEMERAL_QUEUE_BYTES {
+                        return Err(FerroError::RateLimited(
+                            "ephemeral queue memory budget (32 MiB) exceeded".into(),
+                        ));
+                    }
+                    if first_id.is_none() {
+                        first_id = Some(id);
+                    }
+                    new_jobs.push(job);
                 }
-                // Count all retained jobs for this ephemeral queue (including Dead/DLQ jobs)
-                // and cap aggregate RAM usage across all ephemeral queues at 32 MiB.
-                let total_in_queue = guard.jobs.values().filter(|j| j.queue == queue).count();
-                if total_in_queue >= cap {
-                    return Err(FerroError::RateLimited(format!(
-                        "ephemeral queue '{queue}' reached max_pending_jobs limit ({cap})"
-                    )));
+
+                let inserted = !new_jobs.is_empty();
+                guard.next_id += new_jobs.len() as i64;
+                guard.total_bytes = guard.total_bytes.saturating_add(added_bytes);
+                for job in new_jobs {
+                    guard.jobs.insert(job.id, job);
                 }
-                let id = guard.next_id;
-                let job = Job {
-                    id,
-                    queue: queue.to_string(),
-                    payload: payload.to_vec(),
-                    status: JobStatus::Pending,
-                    priority,
-                    run_at,
-                    lease_until: 0,
-                    attempts: 0,
-                    max_attempts,
-                    dedup_key: opts.dedup_key,
-                    last_error: None,
-                    created_at: now_ms,
-                };
-                let job_bytes = estimate_mem_job_bytes(&job);
-                if guard.total_bytes.saturating_add(job_bytes) > MAX_EPHEMERAL_QUEUE_BYTES {
-                    return Err(FerroError::RateLimited(
-                        "ephemeral queue memory budget (32 MiB) exceeded".into(),
-                    ));
-                }
-                guard.next_id += 1;
-                guard.total_bytes = guard.total_bytes.saturating_add(job_bytes);
-                guard.jobs.insert(id, job);
-                id
+                (
+                    first_id.ok_or_else(|| {
+                        FerroError::Internal(anyhow::anyhow!("enqueue produced no job id"))
+                    })?,
+                    inserted,
+                )
             };
-            self.notify.notify_waiters();
-            return Ok(id);
+            if any_inserted {
+                self.notify.notify_waiters();
+            }
+            return Ok(first_id);
         }
 
-        let def_max_attempts = cfg_entry.map(|(_, _, d, _)| d).unwrap_or(5);
-        let mut reserved = false;
+        let target_count = targets.len() as i64;
+        let mut reserved_count = 0i64;
         if let Some((false, max_pend, _, _)) = cfg_entry {
             let cap = max_pend
                 .filter(|v| *v > 0)
@@ -963,13 +1104,13 @@ impl QueueStore for TursoQueueStore {
                 .lock()
                 .map_err(|_| FerroError::Internal(anyhow::anyhow!("queue state lock poisoned")))?;
             let curr = guard.pending_running_count.get(queue).copied().unwrap_or(0);
-            if curr >= cap {
+            if curr.saturating_add(target_count) > cap {
                 return Err(FerroError::RateLimited(format!(
                     "queue '{queue}' reached max_pending_jobs limit ({cap})"
                 )));
             }
-            guard.adjust_persistent_count(queue, 1);
-            reserved = true;
+            guard.adjust_persistent_count(queue, target_count);
+            reserved_count = target_count;
         }
 
         let (tx, rx) = oneshot::channel();
@@ -977,15 +1118,15 @@ impl QueueStore for TursoQueueStore {
             queue: queue.to_string(),
             payload: payload.to_vec(),
             opts,
-            default_max_attempts: def_max_attempts,
+            targets,
             created_ms: Utc::now().timestamp_millis(),
-            reserved,
+            reserved_count,
             reply: tx,
         };
         if let Err(e) = self.ingest_tx.try_send(IngestCmd::Enqueue(item)) {
-            if reserved {
+            if reserved_count > 0 {
                 if let Ok(mut guard) = self.mem.lock() {
-                    guard.adjust_persistent_count(queue, -1);
+                    guard.adjust_persistent_count(queue, -reserved_count);
                 }
             }
             return Err(match e {
@@ -1001,7 +1142,157 @@ impl QueueStore for TursoQueueStore {
             .map_err(|_| FerroError::Internal(anyhow::anyhow!("queue ingest reply dropped")))?
     }
 
+    async fn create_consumer_group(&self, group: QueueConsumerGroup) -> Result<()> {
+        let name = group.name.trim().to_string();
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        {
+            return Err(FerroError::InvalidArgument(
+                "consumer group name must be 1-128 chars of [a-zA-Z0-9_.-:]".into(),
+            ));
+        }
+        if self.get_queue(&group.queue).await?.is_none() {
+            return Err(FerroError::NotFound(format!("queue '{}'", group.queue)));
+        }
+        let saved = QueueConsumerGroup { name, ..group };
+        {
+            let _snap = self.snapshot_lock.read().await;
+            with_retry(|| {
+                let db = self.db.clone();
+                let g = saved.clone();
+                async move {
+                    let conn = db.connect()?;
+                    conn.execute(
+                        "INSERT INTO queue_consumer_groups (queue, name, consumer_project_id, max_concurrency, batch_size, lease_secs, max_attempts, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        vec![
+                            TursoValue::Text(g.queue),
+                            TursoValue::Text(g.name),
+                            opt_text_param(g.consumer_project_id),
+                            g.max_concurrency.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
+                            g.batch_size.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
+                            g.lease_secs.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
+                            g.max_attempts.map(TursoValue::Integer).unwrap_or(TursoValue::Null),
+                            TursoValue::Integer(g.created_at),
+                        ],
+                    )
+                    .await
+                }
+            })
+            .await?;
+        }
+        if let Ok(mut guard) = self.mem.lock() {
+            let list = guard.groups.entry(saved.queue.clone()).or_default();
+            list.retain(|existing| existing.name != saved.name);
+            list.push(saved);
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        Ok(())
+    }
+
+    async fn list_consumer_groups(&self, queue: &str) -> Result<Vec<QueueConsumerGroup>> {
+        let conn = connect_db(&self.db)?;
+        let mut rows = conn
+            .query(
+                "SELECT queue, name, consumer_project_id, max_concurrency, batch_size, lease_secs, max_attempts, created_at
+                 FROM queue_consumer_groups WHERE queue = ?1 ORDER BY name ASC",
+                [queue],
+            )
+            .await
+            .map_err(map_turso_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(map_turso_err)? {
+            out.push(row_to_consumer_group(&row).map_err(map_turso_err)?);
+        }
+        Ok(out)
+    }
+
+    async fn delete_consumer_group(&self, queue: &str, group_name: &str) -> Result<()> {
+        let _snap = self.snapshot_lock.read().await;
+        let q = queue.to_string();
+        let g = group_name.to_string();
+        let (deleted_groups, deleted_active_jobs) = with_retry(|| {
+            let db = self.db.clone();
+            let q = q.clone();
+            let g = g.clone();
+            async move {
+                let mut conn = db.connect()?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Concurrent)
+                    .await?;
+                let affected = tx
+                    .execute(
+                        "DELETE FROM queue_consumer_groups WHERE queue = ?1 AND name = ?2",
+                        (q.as_str(), g.as_str()),
+                    )
+                    .await?;
+                let mut active_removed = 0i64;
+                if affected > 0 {
+                    let mut cnt_rows = tx
+                        .query(
+                            "SELECT COUNT(*) FROM jobs WHERE queue = ?1 AND consumer_group = ?2 AND status IN ('pending', 'running')",
+                            (q.as_str(), g.as_str()),
+                        )
+                        .await?;
+                    if let Some(row) = cnt_rows.next().await? {
+                        active_removed = row.get(0)?;
+                    }
+                    drop(cnt_rows);
+                    tx.execute(
+                        "DELETE FROM jobs WHERE queue = ?1 AND consumer_group = ?2",
+                        (q.as_str(), g.as_str()),
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
+                Ok((affected, active_removed))
+            }
+        })
+        .await?;
+        if deleted_groups == 0 {
+            return Err(FerroError::NotFound(format!(
+                "consumer group '{group_name}' on queue '{queue}'"
+            )));
+        }
+        if let Ok(mut guard) = self.mem.lock() {
+            if let Some(list) = guard.groups.get_mut(queue) {
+                list.retain(|grp| grp.name != group_name);
+                if list.is_empty() {
+                    guard.groups.remove(queue);
+                }
+            }
+            let before = guard.jobs.len();
+            guard
+                .jobs
+                .retain(|_, j| !(j.queue == queue && j.consumer_group == group_name));
+            if guard.jobs.len() != before {
+                guard.recompute_total_bytes();
+            }
+            if deleted_active_jobs > 0 {
+                guard.adjust_persistent_count(queue, -deleted_active_jobs);
+            }
+        }
+        Ok(())
+    }
+
     async fn claim_batch(&self, queue: &str, limit: usize, lease_secs: i64) -> Result<Vec<Job>> {
+        self.claim_batch_for_group(queue, "", limit, lease_secs)
+            .await
+    }
+
+    async fn claim_batch_for_group(
+        &self,
+        queue: &str,
+        consumer_group: &str,
+        limit: usize,
+        lease_secs: i64,
+    ) -> Result<Vec<Job>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let now_ms = Utc::now().timestamp_millis();
         let lease_until = now_ms + lease_secs * 1_000;
         let mut mem_claimed = Vec::new();
@@ -1015,11 +1306,44 @@ impl QueueStore for TursoQueueStore {
                 .map(|(eph, _, _, _)| *eph)
                 .unwrap_or(false);
             if !guard.jobs.is_empty() {
+                let mut blocked_keys: HashSet<String> = HashSet::new();
+                let mut head_id_by_key: HashMap<String, i64> = HashMap::new();
+                for job in guard.jobs.values() {
+                    if job.queue != queue || job.consumer_group != consumer_group {
+                        continue;
+                    }
+                    if let Some(ref ok) = job.ordering_key {
+                        match job.status {
+                            JobStatus::Running => {
+                                blocked_keys.insert(ok.clone());
+                            }
+                            JobStatus::Pending => {
+                                head_id_by_key.entry(ok.clone()).or_insert(job.id);
+                            }
+                            JobStatus::Dead => {}
+                        }
+                    }
+                }
                 let mut candidate_ids: Vec<(i32, i64, i64)> = guard
                     .jobs
                     .values()
                     .filter(|j| {
-                        j.queue == queue && j.status == JobStatus::Pending && j.run_at <= now_ms
+                        if j.queue != queue
+                            || j.consumer_group != consumer_group
+                            || j.status != JobStatus::Pending
+                            || j.run_at > now_ms
+                        {
+                            return false;
+                        }
+                        if let Some(ref ok) = j.ordering_key {
+                            if blocked_keys.contains(ok) {
+                                return false;
+                            }
+                            if head_id_by_key.get(ok) != Some(&j.id) {
+                                return false;
+                            }
+                        }
+                        true
                     })
                     .map(|j| (j.priority, j.run_at, j.id))
                     .collect();
@@ -1041,38 +1365,100 @@ impl QueueStore for TursoQueueStore {
 
         let rem = limit - mem_claimed.len();
         let q = queue.to_string();
+        let cg = consumer_group.to_string();
         let _snap = self.snapshot_lock.read().await;
         let mut db_claimed = with_retry(|| {
             let db = self.db.clone();
             let q = q.clone();
+            let cg = cg.clone();
             async move {
                 let mut conn = db.connect()?;
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Concurrent)
                     .await?;
-                let mut rows = tx
+
+                let mut running_rows = tx
                     .query(
-                        "SELECT id, queue, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, last_error, created_at
-                         FROM jobs
-                         WHERE queue = ?1 AND status = 'pending' AND run_at <= ?2
-                         ORDER BY priority DESC, run_at ASC, id ASC
-                         LIMIT ?3",
-                        (q.as_str(), now_ms, rem as i64),
+                        "SELECT DISTINCT ordering_key FROM jobs
+                         WHERE queue = ?1 AND consumer_group = ?2 AND status = 'running' AND ordering_key IS NOT NULL",
+                        (q.as_str(), cg.as_str()),
                     )
                     .await?;
+                let mut blocked_keys: HashSet<String> = HashSet::new();
+                while let Some(row) = running_rows.next().await? {
+                    if let TursoValue::Text(k) = row.get_value(0)? {
+                        blocked_keys.insert(k);
+                    }
+                }
+                drop(running_rows);
 
+                let mut head_rows = tx
+                    .query(
+                        "SELECT ordering_key, MIN(id) FROM jobs
+                         WHERE queue = ?1 AND consumer_group = ?2 AND status = 'pending' AND ordering_key IS NOT NULL
+                         GROUP BY ordering_key",
+                        (q.as_str(), cg.as_str()),
+                    )
+                    .await?;
+                let mut eligible_head_ids: Vec<i64> = Vec::new();
+                while let Some(row) = head_rows.next().await? {
+                    if let TursoValue::Text(k) = row.get_value(0)? {
+                        if !blocked_keys.contains(&k) {
+                            eligible_head_ids.push(row.get(1)?);
+                        }
+                    }
+                }
+                drop(head_rows);
+
+                let mut unkeyed_rows = tx
+                    .query(
+                        "SELECT id, queue, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, last_error, created_at, consumer_group, ordering_key
+                         FROM jobs
+                         WHERE queue = ?1 AND consumer_group = ?2 AND status = 'pending' AND ordering_key IS NULL AND run_at <= ?3
+                         ORDER BY priority DESC, run_at ASC, id ASC
+                         LIMIT ?4",
+                        (q.as_str(), cg.as_str(), now_ms, rem as i64),
+                    )
+                    .await?;
                 let mut jobs = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    let mut job = row_to_job_turso(&row)?;
+                while let Some(row) = unkeyed_rows.next().await? {
+                    jobs.push(row_to_job_turso(&row)?);
+                }
+                drop(unkeyed_rows);
+
+                for chunk in eligible_head_ids.chunks(200) {
+                    let placeholders: Vec<String> =
+                        (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
+                    let sql = format!(
+                        "SELECT id, queue, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, last_error, created_at, consumer_group, ordering_key
+                         FROM jobs
+                         WHERE id IN ({}) AND status = 'pending' AND run_at <= ?1",
+                        placeholders.join(",")
+                    );
+                    let mut params = Vec::with_capacity(chunk.len() + 1);
+                    params.push(TursoValue::Integer(now_ms));
+                    for &hid in chunk {
+                        params.push(TursoValue::Integer(hid));
+                    }
+                    let mut keyed_rows = tx.query(&sql, params).await?;
+                    while let Some(row) = keyed_rows.next().await? {
+                        jobs.push(row_to_job_turso(&row)?);
+                    }
+                }
+
+                jobs.sort_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then(a.run_at.cmp(&b.run_at))
+                        .then(a.id.cmp(&b.id))
+                });
+                jobs.truncate(rem);
+
+                let mut claimed = Vec::with_capacity(jobs.len());
+                for mut job in jobs {
                     job.status = JobStatus::Running;
                     job.attempts += 1;
                     job.lease_until = lease_until;
-                    jobs.push(job);
-                }
-                drop(rows);
-
-                let mut claimed = Vec::with_capacity(jobs.len());
-                for job in jobs {
                     let affected = tx
                         .execute(
                             "UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_until = ?1
@@ -1249,7 +1635,7 @@ impl QueueStore for TursoQueueStore {
         let conn = connect_db(&self.db)?;
         let mut rows = conn
             .query(
-                "SELECT id, queue, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, last_error, created_at
+                "SELECT id, queue, payload, status, priority, run_at, lease_until, attempts, max_attempts, dedup_key, last_error, created_at, consumer_group, ordering_key
                  FROM jobs WHERE queue = ?1 AND status = ?2 ORDER BY id ASC LIMIT ?3",
                 (queue, status.as_str(), rem as i64),
             )
@@ -1265,11 +1651,15 @@ impl QueueStore for TursoQueueStore {
         let now_ms = Utc::now().timestamp_millis();
         let mut mem_replayed = 0u64;
         if let Ok(mut guard) = self.mem.lock() {
-            let mut active_dedups: HashSet<String> = guard
+            let mut active_dedups: HashSet<(String, String)> = guard
                 .jobs
                 .values()
                 .filter(|j| j.queue == queue && j.status != JobStatus::Dead)
-                .filter_map(|j| j.dedup_key.clone())
+                .filter_map(|j| {
+                    j.dedup_key
+                        .as_ref()
+                        .map(|dk| (j.consumer_group.clone(), dk.clone()))
+                })
                 .collect();
             for job in guard.jobs.values_mut() {
                 if job.queue == queue
@@ -1277,7 +1667,7 @@ impl QueueStore for TursoQueueStore {
                     && job_ids.map(|ids| ids.contains(&job.id)).unwrap_or(true)
                 {
                     if let Some(ref dk) = job.dedup_key {
-                        if !active_dedups.insert(dk.clone()) {
+                        if !active_dedups.insert((job.consumer_group.clone(), dk.clone())) {
                             continue;
                         }
                     }
@@ -1394,6 +1784,7 @@ impl QueueStore for TursoQueueStore {
     async fn delete_queue(&self, name: &str) -> Result<()> {
         if let Ok(mut guard) = self.mem.lock() {
             guard.configs.remove(name);
+            guard.groups.remove(name);
             guard.pending_running_count.remove(name);
             guard.jobs.retain(|_, j| j.queue != name);
             guard.recompute_total_bytes();
@@ -1407,6 +1798,11 @@ impl QueueStore for TursoQueueStore {
                 let conn = db.connect()?;
                 conn.execute("DELETE FROM jobs WHERE queue = ?1", [q.clone()])
                     .await?;
+                conn.execute(
+                    "DELETE FROM queue_consumer_groups WHERE queue = ?1",
+                    [q.clone()],
+                )
+                .await?;
                 conn.execute("DELETE FROM queues WHERE name = ?1", [q])
                     .await
             }
@@ -1571,6 +1967,29 @@ impl QueueStore for TursoQueueStore {
     }
 }
 
+fn row_to_consumer_group(row: &turso::Row) -> turso::Result<QueueConsumerGroup> {
+    let consumer_project_id = match row.get_value(2)? {
+        TursoValue::Text(s) => Some(s),
+        _ => None,
+    };
+    let opt_int = |idx: usize| -> turso::Result<Option<i64>> {
+        match row.get_value(idx)? {
+            TursoValue::Integer(v) => Ok(Some(v)),
+            _ => Ok(None),
+        }
+    };
+    Ok(QueueConsumerGroup {
+        queue: row.get(0)?,
+        name: row.get(1)?,
+        consumer_project_id,
+        max_concurrency: opt_int(3)?,
+        batch_size: opt_int(4)?,
+        lease_secs: opt_int(5)?,
+        max_attempts: opt_int(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
 fn row_to_job_turso(row: &turso::Row) -> turso::Result<Job> {
     let status_s: String = row.get(3)?;
     let status = match status_s.as_str() {
@@ -1588,9 +2007,20 @@ fn row_to_job_turso(row: &turso::Row) -> turso::Result<Job> {
         TursoValue::Text(s) => Some(s),
         _ => None,
     };
+    let consumer_group = match row.get_value(12)? {
+        TursoValue::Text(s) => s,
+        _ => String::new(),
+    };
+    let ordering_key = match row.get_value(13)? {
+        TursoValue::Null => None,
+        TursoValue::Text(s) => Some(s),
+        _ => None,
+    };
     Ok(Job {
         id: row.get(0)?,
         queue: row.get(1)?,
+        consumer_group,
+        ordering_key,
         payload: row.get(2)?,
         status,
         priority: row.get::<i64>(4)? as i32,

@@ -8,8 +8,11 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 use turso::{transaction::TransactionBehavior, Database, Value as TursoValue};
 
-use crate::core::model::{FerroError, QueryResult, Result, SqlValue};
-use crate::core::traits::{DbManager, RowVisitor};
+use crate::core::model::{
+    FerroError, OutboxEventInput, OutboxExecuteResult, OutboxRecord, OutboxRelayResult,
+    QueryResult, Result, SqlValue,
+};
+use crate::core::traits::{DbManager, QueueStore, RowVisitor};
 use crate::storage::core_store::{get_cached_user_db_opts, UserDbRuntimeOpts};
 use crate::storage::tx::{
     checkpoint_db, connect_db, copy_db_with_sidecars, map_turso_err, open_turso_db_with_opts,
@@ -51,6 +54,8 @@ pub struct TursoUserDbManager {
     max_query_result_bytes: usize,
     cache: Mutex<HashMap<String, CachedUserDb>>,
     seq: AtomicU64,
+    outbox_present: std::sync::Mutex<HashMap<String, bool>>,
+    outbox_relay_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl TursoUserDbManager {
@@ -73,6 +78,8 @@ impl TursoUserDbManager {
             max_query_result_bytes: max_query_result_bytes.max(1024 * 1024),
             cache: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
+            outbox_present: std::sync::Mutex::new(HashMap::new()),
+            outbox_relay_locks: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -347,7 +354,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_ddl_or_pragma_sql(sql: &str) -> bool {
+pub(crate) fn is_ddl_or_pragma_sql(sql: &str) -> bool {
     tokenize_sql_statements(sql).iter().any(|tokens| {
         tokens.first().is_some_and(|kw| {
             matches!(
@@ -389,7 +396,7 @@ pub fn validate_user_db_write_sql(sql: &str) -> Result<()> {
     Ok(())
 }
 
-fn contains_ddl_or_pragma(stmts: &[(String, Vec<SqlValue>)]) -> bool {
+pub(crate) fn contains_ddl_or_pragma(stmts: &[(String, Vec<SqlValue>)]) -> bool {
     stmts.iter().any(|(sql, _)| is_ddl_or_pragma_sql(sql))
 }
 
@@ -480,6 +487,12 @@ impl DbManager for TursoUserDbManager {
             PathBuf::from(format!("{}-log", path.display())),
             PathBuf::from(format!("{}-shm", path.display())),
         ];
+        if let Ok(mut guard) = self.outbox_present.lock() {
+            guard.remove(db_id);
+        }
+        if let Ok(mut guard) = self.outbox_relay_locks.lock() {
+            guard.remove(db_id);
+        }
         for p in sidecars {
             let _ = tokio::fs::remove_file(&p).await;
         }
@@ -586,6 +599,96 @@ impl DbManager for TursoUserDbManager {
             })
             .await
         }
+    }
+
+    async fn execute_with_outbox(
+        &self,
+        db_id: &str,
+        stmts: Vec<(String, Vec<SqlValue>)>,
+        events: Vec<OutboxEventInput>,
+    ) -> Result<OutboxExecuteResult> {
+        let (db, ddl_lock) = self.get_or_open(db_id).await?;
+        let opts = self.runtime_opts(db_id);
+        let is_wal = opts.journal_mode.eq_ignore_ascii_case("wal");
+        let res = crate::storage::outbox::execute_with_outbox(
+            &db,
+            &ddl_lock,
+            opts.foreign_keys,
+            is_wal,
+            stmts,
+            events,
+        )
+        .await?;
+        if let Ok(mut guard) = self.outbox_present.lock() {
+            guard.insert(db_id.to_string(), true);
+        }
+        Ok(res)
+    }
+
+    async fn list_outbox(
+        &self,
+        db_id: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>> {
+        if self
+            .outbox_present
+            .lock()
+            .ok()
+            .and_then(|g| g.get(db_id).copied())
+            == Some(false)
+        {
+            return Ok(Vec::new());
+        }
+        let (db, ddl_lock) = self.get_or_open(db_id).await?;
+        let items = crate::storage::outbox::list_outbox(&db, &ddl_lock, status, limit).await?;
+        if !items.is_empty() {
+            if let Ok(mut guard) = self.outbox_present.lock() {
+                guard.insert(db_id.to_string(), true);
+            }
+        }
+        Ok(items)
+    }
+
+    async fn relay_outbox_once(
+        &self,
+        db_id: &str,
+        queue: &dyn QueueStore,
+        batch_limit: usize,
+    ) -> Result<OutboxRelayResult> {
+        if self
+            .outbox_present
+            .lock()
+            .ok()
+            .and_then(|g| g.get(db_id).copied())
+            == Some(false)
+        {
+            return Ok(OutboxRelayResult::default());
+        }
+        let relay_lock = {
+            let mut guard = self
+                .outbox_relay_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(db_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _relay_guard = relay_lock.lock().await;
+        let (db, ddl_lock) = self.get_or_open(db_id).await?;
+        let exists = {
+            let _read = ddl_lock.read().await;
+            let conn = connect_db(&db)?;
+            crate::storage::outbox::has_outbox_table(&conn).await?
+        };
+        if let Ok(mut guard) = self.outbox_present.lock() {
+            guard.insert(db_id.to_string(), exists);
+        }
+        if !exists {
+            return Ok(OutboxRelayResult::default());
+        }
+        crate::storage::outbox::relay_outbox_once(&db, &ddl_lock, db_id, queue, batch_limit).await
     }
 
     async fn schema(&self, db_id: &str) -> Result<String> {

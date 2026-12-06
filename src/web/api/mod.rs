@@ -246,6 +246,16 @@ pub fn router() -> Router<PlatformService> {
         .route("/queues/{name}/dlq/replay", post(queues::queue_dlq_replay))
         .route("/queues/{name}/purge", post(queues::queue_purge))
         .route(
+            "/queues/{name}/groups",
+            get(queues::queue_groups_list)
+                .post(queues::queue_groups_create)
+                .delete(queues::queue_groups_delete),
+        )
+        .route(
+            "/queues/{name}/groups/{group}",
+            delete(queues::queue_groups_delete_by_name),
+        )
+        .route(
             "/buckets",
             get(blobs::bucket_list).post(blobs::bucket_create),
         )
@@ -264,6 +274,9 @@ pub fn router() -> Router<PlatformService> {
         .route("/dbs/{id}/schema", get(dbs::db_schema))
         .route("/dbs/{id}/query", post(dbs::db_query))
         .route("/dbs/{id}/execute", post(dbs::db_execute))
+        .route("/dbs/{id}/outbox", get(dbs::db_outbox_list))
+        .route("/dbs/{id}/outbox/execute", post(dbs::db_outbox_execute))
+        .route("/dbs/{id}/outbox/relay", post(dbs::db_outbox_relay))
         .route(
             "/dbs/{id}/fts",
             get(dbs::db_fts_list).post(dbs::db_fts_create),

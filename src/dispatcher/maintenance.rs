@@ -110,6 +110,32 @@ pub async fn run_maintenance_loop(svc: PlatformService, shutdown_rx: watch::Rece
         }
     };
 
+    let svc_outbox = svc.clone();
+    let mut rx_outbox = shutdown_rx.clone();
+    let outbox_fut = async move {
+        let mut fallback = tokio::time::interval(Duration::from_secs(5));
+        fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = svc_outbox.outbox_notify.notified() => {}
+                _ = fallback.tick() => {}
+                changed = rx_outbox.changed() => {
+                    if changed.is_err() || *rx_outbox.borrow() {
+                        break;
+                    }
+                }
+            }
+            if *rx_outbox.borrow() {
+                break;
+            }
+            if is_under_memory_pressure().await {
+                warn!("skipping outbox relay tick due to high RSS memory pressure (>85% budget)");
+            } else if let Err(e) = svc_outbox.relay_all_outboxes_once().await {
+                warn!(error = %e, "outbox relay tick failed");
+            }
+        }
+    };
+
     let mut rx_cron = shutdown_rx;
     let cron_fut = async move {
         let mut cron_interval = tokio::time::interval(Duration::from_secs(1));
@@ -132,6 +158,6 @@ pub async fn run_maintenance_loop(svc: PlatformService, shutdown_rx: watch::Rece
         }
     };
 
-    tokio::join!(maint_fut, queue_fut, cron_fut, pitr_fut);
+    tokio::join!(maint_fut, queue_fut, outbox_fut, cron_fut, pitr_fut);
     debug!("maintenance loop stopping for shutdown");
 }

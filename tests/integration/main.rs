@@ -18,4 +18,5 @@ mod phase_b_pitr;
 mod phase_b_redis_resp;
 mod phase_b_s3_api;
 mod phase_b_s3_backend_backup;
+mod phase_c_queue_semantics;
 mod platform_settings;

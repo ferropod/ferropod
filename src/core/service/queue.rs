@@ -4,8 +4,8 @@ use futures_util::future::join_all;
 use uuid::Uuid;
 
 use crate::core::model::{
-    Caller, EnqueueOpts, FerroError, Job, JobOutcome, JobStatus, LogEntry, QueueConfig, QueueStats,
-    RequestCtx, ResourceKind, Result, ScopeAction,
+    Caller, EnqueueOpts, FerroError, Job, JobOutcome, JobStatus, LogEntry, QueueConfig,
+    QueueConsumerGroup, QueueStats, RequestCtx, ResourceKind, Result, ScopeAction,
 };
 
 use super::PlatformService;
@@ -40,7 +40,11 @@ impl PlatformService {
         Ok(cfg)
     }
 
-    async fn require_queue_enqueue(&self, caller: &Caller, queue: &str) -> Result<QueueConfig> {
+    pub(crate) async fn require_queue_enqueue(
+        &self,
+        caller: &Caller,
+        queue: &str,
+    ) -> Result<QueueConfig> {
         let cfg = self
             .queue
             .get_queue(queue)
@@ -336,6 +340,71 @@ impl PlatformService {
         Ok(purged)
     }
 
+    pub async fn queue_create_consumer_group(
+        &self,
+        caller: &Caller,
+        queue: &str,
+        mut group: QueueConsumerGroup,
+    ) -> Result<QueueConsumerGroup> {
+        let cfg = self.require_queue_write(caller, queue).await?;
+        group.queue = queue.to_string();
+        group.name = group.name.trim().to_string();
+        group.consumer_project_id = self
+            .resolve_optional_project_id(group.consumer_project_id.as_deref())
+            .await?;
+        if let Some(ref c_pid) = group.consumer_project_id {
+            Self::require_resource_action(
+                caller,
+                ResourceKind::Queue,
+                ScopeAction::Write,
+                Some(c_pid),
+                None,
+                None,
+                &format!("consumer project '{c_pid}'"),
+            )?;
+        }
+        group.created_at = Utc::now().timestamp();
+        self.queue.create_consumer_group(group.clone()).await?;
+        self.audit(
+            cfg.project_id.as_deref(),
+            &caller.actor,
+            "queue.group_create",
+            serde_json::json!({ "queue": queue, "group": group.name }),
+        );
+        Ok(group)
+    }
+
+    pub async fn queue_list_consumer_groups(
+        &self,
+        caller: &Caller,
+        queue: &str,
+    ) -> Result<Vec<QueueConsumerGroup>> {
+        self.require_queue_read(caller, queue).await?;
+        self.queue.list_consumer_groups(queue).await
+    }
+
+    pub async fn queue_delete_consumer_group(
+        &self,
+        caller: &Caller,
+        queue: &str,
+        group_name: &str,
+    ) -> Result<()> {
+        let cfg = self.require_queue_write(caller, queue).await?;
+        self.queue.delete_consumer_group(queue, group_name).await?;
+        let limit_key = format!("{queue}:{group_name}");
+        self.limits.queue_concurrency.remove(&limit_key);
+        if let Ok(mut buckets) = self.limits.queue_rate_buckets.lock() {
+            buckets.remove(&limit_key);
+        }
+        self.audit(
+            cfg.project_id.as_deref(),
+            &caller.actor,
+            "queue.group_delete",
+            serde_json::json!({ "queue": queue, "group": group_name }),
+        );
+        Ok(())
+    }
+
     fn take_queue_rate_budget(
         &self,
         queue: &str,
@@ -449,6 +518,80 @@ impl PlatformService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_batches_for_target(
+        &self,
+        cfg: &QueueConfig,
+        consumer_group: &str,
+        consumer_pid: Option<&str>,
+        max_concurrency: i64,
+        batch_size: i64,
+        lease_secs: i64,
+        claimed_batches: &mut Vec<(
+            tokio::sync::OwnedSemaphorePermit,
+            QueueConfig,
+            crate::core::model::Project,
+            crate::core::model::Deployment,
+            Vec<Job>,
+        )>,
+    ) -> Result<()> {
+        let Some(consumer_pid) = consumer_pid else {
+            return Ok(());
+        };
+        let Some(proj) = self.projects.get_project(consumer_pid).await? else {
+            return Ok(());
+        };
+        let Some(dep_id) = proj.active_deployment_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(dep) = self.projects.get_deployment(dep_id).await? else {
+            return Ok(());
+        };
+        if dep.artifact_path.is_none() {
+            return Ok(());
+        }
+        let max_conc = max_concurrency.clamp(1, 32) as usize;
+        let limit_key = if consumer_group.is_empty() {
+            cfg.name.clone()
+        } else {
+            format!("{}:{consumer_group}", cfg.name)
+        };
+        let q_sem = self
+            .limits
+            .queue_concurrency
+            .get_or_init(&limit_key, max_conc);
+        let batch_cap = batch_size.clamp(1, 100) as usize;
+        let lease_secs = lease_secs.max(5);
+
+        for _ in 0..max_conc {
+            let Ok(q_permit) = q_sem.try_acquire_owned() else {
+                break;
+            };
+            let limit = self.take_queue_rate_budget(&limit_key, cfg.rate_limit_per_sec, batch_cap);
+            if limit == 0 {
+                drop(q_permit);
+                break;
+            }
+            let batch = if consumer_group.is_empty() {
+                self.queue.claim_batch(&cfg.name, limit, lease_secs).await?
+            } else {
+                self.queue
+                    .claim_batch_for_group(&cfg.name, consumer_group, limit, lease_secs)
+                    .await?
+            };
+            if batch.is_empty() {
+                drop(q_permit);
+                break;
+            }
+            let full_batch = batch.len() >= limit;
+            claimed_batches.push((q_permit, cfg.clone(), proj.clone(), dep.clone(), batch));
+            if !full_batch {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn collect_claimed_queue_batches(
         &self,
     ) -> Result<
@@ -464,48 +607,32 @@ impl PlatformService {
         let mut claimed_batches = Vec::new();
 
         for cfg in queues {
-            let Some(consumer_pid) = cfg.consumer_project_id.as_deref() else {
-                continue;
-            };
-            let Some(proj) = self.projects.get_project(consumer_pid).await? else {
-                continue;
-            };
-            let Some(dep_id) = proj.active_deployment_id.as_deref() else {
-                continue;
-            };
-            let Some(dep) = self.projects.get_deployment(dep_id).await? else {
-                continue;
-            };
-            if dep.artifact_path.is_none() {
-                continue;
-            }
-            let max_conc = cfg.max_concurrency.clamp(1, 32) as usize;
-            let q_sem = self
-                .limits
-                .queue_concurrency
-                .get_or_init(&cfg.name, max_conc);
-            let batch_cap = cfg.batch_size.clamp(1, 100) as usize;
-            let lease_secs = cfg.lease_secs.max(5);
-
-            for _ in 0..max_conc {
-                let Ok(q_permit) = q_sem.try_acquire_owned() else {
-                    break;
-                };
-                let limit =
-                    self.take_queue_rate_budget(&cfg.name, cfg.rate_limit_per_sec, batch_cap);
-                if limit == 0 {
-                    drop(q_permit);
-                    break;
-                }
-                let batch = self.queue.claim_batch(&cfg.name, limit, lease_secs).await?;
-                if batch.is_empty() {
-                    drop(q_permit);
-                    break;
-                }
-                let full_batch = batch.len() >= limit;
-                claimed_batches.push((q_permit, cfg.clone(), proj.clone(), dep.clone(), batch));
-                if !full_batch {
-                    break;
+            let groups = self.queue.list_consumer_groups(&cfg.name).await?;
+            if groups.is_empty() {
+                self.collect_batches_for_target(
+                    &cfg,
+                    "",
+                    cfg.consumer_project_id.as_deref(),
+                    cfg.max_concurrency,
+                    cfg.batch_size,
+                    cfg.lease_secs,
+                    &mut claimed_batches,
+                )
+                .await?;
+            } else {
+                for grp in groups {
+                    self.collect_batches_for_target(
+                        &cfg,
+                        &grp.name,
+                        grp.consumer_project_id
+                            .as_deref()
+                            .or(cfg.consumer_project_id.as_deref()),
+                        grp.max_concurrency.unwrap_or(cfg.max_concurrency),
+                        grp.batch_size.unwrap_or(cfg.batch_size),
+                        grp.lease_secs.unwrap_or(cfg.lease_secs),
+                        &mut claimed_batches,
+                    )
+                    .await?;
                 }
             }
         }

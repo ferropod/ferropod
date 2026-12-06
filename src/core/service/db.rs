@@ -5,8 +5,9 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::core::model::{
-    Caller, DbFtsHit, DbFtsIndexMeta, DbFtsQueryResult, FerroError, QueryResult, ResourceKind,
-    Result, ScopeAction, SqlValue, UserDbMeta, UserDbOpts,
+    Caller, DbFtsHit, DbFtsIndexMeta, DbFtsQueryResult, FerroError, OutboxEventInput,
+    OutboxExecuteResult, OutboxRecord, OutboxRelayResult, QueryResult, ResourceKind, Result,
+    ScopeAction, SqlValue, UserDbMeta, UserDbOpts,
 };
 
 use super::PlatformService;
@@ -215,6 +216,7 @@ impl PlatformService {
                 && !tbl.starts_with("sqlite_")
                 && !tbl.starts_with("__turso_")
                 && !tbl.starts_with("_turso_")
+                && !tbl.starts_with("_ferropod_")
                 && valid_sql_ident(tbl)
             {
                 let cnt_sql = format!("SELECT COUNT(*) FROM \"{tbl}\"");
@@ -617,12 +619,19 @@ impl PlatformService {
         Ok(res)
     }
 
-    pub async fn execute_user_db_batch(
+    async fn prepare_user_db_write(
         &self,
         caller: &Caller,
         id_or_name: &str,
-        stmts: Vec<(String, Vec<SqlValue>)>,
-    ) -> Result<u64> {
+        stmts: &[(String, Vec<SqlValue>)],
+    ) -> Result<(
+        UserDbMeta,
+        tokio::sync::OwnedSemaphorePermit,
+        u64,
+        bool,
+        Option<usize>,
+        usize,
+    )> {
         let meta = self.resolve_user_db(id_or_name).await?;
         Self::require_resource_action(
             caller,
@@ -649,7 +658,7 @@ impl PlatformService {
                 max_stmts
             )));
         }
-        let _permit = self.acquire_db_permit(&meta.id, &meta.name).await?;
+        let permit = self.acquire_db_permit(&meta.id, &meta.name).await?;
         let max_mb = meta
             .max_size_mb
             .filter(|m| *m > 0)
@@ -674,7 +683,7 @@ impl PlatformService {
         let timeout_ms = meta.query_timeout_ms.filter(|t| *t > 0).unwrap_or(15_000);
         let mut insert_count = 0usize;
         let mut has_delete_or_ddl = false;
-        for (s, _) in &stmts {
+        for (s, _) in stmts {
             let (ins, del_ddl) = analyze_write_sql(s);
             insert_count = insert_count.saturating_add(ins);
             has_delete_or_ddl |= del_ddl;
@@ -732,6 +741,47 @@ impl PlatformService {
                 }
             }
         }
+        Ok((
+            meta,
+            permit,
+            timeout_ms,
+            has_delete_or_ddl,
+            pending_row_base,
+            insert_count,
+        ))
+    }
+
+    fn finish_user_db_write(
+        &self,
+        db_id: &str,
+        has_delete_or_ddl: bool,
+        pending_row_base: Option<usize>,
+        insert_count: usize,
+    ) {
+        if has_delete_or_ddl {
+            self.invalidate_db_caches(db_id);
+        } else if let Some(base_rows) = pending_row_base {
+            let mut cache = self
+                .caches
+                .db_row_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                db_id.to_string(),
+                (Instant::now(), base_rows.saturating_add(insert_count)),
+            );
+        }
+    }
+
+    pub async fn execute_user_db_batch(
+        &self,
+        caller: &Caller,
+        id_or_name: &str,
+        stmts: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<u64> {
+        let (meta, _permit, timeout_ms, has_delete_or_ddl, pending_row_base, insert_count) = self
+            .prepare_user_db_write(caller, id_or_name, &stmts)
+            .await?;
         let affected = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             self.db.execute_batch(&meta.id, stmts),
@@ -743,20 +793,112 @@ impl PlatformService {
                 meta.name
             ))
         })??;
-        if has_delete_or_ddl {
-            self.invalidate_db_caches(&meta.id);
-        } else if let Some(base_rows) = pending_row_base {
-            let mut cache = self
-                .caches
-                .db_row_counts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.insert(
-                meta.id.clone(),
-                (Instant::now(), base_rows.saturating_add(insert_count)),
-            );
-        }
+        self.finish_user_db_write(&meta.id, has_delete_or_ddl, pending_row_base, insert_count);
         Ok(affected)
+    }
+
+    pub async fn execute_user_db_with_outbox(
+        &self,
+        caller: &Caller,
+        id_or_name: &str,
+        stmts: Vec<(String, Vec<SqlValue>)>,
+        events: Vec<OutboxEventInput>,
+    ) -> Result<OutboxExecuteResult> {
+        let max_events = self.config.db_max_batch_statements.max(1);
+        if events.len() > max_events {
+            return Err(FerroError::InvalidArgument(format!(
+                "outbox batch has {} events (max {max_events})",
+                events.len()
+            )));
+        }
+        let mut checked_queues = std::collections::HashSet::new();
+        for ev in &events {
+            let q = ev.queue.trim();
+            if checked_queues.insert(q.to_string()) {
+                self.require_queue_enqueue(caller, q).await?;
+            }
+        }
+        let (meta, _permit, timeout_ms, has_delete_or_ddl, pending_row_base, insert_count) = self
+            .prepare_user_db_write(caller, id_or_name, &stmts)
+            .await?;
+        let res = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.db.execute_with_outbox(&meta.id, stmts, events),
+        )
+        .await
+        .map_err(|_| {
+            FerroError::InvalidArgument(format!(
+                "database '{}' outbox execute timed out after {timeout_ms}ms",
+                meta.name
+            ))
+        })??;
+        self.finish_user_db_write(&meta.id, has_delete_or_ddl, pending_row_base, insert_count);
+        if !res.event_ids.is_empty() {
+            self.outbox_notify.notify_waiters();
+        }
+        Ok(res)
+    }
+
+    pub async fn list_user_db_outbox(
+        &self,
+        caller: &Caller,
+        id_or_name: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>> {
+        let meta = self.resolve_user_db(id_or_name).await?;
+        Self::require_resource_action(
+            caller,
+            ResourceKind::Db,
+            ScopeAction::Read,
+            meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
+            &format!("database '{}'", meta.name),
+        )?;
+        self.db.list_outbox(&meta.id, status, limit).await
+    }
+
+    pub async fn relay_user_db_outbox(
+        &self,
+        caller: &Caller,
+        id_or_name: &str,
+        limit: usize,
+    ) -> Result<OutboxRelayResult> {
+        let meta = self.resolve_user_db(id_or_name).await?;
+        Self::require_resource_action(
+            caller,
+            ResourceKind::Db,
+            ScopeAction::Write,
+            meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
+            &format!("database '{}'", meta.name),
+        )?;
+        self.db
+            .relay_outbox_once(&meta.id, self.queue.as_ref(), limit)
+            .await
+    }
+
+    pub async fn relay_all_outboxes_once(&self) -> Result<OutboxRelayResult> {
+        let dbs = self.registry.list_user_dbs().await?;
+        let mut total = OutboxRelayResult::default();
+        for db in dbs {
+            match self
+                .db
+                .relay_outbox_once(&db.id, self.queue.as_ref(), 200)
+                .await
+            {
+                Ok(res) => {
+                    total.relayed = total.relayed.saturating_add(res.relayed);
+                    total.failed = total.failed.saturating_add(res.failed);
+                }
+                Err(e) => {
+                    tracing::warn!(db_id = %db.id, error = %e, "outbox relay failed for user db");
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub async fn snapshot_user_dbs(&self, caller: &Caller, out_dir: &Path) -> Result<usize> {
