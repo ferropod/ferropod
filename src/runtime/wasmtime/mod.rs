@@ -33,9 +33,15 @@ use crate::core::service::PlatformService;
 mod host_bindings;
 mod invoke;
 mod outbound;
+pub mod wit_compat;
 
 use host_bindings::HostState;
 use outbound::FerroHttpHooks;
+pub use wit_compat::{
+    MatchedWitInterface, WitCompatibilityRegistry, WitCompatibilityReport, WitContractAudit,
+    WitDirection, WitInterfaceId, WitInterfacePolicy, WitSemver, WitSupportStatus,
+    BASELINE_PLATFORM_VERSION, EMBEDDED_PLATFORM_WIT,
+};
 
 pub(super) mod host_wit {
     wasmtime::component::bindgen!({
@@ -157,6 +163,7 @@ pub struct WasmtimeRuntime {
     engine: Engine,
     linker: Linker<HostState>,
     pub(super) config: Config,
+    wit_registry: WitCompatibilityRegistry,
     svc: OnceLock<PlatformService>,
     compile_sem: Arc<Semaphore>,
     cache: Mutex<HashMap<String, CachedComponent>>,
@@ -217,6 +224,9 @@ impl WasmtimeRuntime {
             FerroError::Internal(anyhow!("failed to build private outbound client: {e}"))
         })?;
 
+        let wit_registry = WitCompatibilityRegistry::default_policy();
+        let _ = wit_registry.verify_wit_contract(EMBEDDED_PLATFORM_WIT)?;
+
         Ok(Self {
             engine,
             linker,
@@ -224,11 +234,24 @@ impl WasmtimeRuntime {
             cache: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             config,
+            wit_registry,
             svc: OnceLock::new(),
             stop_epoch,
             outbound_client_public,
             outbound_client_private,
         })
+    }
+
+    pub fn wit_registry(&self) -> &WitCompatibilityRegistry {
+        &self.wit_registry
+    }
+
+    pub fn inspect_component_wit(&self, bytes: &[u8]) -> Result<WitCompatibilityReport> {
+        let component = Component::new(&self.engine, bytes).map_err(|e| {
+            FerroError::InvalidArgument(format!("invalid Wasm component artifact: {e:#}"))
+        })?;
+        self.wit_registry
+            .validate_component(&component, &self.engine)
     }
 
     pub fn bind_service(&self, svc: PlatformService) {
@@ -474,10 +497,12 @@ impl WasmtimeRuntime {
             .map_err(|_| FerroError::Internal(anyhow!("compile semaphore closed")))?;
 
         let engine = self.engine.clone();
+        let wit_registry = self.wit_registry.clone();
         let serialized = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let component = Component::new(&engine, &bytes).map_err(|e| {
                 FerroError::InvalidArgument(format!("invalid Wasm component artifact: {e:#}"))
             })?;
+            wit_registry.validate_component(&component, &engine)?;
             component.serialize().map_err(|e| {
                 FerroError::Internal(anyhow!("failed to serialize AOT component: {e:#}"))
             })
@@ -528,6 +553,8 @@ impl WasmtimeRuntime {
             }
         };
 
+        self.wit_registry
+            .validate_component(&component, &self.engine)?;
         let loaded = self.prelink_all(&component);
         self.invalidate_artifact_cache(&cwasm_rel).await;
         self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel.clone()))
@@ -583,6 +610,8 @@ impl WasmtimeRuntime {
             )));
         };
 
+        self.wit_registry
+            .validate_component(&component, &self.engine)?;
         let loaded = self.prelink_all(&component);
         self.insert_cached(cwasm_rel.clone(), loaded.clone(), Some(cwasm_rel))
             .await;

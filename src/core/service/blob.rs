@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 
 use crate::core::model::{
     BlobAuth, BlobBrowseResult, BlobFolderEntry, BucketMeta, BucketOpts, ByteRange, ByteStream,
-    Caller, FerroError, ObjectMeta, Result, TokenScope,
+    Caller, FerroError, ObjectMeta, ResourceKind, Result, ScopeAction,
 };
 
 use super::PlatformService;
@@ -121,9 +121,13 @@ impl PlatformService {
         match auth {
             BlobAuth::Caller(caller) => {
                 if !(meta.public_read && key.is_some()) {
-                    Self::require_resource_read(
+                    Self::require_resource_action(
                         caller,
+                        ResourceKind::Blob,
+                        ScopeAction::Read,
                         meta.project_id.as_deref(),
+                        None,
+                        Some(bucket),
                         &format!("bucket '{bucket}'"),
                     )?;
                 }
@@ -164,9 +168,13 @@ impl PlatformService {
         let meta = self.get_bucket_or_err(bucket).await?;
         match auth {
             BlobAuth::Caller(caller) => {
-                Self::require_resource_write(
+                Self::require_resource_action(
                     caller,
+                    ResourceKind::Blob,
+                    ScopeAction::Write,
                     meta.project_id.as_deref(),
+                    None,
+                    Some(bucket),
                     &format!("bucket '{bucket}'"),
                 )?;
             }
@@ -241,7 +249,12 @@ impl PlatformService {
             )));
         }
         let resolved_pid = self
-            .resolve_resource_owner(caller, opts.project_id.as_deref(), "buckets")
+            .resolve_resource_owner_for(
+                caller,
+                opts.project_id.as_deref(),
+                ResourceKind::Blob,
+                "buckets",
+            )
             .await?;
         opts.project_id = resolved_pid.clone();
         if let Some(rpm) = opts.rate_limit_rpm {
@@ -276,9 +289,13 @@ impl PlatformService {
         opts: BucketOpts,
     ) -> Result<BucketMeta> {
         let mut meta = self.get_bucket_or_err(name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Blob,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            None,
+            Some(name),
             &format!("bucket '{name}'"),
         )?;
         if let Some(pub_read) = opts.public_read {
@@ -368,13 +385,17 @@ impl PlatformService {
 
     pub async fn list_buckets(&self, caller: &Caller) -> Result<Vec<BucketMeta>> {
         let all = self.objects.list_buckets().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all
-                .into_iter()
-                .filter(|b| b.project_id.as_deref() == Some(pid.as_str()))
-                .collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|b| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Blob,
+                    b.project_id.as_deref(),
+                    None,
+                    Some(&b.name),
+                )
+            })
+            .collect())
     }
 
     pub async fn set_bucket_public(
@@ -384,9 +405,13 @@ impl PlatformService {
         public_read: bool,
     ) -> Result<()> {
         let meta = self.get_bucket_or_err(name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Blob,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            None,
+            Some(name),
             &format!("bucket '{name}'"),
         )?;
         self.objects.set_bucket_public(name, public_read).await?;
@@ -405,9 +430,13 @@ impl PlatformService {
             .get_bucket(name)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("bucket '{name}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Blob,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            None,
+            Some(name),
             &format!("bucket '{name}'"),
         )?;
         self.objects.delete_bucket(name).await?;
@@ -433,14 +462,22 @@ impl PlatformService {
         let op_norm = op.trim().to_ascii_lowercase();
         let meta = self.get_bucket_or_err(bucket).await?;
         match op_norm.as_str() {
-            "get" => Self::require_resource_read(
+            "get" => Self::require_resource_action(
                 caller,
+                ResourceKind::Blob,
+                ScopeAction::Read,
                 meta.project_id.as_deref(),
+                None,
+                Some(bucket),
                 &format!("bucket '{bucket}'"),
             )?,
-            "put" => Self::require_resource_write(
+            "put" => Self::require_resource_action(
                 caller,
+                ResourceKind::Blob,
+                ScopeAction::Write,
                 meta.project_id.as_deref(),
+                None,
+                Some(bucket),
                 &format!("bucket '{bucket}'"),
             )?,
             _ => {
@@ -638,9 +675,13 @@ impl PlatformService {
         max_scan: usize,
     ) -> Result<BlobBrowseResult> {
         let meta = self.get_bucket_or_err(bucket).await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Blob,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            None,
+            Some(bucket),
             &format!("bucket '{bucket}'"),
         )?;
         self.enforce_service_rate_limit(
@@ -733,9 +774,13 @@ impl PlatformService {
         prefix: &str,
     ) -> Result<(String, u64)> {
         let meta = self.get_bucket_or_err(bucket).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Blob,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            None,
+            Some(bucket),
             &format!("bucket '{bucket}'"),
         )?;
 

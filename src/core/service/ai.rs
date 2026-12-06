@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::core::model::{
     default_ai_timeout_secs, AiProvider, AiProviderOpts, AiProviderRecord, AiUsageRecord,
-    AiUsageSummary, ByteStream, Caller, FerroError, Result, TokenScope,
+    AiUsageSummary, ByteStream, Caller, FerroError, Result,
 };
 
 use super::PlatformService;
@@ -282,7 +282,7 @@ impl PlatformService {
     }
 
     pub async fn list_ai_providers(&self, caller: &Caller) -> Result<Vec<AiProvider>> {
-        if !caller.scope.allows_read() {
+        if !caller.scope.allows_ai_read() {
             return Err(FerroError::Forbidden("insufficient scope".into()));
         }
         let is_admin = caller.is_admin();
@@ -322,10 +322,16 @@ impl PlatformService {
         provider_name: Option<&str>,
         limit: usize,
     ) -> Result<AiUsageSummary> {
-        if !caller.scope.allows_read() {
+        if !caller.scope.allows_ai_read() {
             return Err(FerroError::Forbidden("insufficient scope".into()));
         }
         let project_filter = caller.project_id();
+        if project_filter.is_none() && !caller.scope.allows_host_read() {
+            return Err(FerroError::Forbidden(
+                "AI usage across multiple projects requires single-project or host-read scope"
+                    .into(),
+            ));
+        }
         let clean_provider = provider_name.map(str::trim).filter(|s| !s.is_empty());
         let recent = self
             .registry
@@ -355,9 +361,9 @@ impl PlatformService {
     }
 
     pub async fn list_ai_models(&self, caller: &Caller) -> Result<Value> {
-        if matches!(caller.scope, TokenScope::Readonly) {
+        if !caller.scope.allows_ai_invoke() {
             return Err(FerroError::Forbidden(
-                "readonly scope cannot query AI Gateway models".into(),
+                "insufficient scope to query AI Gateway models".into(),
             ));
         }
         let providers = self.registry.list_ai_providers().await?;
@@ -655,9 +661,9 @@ impl PlatformService {
         subpath: &str,
         body: Value,
     ) -> Result<AiProxyResult> {
-        if matches!(caller.scope, TokenScope::Readonly) {
+        if !caller.scope.allows_ai_invoke() {
             return Err(FerroError::Forbidden(
-                "readonly scope cannot invoke AI Gateway".into(),
+                "insufficient scope to invoke AI Gateway".into(),
             ));
         }
         let primary = self.resolve_provider_record(requested_provider).await?;

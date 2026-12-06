@@ -14,9 +14,7 @@ use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 
-use crate::core::model::{
-    AutoBackupConfig, FerroError, LogQuery, PlatformSettingsPatch, TokenScope,
-};
+use crate::core::model::{AutoBackupConfig, FerroError, LogQuery, PlatformSettingsPatch};
 use crate::core::service::PlatformService;
 use crate::gateway::guard::ApiError;
 use crate::update;
@@ -88,18 +86,21 @@ pub(super) async fn status(
     State(svc): State<PlatformService>,
     AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (projects, routes, queues, buckets, dbs, kv_namespaces, search_indexes, ai_providers) =
-        tokio::try_join!(
-            svc.list_projects(&caller),
-            svc.list_routes(&caller),
-            svc.queue_list(&caller),
-            svc.list_buckets(&caller),
-            svc.list_user_dbs(&caller),
-            svc.list_kv_namespaces(&caller),
-            svc.list_search_indexes(&caller),
-            svc.list_ai_providers(&caller),
-        )
-        .map_err(ApiError)?;
+    let (projects, routes, queues, buckets, dbs, kv_namespaces, search_indexes) = tokio::try_join!(
+        svc.list_projects(&caller),
+        svc.list_routes(&caller),
+        svc.queue_list(&caller),
+        svc.list_buckets(&caller),
+        svc.list_user_dbs(&caller),
+        svc.list_kv_namespaces(&caller),
+        svc.list_search_indexes(&caller),
+    )
+    .map_err(ApiError)?;
+    let ai_providers = if caller.scope.allows_ai_read() {
+        svc.list_ai_providers(&caller).await.map_err(ApiError)?
+    } else {
+        Vec::new()
+    };
     let alert_webhooks = if caller.scope.allows_admin() {
         svc.list_alert_webhooks(&caller)
             .await
@@ -234,7 +235,7 @@ pub(super) async fn metrics(
     State(svc): State<PlatformService>,
     AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    if matches!(caller.scope, TokenScope::Project(_)) {
+    if !caller.scope.allows_host_read() {
         return Err(ApiError(FerroError::Forbidden(
             "admin or readonly scope required for host metrics".into(),
         )));
@@ -317,7 +318,7 @@ pub(super) async fn metrics_prometheus(
     use std::fmt::Write as _;
     use std::sync::atomic::Ordering;
 
-    if matches!(caller.scope, TokenScope::Project(_)) {
+    if !caller.scope.allows_host_read() {
         return Err(ApiError(FerroError::Forbidden(
             "admin or readonly scope required for host metrics".into(),
         )));
@@ -797,7 +798,7 @@ pub(super) async fn system_info(
     State(_svc): State<PlatformService>,
     AuthCaller(caller): AuthCaller,
 ) -> Result<impl IntoResponse, ApiError> {
-    if matches!(caller.scope, TokenScope::Project(_)) {
+    if !caller.scope.allows_host_read() {
         return Err(ApiError(FerroError::Forbidden(
             "admin or readonly scope required".into(),
         )));

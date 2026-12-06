@@ -1,8 +1,8 @@
 use bytes::Bytes;
 
 use crate::core::model::{
-    Caller, FerroError, KvKeyMeta, KvNamespaceMeta, KvNamespaceOpts, KvValue, Result, TokenScope,
-    DEFAULT_KV_TTL_SECS,
+    Caller, FerroError, KvKeyMeta, KvNamespaceMeta, KvNamespaceOpts, KvValue, ResourceKind, Result,
+    ScopeAction, DEFAULT_KV_TTL_SECS,
 };
 
 use super::PlatformService;
@@ -25,7 +25,15 @@ impl PlatformService {
     ) -> Result<Option<KvNamespaceMeta>> {
         let meta = self.registry.get_kv_namespace(ns).await?;
         let owner = meta.as_ref().and_then(|m| m.project_id.as_deref());
-        Self::require_resource_read(caller, owner, &format!("kv namespace '{ns}'"))?;
+        Self::require_resource_action(
+            caller,
+            ResourceKind::Kv,
+            ScopeAction::Read,
+            owner,
+            None,
+            Some(ns),
+            &format!("kv namespace '{ns}'"),
+        )?;
         Ok(meta)
     }
 
@@ -36,7 +44,15 @@ impl PlatformService {
     ) -> Result<Option<KvNamespaceMeta>> {
         let meta = self.registry.get_kv_namespace(ns).await?;
         let owner = meta.as_ref().and_then(|m| m.project_id.as_deref());
-        Self::require_resource_write(caller, owner, &format!("kv namespace '{ns}'"))?;
+        Self::require_resource_action(
+            caller,
+            ResourceKind::Kv,
+            ScopeAction::Write,
+            owner,
+            None,
+            Some(ns),
+            &format!("kv namespace '{ns}'"),
+        )?;
         Ok(meta)
     }
 
@@ -93,7 +109,12 @@ impl PlatformService {
             }
         }
         let resolved_pid = self
-            .resolve_resource_owner(caller, opts.project_id.as_deref(), "kv namespaces")
+            .resolve_resource_owner_for(
+                caller,
+                opts.project_id.as_deref(),
+                ResourceKind::Kv,
+                "kv namespaces",
+            )
             .await?;
         opts.project_id = resolved_pid.clone();
 
@@ -125,9 +146,13 @@ impl PlatformService {
             .get_kv_namespace(name)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("kv namespace '{name}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Kv,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            None,
+            Some(name),
             &format!("kv namespace '{name}'"),
         )?;
         if let Some(ttl) = opts.default_ttl_secs {
@@ -209,13 +234,17 @@ impl PlatformService {
 
     pub async fn list_kv_namespaces(&self, caller: &Caller) -> Result<Vec<KvNamespaceMeta>> {
         let all = self.registry.list_kv_namespaces().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all
-                .into_iter()
-                .filter(|m| m.project_id.as_deref() == Some(pid.as_str()))
-                .collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|m| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Kv,
+                    m.project_id.as_deref(),
+                    None,
+                    Some(&m.name),
+                )
+            })
+            .collect())
     }
 
     pub async fn delete_kv_namespace(&self, caller: &Caller, name: &str) -> Result<()> {
@@ -224,9 +253,13 @@ impl PlatformService {
             .get_kv_namespace(name)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("kv namespace '{name}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Kv,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            None,
+            Some(name),
             &format!("kv namespace '{name}'"),
         )?;
         self.kv.delete_namespace(name).await?;
