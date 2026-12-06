@@ -247,6 +247,9 @@ fn default_otlp_metrics_interval_ms() -> u64 {
 fn default_otlp_request_timeout_ms() -> u64 {
     5_000
 }
+fn default_redis_default_ns() -> String {
+    "default".to_string()
+}
 
 /// Optional OpenTelemetry / OTLP HTTP JSON exporter configuration.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +369,12 @@ pub struct Config {
     pub wasm_max_hostcalls: u32,
     #[serde(default)]
     pub otlp: OtlpConfig,
+    /// Optional Redis RESP2/RESP3 TCP listen address (`None` = disabled, zero idle overhead).
+    #[serde(default)]
+    pub redis_bind: Option<SocketAddr>,
+    /// Default KV namespace selected upon Redis RESP connection (`"default"` by default).
+    #[serde(default = "default_redis_default_ns")]
+    pub redis_default_ns: String,
 }
 
 impl Config {
@@ -437,6 +446,8 @@ impl Config {
                         search_default_writer_budget_mb: 15,
                         wasm_max_hostcalls: 500,
                         otlp: OtlpConfig::default(),
+                        redis_bind: None,
+                        redis_default_ns: default_redis_default_ns(),
                     }
                 } else if resolved == Profile::Standard {
                     Self {
@@ -482,6 +493,8 @@ impl Config {
                         search_default_writer_budget_mb: 32,
                         wasm_max_hostcalls: 1_000,
                         otlp: OtlpConfig::default(),
+                        redis_bind: None,
+                        redis_default_ns: default_redis_default_ns(),
                     }
                 } else {
                     Self {
@@ -519,6 +532,8 @@ impl Config {
                         search_default_writer_budget_mb: 128,
                         wasm_max_hostcalls: 2_000,
                         otlp: OtlpConfig::default(),
+                        redis_bind: None,
+                        redis_default_ns: default_redis_default_ns(),
                     }
                 }
             }
@@ -557,6 +572,8 @@ impl Config {
                 search_default_writer_budget_mb: 15,
                 wasm_max_hostcalls: 500,
                 otlp: OtlpConfig::default(),
+                redis_bind: None,
+                redis_default_ns: default_redis_default_ns(),
             },
             Profile::Standard => Self {
                 profile,
@@ -593,6 +610,8 @@ impl Config {
                 search_default_writer_budget_mb: 32,
                 wasm_max_hostcalls: 1_000,
                 otlp: OtlpConfig::default(),
+                redis_bind: None,
+                redis_default_ns: default_redis_default_ns(),
             },
             Profile::HighPerf => Self {
                 profile,
@@ -629,6 +648,8 @@ impl Config {
                 search_default_writer_budget_mb: 128,
                 wasm_max_hostcalls: 2_000,
                 otlp: OtlpConfig::default(),
+                redis_bind: None,
+                redis_default_ns: default_redis_default_ns(),
             },
         }
     }
