@@ -232,6 +232,90 @@ fn default_search_default_writer_budget_mb() -> usize {
 fn default_wasm_max_hostcalls() -> u32 {
     500
 }
+fn default_otlp_trace_queue_capacity() -> usize {
+    1_024
+}
+fn default_otlp_trace_batch_size() -> usize {
+    64
+}
+fn default_otlp_trace_flush_interval_ms() -> u64 {
+    2_000
+}
+fn default_otlp_metrics_interval_ms() -> u64 {
+    15_000
+}
+fn default_otlp_request_timeout_ms() -> u64 {
+    5_000
+}
+
+/// Optional OpenTelemetry / OTLP HTTP JSON exporter configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpConfig {
+    /// Base OTLP/HTTP endpoint URL (e.g. `http://127.0.0.1:4318`).
+    /// Disabled (`None`) by default for zero runtime overhead.
+    pub endpoint: Option<String>,
+    /// Optional HTTP headers (`(name, value)`) sent on `/v1/traces` and `/v1/metrics` requests.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// Logical `service.name` resource attribute (defaults to `"ferropod"`).
+    pub service_name: Option<String>,
+    /// Maximum bounded queue capacity for completed spans before non-blocking drop-on-full.
+    #[serde(default = "default_otlp_trace_queue_capacity")]
+    pub trace_queue_capacity: usize,
+    /// Maximum spans per `/v1/traces` HTTP batch request.
+    #[serde(default = "default_otlp_trace_batch_size")]
+    pub trace_batch_size: usize,
+    /// Periodic trace flush interval in milliseconds.
+    #[serde(default = "default_otlp_trace_flush_interval_ms")]
+    pub trace_flush_interval_ms: u64,
+    /// Periodic runtime metrics export interval in milliseconds.
+    #[serde(default = "default_otlp_metrics_interval_ms")]
+    pub metrics_interval_ms: u64,
+    /// Per-request HTTP export timeout in milliseconds.
+    #[serde(default = "default_otlp_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+impl Default for OtlpConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            headers: Vec::new(),
+            service_name: None,
+            trace_queue_capacity: default_otlp_trace_queue_capacity(),
+            trace_batch_size: default_otlp_trace_batch_size(),
+            trace_flush_interval_ms: default_otlp_trace_flush_interval_ms(),
+            metrics_interval_ms: default_otlp_metrics_interval_ms(),
+            request_timeout_ms: default_otlp_request_timeout_ms(),
+        }
+    }
+}
+
+impl std::fmt::Debug for OtlpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_keys: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("OtlpConfig")
+            .field("endpoint", &self.endpoint)
+            .field("header_keys", &header_keys)
+            .field("service_name", &self.service_name)
+            .field("trace_queue_capacity", &self.trace_queue_capacity)
+            .field("trace_batch_size", &self.trace_batch_size)
+            .field("trace_flush_interval_ms", &self.trace_flush_interval_ms)
+            .field("metrics_interval_ms", &self.metrics_interval_ms)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .finish()
+    }
+}
+
+impl OtlpConfig {
+    /// Returns `true` when an OTLP endpoint is configured and non-empty.
+    pub fn is_enabled(&self) -> bool {
+        self.endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+}
 
 /// Runtime configuration for the single-binary `ferropod` server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +364,8 @@ pub struct Config {
     pub search_default_writer_budget_mb: usize,
     #[serde(default = "default_wasm_max_hostcalls")]
     pub wasm_max_hostcalls: u32,
+    #[serde(default)]
+    pub otlp: OtlpConfig,
 }
 
 impl Config {
@@ -350,6 +436,7 @@ impl Config {
                         search_max_concurrency: 8,
                         search_default_writer_budget_mb: 15,
                         wasm_max_hostcalls: 500,
+                        otlp: OtlpConfig::default(),
                     }
                 } else if resolved == Profile::Standard {
                     Self {
@@ -394,6 +481,7 @@ impl Config {
                         search_max_concurrency: 16,
                         search_default_writer_budget_mb: 32,
                         wasm_max_hostcalls: 1_000,
+                        otlp: OtlpConfig::default(),
                     }
                 } else {
                     Self {
@@ -430,6 +518,7 @@ impl Config {
                         search_max_concurrency: (cores * 4).clamp(32, 128),
                         search_default_writer_budget_mb: 128,
                         wasm_max_hostcalls: 2_000,
+                        otlp: OtlpConfig::default(),
                     }
                 }
             }
@@ -467,6 +556,7 @@ impl Config {
                 search_max_concurrency: 8,
                 search_default_writer_budget_mb: 15,
                 wasm_max_hostcalls: 500,
+                otlp: OtlpConfig::default(),
             },
             Profile::Standard => Self {
                 profile,
@@ -502,6 +592,7 @@ impl Config {
                 search_max_concurrency: 16,
                 search_default_writer_budget_mb: 32,
                 wasm_max_hostcalls: 1_000,
+                otlp: OtlpConfig::default(),
             },
             Profile::HighPerf => Self {
                 profile,
@@ -537,6 +628,7 @@ impl Config {
                 search_max_concurrency: 32,
                 search_default_writer_budget_mb: 128,
                 wasm_max_hostcalls: 2_000,
+                otlp: OtlpConfig::default(),
             },
         }
     }

@@ -5,5 +5,6 @@ pub mod dispatcher;
 pub mod gateway;
 pub mod runtime;
 pub mod storage;
+pub mod telemetry;
 pub mod update;
 pub mod web;
