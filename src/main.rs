@@ -103,6 +103,15 @@ enum Commands {
         /// Logical OpenTelemetry `service.name` resource attribute (defaults to `ferropod`).
         #[arg(long, env = "FERROPOD_OTLP_SERVICE_NAME")]
         otlp_service_name: Option<String>,
+        /// Optional dedicated path-style S3 TCP listen address (disabled by default).
+        #[arg(long, env = "FERROPOD_S3_BIND")]
+        s3_bind: Option<SocketAddr>,
+        /// Optional root S3 access key ID for SigV4 authentication.
+        #[arg(long, env = "FERROPOD_S3_ACCESS_KEY")]
+        s3_access_key: Option<String>,
+        /// Optional root S3 secret access key for SigV4 authentication.
+        #[arg(long, env = "FERROPOD_S3_SECRET_KEY")]
+        s3_secret_key: Option<String>,
     },
     /// Start a local development instance using ./.ferropod-dev and auto-create a dev admin token.
     Dev {
@@ -824,11 +833,27 @@ async fn async_main(
             otlp_endpoint: _,
             otlp_headers: _,
             otlp_service_name: _,
+            s3_bind,
+            s3_access_key,
+            s3_secret_key,
         } => {
             let resolved_key = resolve_master_key(&data_dir, master_key, true)?;
             let mut cfg = Config::for_profile(profile, bind, data_dir, resolved_key);
             cfg.wasm_allow_private_outbound = wasm_allow_private_outbound;
             cfg.otlp = otlp_cfg;
+            let s3_ak = s3_access_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let s3_sk = s3_secret_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            anyhow::ensure!(
+                s3_ak.is_some() == s3_sk.is_some(),
+                "--s3-access-key and --s3-secret-key must both be provided"
+            );
+            cfg.s3_bind = s3_bind;
+            cfg.s3_access_key = s3_ak;
+            cfg.s3_secret_key = s3_sk;
             let tls_active = tls_cert.is_some()
                 || tls_key.is_some()
                 || !acme_domain.is_empty()
@@ -853,6 +878,9 @@ async fn async_main(
                 let mut listeners = vec![bind];
                 if let Some(https_listener) = effective_https_bind {
                     listeners.push(https_listener);
+                }
+                if let Some(s3_listener) = cfg.s3_bind {
+                    listeners.push(s3_listener);
                 }
                 cfg.local_api = Some(LocalApiConfig::validated(
                     host.as_str(),
@@ -1218,6 +1246,21 @@ async fn run_server(
     let mut restart_rx = update::init_restart_channel();
 
     let app = build_router(svc.clone());
+    let s3_listener = match cfg.s3_bind {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let (s3_stop_tx, s3_stop_rx) = watch::channel(false);
+    let s3_handle = s3_listener.map(|listener| {
+        let s3_svc = svc.clone();
+        tokio::spawn(async move {
+            if let Err(err) =
+                ferropod::gateway::s3_api::serve_s3_listener(listener, s3_svc, s3_stop_rx).await
+            {
+                tracing::error!(error = %err, "S3 TCP listener exited with error");
+            }
+        })
+    });
     let stop_fut = async move {
         tokio::select! {
             reason = shutdown_or_reload_signal() => {
@@ -1235,10 +1278,14 @@ async fn run_server(
                 info!("received self-update restart signal, initiating graceful shutdown");
             }
         }
+        let _ = s3_stop_tx.send(true);
     };
     let serve_res = serve_http_and_https(&cfg, &svc, app, stop_fut).await;
 
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = s3_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), handle).await;
+    }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), maint_handle).await;
     if let Some(handle) = otlp_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;

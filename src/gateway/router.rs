@@ -27,6 +27,7 @@ use crate::gateway::{
     local_api::{
         forward_dynamic_upstream, has_unsafe_path_segments, strip_hop_headers, LocalApiProxy,
     },
+    s3_api,
 };
 use crate::web;
 
@@ -39,6 +40,9 @@ struct HealthzResp {
 /// zero-build Admin UI, and Host-routed static sites / Workers.
 pub fn build_router(svc: PlatformService) -> Router {
     let blob_router = blob_api::router().layer(RequestBodyLimitLayer::new(
+        svc.config().max_blob_upload_bytes,
+    ));
+    let s3_router = s3_api::router().layer(RequestBodyLimitLayer::new(
         svc.config().max_blob_upload_bytes,
     ));
     let local_api = svc
@@ -96,6 +100,7 @@ pub fn build_router(svc: PlatformService) -> Router {
             get(|| async { Json(HealthzResp { status: "ok" }) }),
         )
         .nest("/_blob", blob_router)
+        .nest("/_s3", s3_router)
         .merge(ai_realtime_routes)
         .merge(panel_routes)
         .fallback(host_route_handler)

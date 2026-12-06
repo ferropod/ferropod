@@ -125,6 +125,7 @@ pub const RESERVED_LOCAL_API_PREFIXES: &[&str] = &[
     "/_mcp",
     "/_realtime",
     "/_ai",
+    "/_s3",
 ];
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -366,6 +367,12 @@ pub struct Config {
     pub wasm_max_hostcalls: u32,
     #[serde(default)]
     pub otlp: OtlpConfig,
+    #[serde(default)]
+    pub s3_bind: Option<SocketAddr>,
+    #[serde(default)]
+    pub s3_access_key: Option<String>,
+    #[serde(default)]
+    pub s3_secret_key: Option<String>,
 }
 
 impl Config {
@@ -437,6 +444,9 @@ impl Config {
                         search_default_writer_budget_mb: 15,
                         wasm_max_hostcalls: 500,
                         otlp: OtlpConfig::default(),
+                        s3_bind: None,
+                        s3_access_key: None,
+                        s3_secret_key: None,
                     }
                 } else if resolved == Profile::Standard {
                     Self {
@@ -482,6 +492,9 @@ impl Config {
                         search_default_writer_budget_mb: 32,
                         wasm_max_hostcalls: 1_000,
                         otlp: OtlpConfig::default(),
+                        s3_bind: None,
+                        s3_access_key: None,
+                        s3_secret_key: None,
                     }
                 } else {
                     Self {
@@ -519,6 +532,9 @@ impl Config {
                         search_default_writer_budget_mb: 128,
                         wasm_max_hostcalls: 2_000,
                         otlp: OtlpConfig::default(),
+                        s3_bind: None,
+                        s3_access_key: None,
+                        s3_secret_key: None,
                     }
                 }
             }
@@ -557,6 +573,9 @@ impl Config {
                 search_default_writer_budget_mb: 15,
                 wasm_max_hostcalls: 500,
                 otlp: OtlpConfig::default(),
+                s3_bind: None,
+                s3_access_key: None,
+                s3_secret_key: None,
             },
             Profile::Standard => Self {
                 profile,
@@ -593,6 +612,9 @@ impl Config {
                 search_default_writer_budget_mb: 32,
                 wasm_max_hostcalls: 1_000,
                 otlp: OtlpConfig::default(),
+                s3_bind: None,
+                s3_access_key: None,
+                s3_secret_key: None,
             },
             Profile::HighPerf => Self {
                 profile,
@@ -629,6 +651,9 @@ impl Config {
                 search_default_writer_budget_mb: 128,
                 wasm_max_hostcalls: 2_000,
                 otlp: OtlpConfig::default(),
+                s3_bind: None,
+                s3_access_key: None,
+                s3_secret_key: None,
             },
         }
     }
