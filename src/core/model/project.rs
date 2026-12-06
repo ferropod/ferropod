@@ -563,34 +563,25 @@ impl TokenScope {
         }
     }
 
+    fn from_grants(mut grants: Vec<ScopeGrant>) -> Self {
+        if grants.len() == 1 {
+            match grants.pop().unwrap() {
+                ScopeGrant::Admin => Self::Admin,
+                ScopeGrant::Readonly => Self::Readonly,
+                ScopeGrant::ProjectFull { project_id } => Self::Project(project_id),
+                other => Self::Scoped(vec![other]),
+            }
+        } else {
+            Self::Scoped(grants)
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Err(FerroError::InvalidArgument("empty token scope".into()));
         }
         let segments: Vec<&str> = trimmed.split(',').collect();
-        if segments.len() == 1 {
-            let single = segments[0].trim();
-            if single == "admin" {
-                return Ok(Self::Admin);
-            }
-            if single == "readonly" {
-                return Ok(Self::Readonly);
-            }
-            if let Some(pid) = single.strip_prefix("project:") {
-                if !pid.contains(':') {
-                    if !is_valid_scope_ident(pid) {
-                        return Err(FerroError::InvalidArgument(
-                            "empty or invalid project scope".into(),
-                        ));
-                    }
-                    return Ok(Self::Project(pid.to_string()));
-                }
-            }
-            let grant = ScopeGrant::parse(single)?;
-            return Ok(Self::Scoped(vec![grant]));
-        }
-
         let mut grants = Vec::with_capacity(segments.len());
         for seg in segments {
             let part = seg.trim();
@@ -604,7 +595,7 @@ impl TokenScope {
                 grants.push(grant);
             }
         }
-        Ok(Self::Scoped(grants))
+        Ok(Self::from_grants(grants))
     }
 
     pub fn single_project_id(&self) -> Option<&str> {

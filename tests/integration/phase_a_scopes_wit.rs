@@ -90,6 +90,49 @@ fn token_scope_parsing_and_backward_compatibility() {
         "project:prj_abc"
     );
 
+    // Canonical collapsing and roundtrip invariant: TokenScope::parse(&scope.as_str()) == Ok(scope)
+    assert_eq!(TokenScope::parse("admin,admin").unwrap(), TokenScope::Admin);
+    assert_eq!(
+        TokenScope::parse("readonly,readonly").unwrap(),
+        TokenScope::Readonly
+    );
+    assert_eq!(
+        TokenScope::parse("project:prj_abc:write").unwrap(),
+        TokenScope::Project("prj_abc".into())
+    );
+    assert_eq!(
+        TokenScope::parse("project:prj_abc,project:prj_abc").unwrap(),
+        TokenScope::Project("prj_abc".into())
+    );
+    assert_eq!(
+        TokenScope::parse("project:prj_abc,project:prj_abc:write").unwrap(),
+        TokenScope::Project("prj_abc".into())
+    );
+    for raw in [
+        "admin",
+        "readonly",
+        "project:prj_1",
+        "project:prj_1:write",
+        "admin,admin",
+        "readonly,readonly",
+        "project:prj_1,project:prj_1",
+        "admin,readonly",
+        "project:prj_1:read",
+        "project:prj_1:deploy",
+        "project:prj_1:kv:read",
+        "project:prj_1:bucket:read",
+        "project:prj_1:queue:jobs:enqueue",
+        "blob:assets-bkt:read",
+        "project:prj_1:kv:read,project:prj_1:blob:write,project:prj_2:deploy",
+    ] {
+        let parsed = TokenScope::parse(raw).unwrap();
+        assert_eq!(
+            TokenScope::parse(&parsed.as_str()).unwrap(),
+            parsed,
+            "canonical roundtrip failed for '{raw}'"
+        );
+    }
+
     // Fine-grained single scopes
     let kv_r = TokenScope::parse("project:prj_1:kv:read").unwrap();
     assert_eq!(kv_r.as_str(), "project:prj_1:kv:read");
