@@ -26,6 +26,10 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::core::service::PlatformService;
+use crate::gateway::fd_handoff::{
+    acquire_or_bind_listener, drop_unused_inherited_listeners, graceful_drain_timeout,
+    ActiveListenersGuard, ListenerRole,
+};
 
 #[derive(Debug, Serialize)]
 struct HealthzResp {
@@ -419,15 +423,25 @@ where
                 rt.https_bind = None;
                 rt.active_domains.clear();
             });
-            let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
-                .await
-                .with_context(|| format!("failed to bind HTTP address {}", cfg.bind_addr))?;
-            info!(bind = %cfg.bind_addr, profile = ?cfg.profile, "ferropod listening (HTTP)");
+            let (std_listener, inherited) =
+                acquire_or_bind_listener(ListenerRole::Http, cfg.bind_addr)?;
+            let mut handoff_guard = ActiveListenersGuard::new();
+            let bound_addr = handoff_guard.register(ListenerRole::Http, &std_listener)?;
+            drop_unused_inherited_listeners();
+            let listener = tokio::net::TcpListener::from_std(std_listener)
+                .with_context(|| format!("failed to adopt HTTP listener on {bound_addr}"))?;
+            info!(
+                bind = %bound_addr,
+                inherited,
+                profile = ?cfg.profile,
+                "ferropod listening (HTTP)"
+            );
+            let drain_timeout = graceful_drain_timeout();
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
             let drain_deadline = async move {
                 shutdown.await;
                 let _ = shutdown_tx.send(());
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(drain_timeout).await;
             };
             let serve_fut = axum::serve(
                 listener,
@@ -441,8 +455,14 @@ where
                     res?;
                 }
                 _ = drain_deadline => {
-                    warn!("HTTP graceful shutdown timed out after 10s; closing remaining connections");
+                    warn!(
+                        timeout_secs = drain_timeout.as_secs(),
+                        "HTTP graceful shutdown timed out; closing remaining connections"
+                    );
                 }
+            }
+            if crate::update::is_restart_requested() {
+                handoff_guard.retain_for_restart();
             }
             Ok(())
         }
@@ -462,27 +482,44 @@ where
                     )
                 })?;
 
+            let (http_std, http_inherited) =
+                acquire_or_bind_listener(ListenerRole::Http, cfg.bind_addr)?;
+            let (https_std, https_inherited) =
+                acquire_or_bind_listener(ListenerRole::Https, https_bind)?;
+            let mut handoff_guard = ActiveListenersGuard::new();
+            let http_bound = handoff_guard.register(ListenerRole::Http, &http_std)?;
+            let https_bound = handoff_guard.register(ListenerRole::Https, &https_std)?;
+            drop_unused_inherited_listeners();
+
             svc.update_tls_runtime(|rt| {
                 rt.tls_mode = "manual".to_string();
                 rt.tls_active = true;
-                rt.https_bind = Some(https_bind.to_string());
+                rt.https_bind = Some(https_bound.to_string());
                 rt.active_domains.clear();
             });
 
             let http_handle = Handle::new();
             let https_handle = Handle::new();
-            spawn_shutdown_bridge(shutdown, http_handle.clone(), https_handle.clone());
+            let drain_timeout = graceful_drain_timeout();
+            spawn_shutdown_bridge(
+                shutdown,
+                http_handle.clone(),
+                https_handle.clone(),
+                drain_timeout,
+            );
 
             let http_app = build_dynamic_http_router_with_default(
                 svc.clone(),
                 app.clone(),
-                https_bind.port(),
+                https_bound.port(),
                 cfg.tls.http_redirect_https,
             );
 
             info!(
-                http_bind = %cfg.bind_addr,
-                https_bind = %https_bind,
+                http_bind = %http_bound,
+                https_bind = %https_bound,
+                http_inherited,
+                https_inherited,
                 redirect = svc
                     .settings_overrides()
                     .http_redirect_https
@@ -491,14 +528,19 @@ where
                 "ferropod listening (HTTP + Manual HTTPS)"
             );
 
-            let http_fut = axum_server::bind(cfg.bind_addr)
+            let http_fut = axum_server::from_tcp(http_std)
+                .with_context(|| format!("failed to initialize HTTP listener on {http_bound}"))?
                 .handle(http_handle)
                 .serve(http_app.into_make_service_with_connect_info::<SocketAddr>());
-            let https_fut = axum_server::bind_rustls(https_bind, rustls_cfg)
+            let https_fut = axum_server::from_tcp_rustls(https_std, rustls_cfg)
+                .with_context(|| format!("failed to initialize HTTPS listener on {https_bound}"))?
                 .handle(https_handle)
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>());
 
             tokio::try_join!(http_fut, https_fut)?;
+            if crate::update::is_restart_requested() {
+                handoff_guard.retain_for_restart();
+            }
             Ok(())
         }
         ResolvedTls::Acme {
@@ -515,10 +557,19 @@ where
                     format!("failed to create ACME cache dir {}", cache_dir.display())
                 })?;
 
+            let (http_std, http_inherited) =
+                acquire_or_bind_listener(ListenerRole::Http, cfg.bind_addr)?;
+            let (https_std, https_inherited) =
+                acquire_or_bind_listener(ListenerRole::Https, https_bind)?;
+            let mut handoff_guard = ActiveListenersGuard::new();
+            let http_bound = handoff_guard.register(ListenerRole::Http, &http_std)?;
+            let https_bound = handoff_guard.register(ListenerRole::Https, &https_std)?;
+            drop_unused_inherited_listeners();
+
             svc.update_tls_runtime(|rt| {
                 rt.tls_mode = "acme".to_string();
                 rt.tls_active = true;
-                rt.https_bind = Some(https_bind.to_string());
+                rt.https_bind = Some(https_bound.to_string());
                 rt.active_domains = domains.clone();
             });
 
@@ -585,27 +636,35 @@ where
             });
             let _supervisor_guard = AbortOnDrop(supervisor_task);
 
-            if https_bind.port() != 443 {
+            if https_bound.port() != 443 {
                 warn!(
-                    https_bind = %https_bind,
+                    https_bind = %https_bound,
                     "Let's Encrypt TLS-ALPN-01 requires external port 443 to reach this listener"
                 );
             }
 
             let http_handle = Handle::new();
             let https_handle = Handle::new();
-            spawn_shutdown_bridge(shutdown, http_handle.clone(), https_handle.clone());
+            let drain_timeout = graceful_drain_timeout();
+            spawn_shutdown_bridge(
+                shutdown,
+                http_handle.clone(),
+                https_handle.clone(),
+                drain_timeout,
+            );
 
             let http_app = build_dynamic_http_router_with_default(
                 svc.clone(),
                 app.clone(),
-                https_bind.port(),
+                https_bound.port(),
                 cfg.tls.http_redirect_https,
             );
 
             info!(
-                http_bind = %cfg.bind_addr,
-                https_bind = %https_bind,
+                http_bind = %http_bound,
+                https_bind = %https_bound,
+                http_inherited,
+                https_inherited,
                 domains = ?svc.tls_runtime_snapshot().active_domains,
                 staging,
                 redirect = svc
@@ -616,16 +675,20 @@ where
                 "ferropod listening (HTTP + ACME HTTPS)"
             );
 
-            let http_fut = axum_server::bind(cfg.bind_addr)
+            let http_fut = axum_server::from_tcp(http_std)
+                .with_context(|| format!("failed to initialize HTTP listener on {http_bound}"))?
                 .handle(http_handle)
                 .serve(http_app.into_make_service_with_connect_info::<SocketAddr>());
-            let https_fut = axum_server::bind(https_bind)
+            let https_fut = axum_server::from_tcp(https_std)
+                .with_context(|| format!("failed to initialize HTTPS listener on {https_bound}"))?
                 .acceptor(hot_acceptor)
                 .handle(https_handle)
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>());
 
-            let res = tokio::try_join!(http_fut, https_fut);
-            res?;
+            tokio::try_join!(http_fut, https_fut)?;
+            if crate::update::is_restart_requested() {
+                handoff_guard.retain_for_restart();
+            }
             Ok(())
         }
     }
@@ -635,12 +698,13 @@ fn spawn_shutdown_bridge<F>(
     shutdown: F,
     http_handle: Handle<SocketAddr>,
     https_handle: Handle<SocketAddr>,
+    drain_timeout: Duration,
 ) where
     F: Future<Output = ()> + Send + 'static,
 {
     tokio::spawn(async move {
         shutdown.await;
-        http_handle.graceful_shutdown(Some(Duration::from_secs(10)));
-        https_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+        http_handle.graceful_shutdown(Some(drain_timeout));
+        https_handle.graceful_shutdown(Some(drain_timeout));
     });
 }

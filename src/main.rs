@@ -14,8 +14,11 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use ferropod::config::{Config, LocalApiConfig, Profile, TlsConfig};
 use ferropod::core::model::{Caller, TokenScope};
 use ferropod::core::service::{PlatformDeps, PlatformService};
-use ferropod::dispatcher::{maintenance::run_maintenance_loop, shutdown::shutdown_signal};
-use ferropod::gateway::{router::build_router, tls::serve_http_and_https};
+use ferropod::dispatcher::{
+    maintenance::run_maintenance_loop,
+    shutdown::{shutdown_or_reload_signal, ShutdownReason},
+};
+use ferropod::gateway::{fd_handoff, router::build_router, tls::serve_http_and_https};
 use ferropod::storage::{
     blob_fs::FsBlobStore, core_store::TursoCoreStore, kv_store::TursoKvStore,
     log_store::DailyLogStore, queue_store::TursoQueueStore, user_db::TursoUserDbManager,
@@ -1158,6 +1161,7 @@ async fn async_main(cli: Cli) -> Result<()> {
 }
 
 async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
+    fd_handoff::adopt_from_env();
     let svc = init_service(&cfg).await?;
     let dev_caller = Caller::system("dev");
 
@@ -1176,7 +1180,11 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
     let app = build_router(svc.clone());
     let stop_fut = async move {
         tokio::select! {
-            _ = shutdown_signal() => {}
+            reason = shutdown_or_reload_signal() => {
+                if reason == ShutdownReason::Reload {
+                    update::request_restart();
+                }
+            }
             _ = async {
                 while !*restart_rx.borrow() {
                     if restart_rx.changed().await.is_err() {
@@ -1188,16 +1196,20 @@ async fn run_server(cfg: Config, dev_mode: bool) -> Result<()> {
             }
         }
     };
-    serve_http_and_https(&cfg, &svc, app, stop_fut).await?;
+    let serve_res = serve_http_and_https(&cfg, &svc, app, stop_fut).await;
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), maint_handle).await;
     let _ = svc.flush_and_checkpoint().await;
+    drop(svc);
+    serve_res?;
     info!("ferropod shutdown complete");
 
     if update::is_restart_requested() {
-        info!("re-executing updated ferropod binary");
+        info!("re-executing ferropod binary with listener FD handoff");
         update::exec_self_restart()?;
+    } else {
+        fd_handoff::clear_active_listeners();
     }
 
     Ok(())

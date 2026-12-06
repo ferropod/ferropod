@@ -46,19 +46,44 @@ pub fn is_restart_requested() -> bool {
     RESTART_REQUESTED.load(Ordering::SeqCst)
 }
 
-/// Replace the current process image with the newly installed binary (Unix).
+fn normalize_deleted_exe_path(exe: PathBuf) -> PathBuf {
+    let s = exe.to_string_lossy();
+    if let Some(stripped) = s.strip_suffix(" (deleted)") {
+        let candidate = PathBuf::from(stripped);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    exe
+}
+
+/// Resolve the executable path to re-exec during a graceful restart.
+///
+/// On Linux, replacing the running binary via atomic `rename()` causes `/proc/self/exe`
+/// to report a `" (deleted)"` suffix; strip that suffix when the replacement path exists.
+pub fn resolve_restart_executable() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("resolve current executable path")?;
+    Ok(normalize_deleted_exe_path(exe))
+}
+
+/// Replace the current process image with the newly installed binary (Unix),
+/// preserving active listening sockets via `FERROPOD_HANDOFF_FDS`.
 #[cfg(unix)]
 pub fn exec_self_restart() -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().context("resolve current executable path")?;
+    let exe = resolve_restart_executable()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let err = std::process::Command::new(&exe).args(&args).exec();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args);
+    crate::gateway::fd_handoff::prepare_exec_handoff(&mut cmd)?;
+    let err = cmd.exec();
+    crate::gateway::fd_handoff::restore_active_listeners_cloexec();
     Err(anyhow!("failed to exec {}: {err}", exe.display()))
 }
 
 #[cfg(not(unix))]
 pub fn exec_self_restart() -> Result<()> {
-    let exe = std::env::current_exe().context("resolve current executable path")?;
+    let exe = resolve_restart_executable()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     std::process::Command::new(&exe)
         .args(&args)
@@ -999,5 +1024,20 @@ dddd4444 *ferropod-v0.2.0-aarch64-unknown-linux-musl.tar.gz
         let extracted = extract_binary_from_tar_gz(&tar_gz).unwrap();
         assert_eq!(extracted, payload);
         assert!(extract_binary_from_tar_gz_bounded(&tar_gz, 8).is_err());
+    }
+
+    #[test]
+    fn normalize_deleted_exe_path_recovers_replaced_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("ferropod");
+        std::fs::write(&bin_path, b"new-binary").unwrap();
+        let deleted_path = PathBuf::from(format!("{} (deleted)", bin_path.display()));
+        assert_eq!(normalize_deleted_exe_path(deleted_path), bin_path);
+
+        let missing_deleted = PathBuf::from("/nonexistent/ferropod (deleted)");
+        assert_eq!(
+            normalize_deleted_exe_path(missing_deleted.clone()),
+            missing_deleted
+        );
     }
 }

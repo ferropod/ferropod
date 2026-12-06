@@ -1,6 +1,7 @@
 use axum::http::{header, Request};
 
 pub mod blob_api;
+pub mod fd_handoff;
 pub mod guard;
 pub(crate) mod local_api;
 pub mod router;
