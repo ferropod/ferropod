@@ -5,8 +5,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::core::model::{
-    Caller, DbFtsHit, DbFtsIndexMeta, DbFtsQueryResult, FerroError, QueryResult, Result, SqlValue,
-    TokenScope, UserDbMeta, UserDbOpts,
+    Caller, DbFtsHit, DbFtsIndexMeta, DbFtsQueryResult, FerroError, QueryResult, ResourceKind,
+    Result, ScopeAction, SqlValue, UserDbMeta, UserDbOpts,
 };
 
 use super::PlatformService;
@@ -277,7 +277,12 @@ impl PlatformService {
             ));
         }
         let resolved_pid = self
-            .resolve_resource_owner(caller, opts.project_id.as_deref(), "databases")
+            .resolve_resource_owner_for(
+                caller,
+                opts.project_id.as_deref(),
+                ResourceKind::Db,
+                "databases",
+            )
             .await?;
         opts.project_id = resolved_pid.clone();
         if let Some(ref jm) = opts.journal_mode {
@@ -392,9 +397,13 @@ impl PlatformService {
         opts: UserDbOpts,
     ) -> Result<UserDbMeta> {
         let mut meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         if let Some(g) = opts.group {
@@ -521,20 +530,28 @@ impl PlatformService {
 
     pub async fn list_user_dbs(&self, caller: &Caller) -> Result<Vec<UserDbMeta>> {
         let all = self.registry.list_user_dbs().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all
-                .into_iter()
-                .filter(|d| d.project_id.as_deref() == Some(pid.as_str()))
-                .collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|d| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Db,
+                    d.project_id.as_deref(),
+                    Some(&d.id),
+                    Some(&d.name),
+                )
+            })
+            .collect())
     }
 
     pub async fn delete_user_db(&self, caller: &Caller, id_or_name: &str) -> Result<()> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         self.db.delete_db(&meta.id).await?;
@@ -553,9 +570,13 @@ impl PlatformService {
 
     pub async fn schema_user_db(&self, caller: &Caller, id_or_name: &str) -> Result<String> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         self.db.schema(&meta.id).await
@@ -569,9 +590,13 @@ impl PlatformService {
         params: Vec<SqlValue>,
     ) -> Result<QueryResult> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         self.enforce_db_rate_limit(&meta, &caller.actor)?;
@@ -599,9 +624,13 @@ impl PlatformService {
         stmts: Vec<(String, Vec<SqlValue>)>,
     ) -> Result<u64> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         self.enforce_db_rate_limit(&meta, &caller.actor)?;
@@ -765,9 +794,13 @@ impl PlatformService {
         id_or_name: &str,
     ) -> Result<Vec<DbFtsIndexMeta>> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         let _permit = self.acquire_db_permit(&meta.id, &meta.name).await?;
@@ -805,9 +838,13 @@ impl PlatformService {
         tokenizer: Option<&str>,
     ) -> Result<DbFtsIndexMeta> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         let name = name.trim();
@@ -884,9 +921,13 @@ impl PlatformService {
         index_name: &str,
     ) -> Result<()> {
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         self.registry
@@ -910,9 +951,13 @@ impl PlatformService {
     ) -> Result<DbFtsQueryResult> {
         let started = Instant::now();
         let meta = self.resolve_user_db(id_or_name).await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Db,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("database '{}'", meta.name),
         )?;
         self.enforce_db_rate_limit(&meta, &caller.actor)?;

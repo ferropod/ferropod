@@ -10,16 +10,13 @@ use super::PlatformService;
 /// Scoped live log subscription backed by `LogStore::subscribe()`.
 pub struct LogSubscription {
     rx: broadcast::Receiver<LogEntry>,
-    project_filter: Option<String>,
+    scope: TokenScope,
     permit: Option<OwnedSemaphorePermit>,
 }
 
 impl LogSubscription {
-    fn matches(entry: &LogEntry, project_filter: Option<&str>) -> bool {
-        match project_filter {
-            Some(pid) => entry.project_id.as_deref() == Some(pid),
-            None => true,
-        }
+    fn matches(entry: &LogEntry, scope: &TokenScope) -> bool {
+        scope.allows_logs_read(entry.project_id.as_deref())
     }
 
     /// Receive the next matching log entry, skipping lagged messages and entries outside scope.
@@ -27,7 +24,7 @@ impl LogSubscription {
         loop {
             match self.rx.recv().await {
                 Ok(entry) => {
-                    if Self::matches(&entry, self.project_filter.as_deref()) {
+                    if Self::matches(&entry, &self.scope) {
                         return Some(entry);
                     }
                 }
@@ -39,12 +36,12 @@ impl LogSubscription {
 
     /// Convert into an async stream for SSE live tailing.
     pub fn into_stream(self) -> impl Stream<Item = LogEntry> {
-        let filter = self.project_filter;
+        let scope = self.scope;
         let permit = self.permit;
         BroadcastStream::new(self.rx).filter_map(move |item| {
             let _keep_permit = &permit;
             match item {
-                Ok(entry) if Self::matches(&entry, filter.as_deref()) => Some(entry),
+                Ok(entry) if Self::matches(&entry, &scope) => Some(entry),
                 _ => None,
             }
         })
@@ -53,40 +50,50 @@ impl LogSubscription {
 
 impl PlatformService {
     pub async fn query_logs(&self, caller: &Caller, mut q: LogQuery) -> Result<Vec<LogEntry>> {
-        if let TokenScope::Project(pid) = &caller.scope {
+        if !caller.scope.allows_any_logs_read() {
+            return Err(FerroError::Forbidden("log read access denied".into()));
+        }
+        if !caller.scope.allows_host_read() {
             if let Some(req_pid) = q.project_id.as_deref() {
-                if req_pid != pid {
+                if !caller.scope.allows_logs_read(Some(req_pid)) {
                     return Err(FerroError::Forbidden(format!(
                         "log access denied for project '{req_pid}'"
                     )));
                 }
+            } else if let Some(pid) = caller.project_id() {
+                q.project_id = Some(pid.to_string());
             } else {
-                q.project_id = Some(pid.clone());
+                let entries = self.logs.query(q).await?;
+                return Ok(entries
+                    .into_iter()
+                    .filter(|e| caller.scope.allows_logs_read(e.project_id.as_deref()))
+                    .collect());
             }
         }
         self.logs.query(q).await
     }
 
     pub fn subscribe_logs(&self, caller: &Caller) -> LogSubscription {
-        let project_filter = caller.project_id().map(str::to_string);
         LogSubscription {
             rx: self.logs.subscribe(),
-            project_filter,
+            scope: caller.scope.clone(),
             permit: None,
         }
     }
 
     pub fn try_subscribe_logs(&self, caller: &Caller) -> Result<LogSubscription> {
+        if !caller.scope.allows_any_logs_read() {
+            return Err(FerroError::Forbidden("log read access denied".into()));
+        }
         let permit = self
             .limits
             .log_sse_slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| FerroError::RateLimited("live log SSE connection limit reached".into()))?;
-        let project_filter = caller.project_id().map(str::to_string);
         Ok(LogSubscription {
             rx: self.logs.subscribe(),
-            project_filter,
+            scope: caller.scope.clone(),
             permit: Some(permit),
         })
     }

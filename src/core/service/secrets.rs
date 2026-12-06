@@ -11,7 +11,7 @@ impl PlatformService {
         value: &str,
     ) -> Result<()> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_secrets_write(caller, &proj.id)?;
         let key = key.trim();
         if key.is_empty() {
             return Err(FerroError::InvalidArgument(
@@ -38,7 +38,7 @@ impl PlatformService {
         key: &str,
     ) -> Result<Option<String>> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_secrets_read(caller, &proj.id)?;
         let Some((nonce, ciphertext)) = self.secrets.get_secret(&proj.id, key).await? else {
             return Ok(None);
         };
@@ -54,7 +54,7 @@ impl PlatformService {
         project_id_or_name: &str,
     ) -> Result<Vec<String>> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_secrets_read(caller, &proj.id)?;
         self.secrets.list_secret_keys(&proj.id).await
     }
 
@@ -65,7 +65,7 @@ impl PlatformService {
         key: &str,
     ) -> Result<()> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_secrets_write(caller, &proj.id)?;
         self.secrets.delete_secret(&proj.id, key).await?;
         self.audit(
             Some(&proj.id),

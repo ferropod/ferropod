@@ -5,9 +5,7 @@ use chrono::Utc;
 use tokio::sync::{broadcast, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::core::model::{
-    Caller, FerroError, RealtimeChannelInfo, RealtimeMessage, Result, TokenScope,
-};
+use crate::core::model::{Caller, FerroError, RealtimeChannelInfo, RealtimeMessage, Result};
 
 use super::PlatformService;
 
@@ -203,18 +201,23 @@ fn validate_channel_name(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn ensure_channel_scope(caller: &Caller, channel: &str) -> Result<()> {
-    match &caller.scope {
-        TokenScope::Admin | TokenScope::Readonly => Ok(()),
-        TokenScope::Project(pid) => {
-            if channel == pid || channel.starts_with(&format!("{pid}:")) {
-                Ok(())
-            } else {
-                Err(FerroError::Forbidden(format!(
-                    "project token '{pid}' cannot access realtime channel '{channel}'"
-                )))
-            }
-        }
+fn ensure_channel_read_scope(caller: &Caller, channel: &str) -> Result<()> {
+    if caller.scope.allows_realtime_read(channel) {
+        Ok(())
+    } else {
+        Err(FerroError::Forbidden(format!(
+            "token scope cannot access realtime channel '{channel}'"
+        )))
+    }
+}
+
+fn ensure_channel_write_scope(caller: &Caller, channel: &str) -> Result<()> {
+    if caller.scope.allows_realtime_write(channel) {
+        Ok(())
+    } else {
+        Err(FerroError::Forbidden(format!(
+            "token scope cannot publish to realtime channel '{channel}'"
+        )))
     }
 }
 
@@ -225,10 +228,13 @@ impl PlatformService {
         channel: &str,
     ) -> Result<(broadcast::Receiver<RealtimeMessage>, OwnedSemaphorePermit)> {
         let clean = validate_channel_name(channel)?;
-        ensure_channel_scope(caller, &clean)?;
-        self.realtime
-            .subscribe_for_project(&clean, caller.project_id())
-            .await
+        ensure_channel_read_scope(caller, &clean)?;
+        let owner_pid = if caller.scope.allows_host_read() {
+            None
+        } else {
+            caller.project_id().or_else(|| clean.split(':').next())
+        };
+        self.realtime.subscribe_for_project(&clean, owner_pid).await
     }
 
     pub async fn realtime_publish(
@@ -238,13 +244,8 @@ impl PlatformService {
         event: Option<&str>,
         data: serde_json::Value,
     ) -> Result<RealtimeMessage> {
-        if matches!(caller.scope, TokenScope::Readonly) {
-            return Err(FerroError::Forbidden(
-                "readonly scope cannot publish realtime messages".into(),
-            ));
-        }
         let clean = validate_channel_name(channel)?;
-        ensure_channel_scope(caller, &clean)?;
+        ensure_channel_write_scope(caller, &clean)?;
         self.enforce_service_rate_limit(
             &format!(
                 "rt-pub:{}:{}",
@@ -265,8 +266,13 @@ impl PlatformService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("message");
+        let owner_pid = if caller.is_admin() {
+            None
+        } else {
+            caller.project_id().or_else(|| clean.split(':').next())
+        };
         self.realtime
-            .publish_for_project(&clean, ev_name, data, caller.project_id())
+            .publish_for_project(&clean, ev_name, data, owner_pid)
             .await
     }
 
@@ -274,9 +280,17 @@ impl PlatformService {
         &self,
         caller: &Caller,
     ) -> Result<Vec<RealtimeChannelInfo>> {
-        if !caller.scope.allows_read() {
+        if !caller.scope.allows_realtime_list() {
             return Err(FerroError::Forbidden("insufficient scope".into()));
         }
-        Ok(self.realtime.list_channels(caller.project_id()).await)
+        let all = self.realtime.list_channels(caller.project_id()).await;
+        if caller.scope.allows_host_read() || caller.project_id().is_some() {
+            Ok(all)
+        } else {
+            Ok(all
+                .into_iter()
+                .filter(|ch| caller.scope.allows_realtime_read(&ch.channel))
+                .collect())
+        }
     }
 }

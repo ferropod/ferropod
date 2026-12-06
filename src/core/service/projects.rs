@@ -6,8 +6,9 @@ use futures_util::TryStreamExt;
 use uuid::Uuid;
 
 use crate::core::model::{
-    Bindings, Caller, Deployment, FerroError, LogEntry, Project, ProjectOpts, RequestCtx, Result,
-    Route, RouteEntry, RouteOpts, TargetEnv, TokenScope, WorkerHttpRequest, WorkerHttpResponse,
+    Bindings, Caller, Deployment, FerroError, LogEntry, Project, ProjectOpts, RequestCtx,
+    ResourceKind, Result, Route, RouteEntry, RouteOpts, ScopeAction, TargetEnv, WorkerHttpRequest,
+    WorkerHttpResponse,
 };
 
 use super::PlatformService;
@@ -303,10 +304,10 @@ impl PlatformService {
 
     pub async fn list_projects(&self, caller: &Caller) -> Result<Vec<Project>> {
         let all = self.projects.list_projects().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all.into_iter().filter(|p| p.id == *pid).collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|p| caller.scope.allows_project_read(&p.id))
+            .collect())
     }
 
     pub async fn delete_project(&self, caller: &Caller, id_or_name: &str) -> Result<()> {
@@ -334,7 +335,7 @@ impl PlatformService {
         input: CreateDeploymentInput,
     ) -> Result<Deployment> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_project_deploy(caller, &proj.id)?;
 
         // Validate that caller is authorized to bind all referenced resources.
         if let Some(bucket) = input.assets_bucket.as_deref() {
@@ -349,12 +350,17 @@ impl PlatformService {
                         "bucket '{bucket}' belongs to a different app"
                     )));
                 }
+            } else if !caller.scope.allows_resource(
+                ResourceKind::Blob,
+                ScopeAction::Read,
+                None,
+                None,
+                Some(bucket),
+            ) {
+                return Err(FerroError::Forbidden(format!(
+                    "read access denied for bucket '{bucket}'"
+                )));
             }
-            Self::require_resource_read(
-                caller,
-                meta.project_id.as_deref(),
-                &format!("bucket '{bucket}'"),
-            )?;
         }
         for bucket in input.bindings.bucket.values() {
             let meta = self
@@ -483,7 +489,7 @@ impl PlatformService {
         env: HashMap<String, String>,
     ) -> Result<Deployment> {
         let runtime = self.get_project_internal(runtime_id).await?;
-        Self::require_project_write(caller, &runtime.id)?;
+        Self::require_project_deploy(caller, &runtime.id)?;
         let deployment = self
             .projects
             .get_deployment(base_deployment_id)
@@ -600,7 +606,7 @@ impl PlatformService {
         verify_health: bool,
     ) -> Result<Deployment> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_project_deploy(caller, &proj.id)?;
 
         let target_id = match deployment_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
@@ -736,7 +742,7 @@ impl PlatformService {
         deployment_id: Option<&str>,
     ) -> Result<Deployment> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_project_deploy(caller, &proj.id)?;
 
         let dep = match deployment_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => {
@@ -979,7 +985,7 @@ impl PlatformService {
             )));
         }
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_route_write(caller, &proj.id)?;
 
         let eff = self.effective_settings();
         let panel_domain = eff
@@ -995,14 +1001,14 @@ impl PlatformService {
             .filter(|s| !s.is_empty());
 
         if panel_domain.as_deref() == Some(norm_host.as_str())
-            && (matches!(caller.scope, TokenScope::Project(_)) || eff.restrict_panel_to_domain)
+            && (!caller.is_admin() || eff.restrict_panel_to_domain)
         {
             return Err(FerroError::Forbidden(format!(
                 "route host '{norm_host}' is reserved for panel_domain"
             )));
         }
 
-        if matches!(caller.scope, TokenScope::Project(_)) {
+        if !caller.is_admin() {
             if local_api_host.as_deref() == Some(norm_host.as_str()) {
                 return Err(FerroError::Forbidden(format!(
                     "route host '{norm_host}' is reserved for local_api"
@@ -1066,8 +1072,13 @@ impl PlatformService {
             ..Default::default()
         };
         let route = self.apply_route_opts(caller, &proj, base, opts).await?;
+        let expected_owner = if caller.is_admin() {
+            None
+        } else {
+            Some(proj.id.as_str())
+        };
         self.projects
-            .upsert_route(route.clone(), caller.project_id())
+            .upsert_route(route.clone(), expected_owner)
             .await?;
         self.refresh_routes().await?;
         self.notify_tls_reload();
@@ -1097,11 +1108,11 @@ impl PlatformService {
             .get_route(&norm_host)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("route '{norm_host}'")))?;
-        Self::require_project_write(caller, &existing.project_id)?;
+        Self::require_route_write(caller, &existing.project_id)?;
 
         let proj = if let Some(pid_or_name) = project_id_or_name {
             let p = self.get_project_internal(pid_or_name).await?;
-            Self::require_project_write(caller, &p.id)?;
+            Self::require_route_write(caller, &p.id)?;
             if p.id != existing.project_id {
                 existing.canary_deployment_id = None;
                 existing.canary_weight = 0;
@@ -1115,8 +1126,13 @@ impl PlatformService {
             existing.target_env = env;
         }
         let route = self.apply_route_opts(caller, &proj, existing, opts).await?;
+        let expected_owner = if caller.is_admin() {
+            None
+        } else {
+            Some(proj.id.as_str())
+        };
         self.projects
-            .upsert_route(route.clone(), caller.project_id())
+            .upsert_route(route.clone(), expected_owner)
             .await?;
         self.refresh_routes().await?;
         self.notify_tls_reload();
@@ -1144,11 +1160,16 @@ impl PlatformService {
             .get_route(&norm_host)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("route '{norm_host}'")))?;
-        Self::require_project_write(caller, &existing.project_id)?;
+        Self::require_route_write(caller, &existing.project_id)?;
 
+        let expected_owner = if caller.is_admin() {
+            None
+        } else {
+            Some(existing.project_id.as_str())
+        };
         let deleted = self
             .projects
-            .delete_route(&norm_host, caller.project_id())
+            .delete_route(&norm_host, expected_owner)
             .await?;
         if !deleted {
             return Err(FerroError::NotFound(format!("route '{norm_host}'")));
@@ -1166,12 +1187,10 @@ impl PlatformService {
 
     pub async fn list_routes(&self, caller: &Caller) -> Result<Vec<Route>> {
         let all = self.projects.list_routes().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => {
-                Ok(all.into_iter().filter(|r| r.project_id == *pid).collect())
-            }
-        }
+        Ok(all
+            .into_iter()
+            .filter(|r| caller.scope.allows_route_read(&r.project_id))
+            .collect())
     }
 
     pub async fn upload_project_artifact(
@@ -1182,7 +1201,7 @@ impl PlatformService {
         bytes: Bytes,
     ) -> Result<(String, bool, usize)> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_project_deploy(caller, &proj.id)?;
         let size = bytes.len();
         let (stored_path, precompiled) = self
             .runtime
@@ -1275,7 +1294,7 @@ impl PlatformService {
         body: Bytes,
     ) -> Result<(String, WorkerHttpResponse)> {
         let proj = self.get_project_internal(project_id_or_name).await?;
-        Self::require_project_write(caller, &proj.id)?;
+        Self::require_project_deploy(caller, &proj.id)?;
 
         let dep_id = match target_env.unwrap_or(TargetEnv::Prod) {
             TargetEnv::Prod => proj.active_deployment_id.clone(),

@@ -19,7 +19,8 @@ impl Drop for CronInFlightGuard {
 }
 
 use crate::core::model::{
-    Caller, CronJob, CronJobOpts, FerroError, LogEntry, RequestCtx, Result, TokenScope,
+    Caller, CronJob, CronJobOpts, FerroError, LogEntry, RequestCtx, ResourceKind, Result,
+    ScopeAction,
 };
 
 use super::PlatformService;
@@ -302,13 +303,17 @@ pub fn cron_matches_timestamp(schedule: &str, ts_secs: i64) -> bool {
 impl PlatformService {
     pub async fn list_cron_jobs(&self, caller: &Caller) -> Result<Vec<CronJob>> {
         let all = self.registry.list_cron_jobs().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all
-                .into_iter()
-                .filter(|j| j.project_id.as_deref() == Some(pid.as_str()))
-                .collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|j| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Cron,
+                    j.project_id.as_deref(),
+                    Some(&j.id),
+                    Some(&j.name),
+                )
+            })
+            .collect())
     }
 
     pub async fn create_cron_job(
@@ -348,7 +353,12 @@ impl PlatformService {
         }
         validate_cron_schedule(schedule)?;
         let resolved_pid = self
-            .resolve_resource_owner(caller, opts.project_id.as_deref(), "cron jobs")
+            .resolve_resource_owner_for(
+                caller,
+                opts.project_id.as_deref(),
+                ResourceKind::Cron,
+                "cron jobs",
+            )
             .await?;
 
         let now = Utc::now().timestamp_millis();
@@ -437,9 +447,13 @@ impl PlatformService {
             .get_cron_job(id)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("cron job '{id}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Cron,
+            ScopeAction::Write,
             job.project_id.as_deref(),
+            Some(&job.id),
+            Some(&job.name),
             &format!("cron job '{}'", job.name),
         )?;
         if let Some(en) = opts.enabled {
@@ -509,9 +523,13 @@ impl PlatformService {
             .get_cron_job(id)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("cron job '{id}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Cron,
+            ScopeAction::Write,
             job.project_id.as_deref(),
+            Some(&job.id),
+            Some(&job.name),
             &format!("cron job '{}'", job.name),
         )?;
         self.registry.delete_cron_job(&job.id).await?;
@@ -646,9 +664,13 @@ impl PlatformService {
             .get_cron_job(id)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("cron job '{id}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Cron,
+            ScopeAction::Write,
             job.project_id.as_deref(),
+            Some(&job.id),
+            Some(&job.name),
             &format!("cron job '{}'", job.name),
         )?;
         self.enforce_service_rate_limit(

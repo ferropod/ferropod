@@ -1,8 +1,8 @@
 use chrono::Utc;
 
 use crate::core::model::{
-    Caller, FerroError, Result, SearchFieldSchema, SearchIndexMeta, SearchIndexOpts,
-    SearchQueryInput, SearchQueryResult, TokenScope,
+    Caller, FerroError, ResourceKind, Result, ScopeAction, SearchFieldSchema, SearchIndexMeta,
+    SearchIndexOpts, SearchQueryInput, SearchQueryResult,
 };
 use crate::storage::search_store::{normalize_search_engine, TursoSearchStore};
 
@@ -29,26 +29,39 @@ impl PlatformService {
         if matches.is_empty() {
             return Err(FerroError::NotFound(format!("search index '{id_or_name}'")));
         }
-        match &caller.scope {
-            TokenScope::Project(pid) => {
-                if let Some(owned) = matches
-                    .iter()
-                    .find(|idx| idx.project_id.as_deref() == Some(pid.as_str()))
-                {
-                    Ok(owned.clone())
-                } else {
-                    Ok(matches.into_iter().next().unwrap())
-                }
+        if matches.len() == 1 {
+            return Ok(matches.into_iter().next().unwrap());
+        }
+        if let Some(pid) = caller.project_id() {
+            if let Some(owned) = matches
+                .iter()
+                .find(|idx| idx.project_id.as_deref() == Some(pid))
+            {
+                return Ok(owned.clone());
             }
-            TokenScope::Admin | TokenScope::Readonly => {
-                if matches.len() == 1 {
-                    Ok(matches.into_iter().next().unwrap())
-                } else {
-                    Err(FerroError::Conflict(format!(
-                        "ambiguous search index name '{id_or_name}' across multiple apps; specify index ID"
-                    )))
-                }
-            }
+            return Ok(matches.into_iter().next().unwrap());
+        }
+        let accessible: Vec<SearchIndexMeta> = matches
+            .iter()
+            .filter(|idx| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Search,
+                    idx.project_id.as_deref(),
+                    Some(&idx.id),
+                    Some(&idx.name),
+                )
+            })
+            .cloned()
+            .collect();
+        if accessible.len() == 1 {
+            return Ok(accessible.into_iter().next().unwrap());
+        }
+        if caller.is_admin() || caller.scope.allows_host_read() || accessible.len() > 1 {
+            Err(FerroError::Conflict(format!(
+                "ambiguous search index name '{id_or_name}' across multiple apps; specify index ID"
+            )))
+        } else {
+            Ok(matches.into_iter().next().unwrap())
         }
     }
 
@@ -63,13 +76,17 @@ impl PlatformService {
 
     pub async fn list_search_indexes(&self, caller: &Caller) -> Result<Vec<SearchIndexMeta>> {
         let all = self.search.list_indexes().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all
-                .into_iter()
-                .filter(|idx| idx.project_id.as_deref() == Some(pid.as_str()))
-                .collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|idx| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Search,
+                    idx.project_id.as_deref(),
+                    Some(&idx.id),
+                    Some(&idx.name),
+                )
+            })
+            .collect())
     }
 
     pub async fn create_search_index(
@@ -107,7 +124,12 @@ impl PlatformService {
             ));
         }
         let resolved_pid = self
-            .resolve_resource_owner(caller, opts.project_id.as_deref(), "search indexes")
+            .resolve_resource_owner_for(
+                caller,
+                opts.project_id.as_deref(),
+                ResourceKind::Search,
+                "search indexes",
+            )
             .await?;
         opts.project_id = resolved_pid.clone();
         match opts.writer_budget_mb {
@@ -155,9 +177,13 @@ impl PlatformService {
         let mut meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         if let Some(ref eng) = opts.engine {
@@ -236,9 +262,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.search.delete_index(&meta.id).await?;
@@ -260,9 +290,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         let updated = self.search.commit_index(&meta.id).await?;
@@ -283,9 +317,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
@@ -303,9 +341,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
@@ -324,9 +366,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
@@ -349,9 +395,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
@@ -368,9 +418,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Write,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;
@@ -387,9 +441,13 @@ impl PlatformService {
         let meta = self
             .resolve_search_index_for_caller(caller, id_or_name)
             .await?;
-        Self::require_resource_read(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Search,
+            ScopeAction::Read,
             meta.project_id.as_deref(),
+            Some(&meta.id),
+            Some(&meta.name),
             &format!("search index '{}'", meta.name),
         )?;
         self.enforce_search_rate_limit(&meta, &caller.actor)?;

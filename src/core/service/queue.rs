@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::core::model::{
     Caller, EnqueueOpts, FerroError, Job, JobOutcome, JobStatus, LogEntry, QueueConfig, QueueStats,
-    RequestCtx, Result, TokenScope,
+    RequestCtx, ResourceKind, Result, ScopeAction,
 };
 
 use super::PlatformService;
@@ -17,15 +17,44 @@ impl PlatformService {
             .get_queue(queue)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("queue '{queue}'")))?;
-        let is_consumer = caller.project_id().is_some()
-            && cfg.consumer_project_id.as_deref() == caller.project_id();
+        let is_consumer = cfg.consumer_project_id.as_deref().is_some_and(|cpid| {
+            caller.scope.allows_resource(
+                ResourceKind::Queue,
+                ScopeAction::Read,
+                Some(cpid),
+                None,
+                Some(queue),
+            )
+        });
         if !is_consumer {
-            Self::require_resource_read(
+            Self::require_resource_action(
                 caller,
+                ResourceKind::Queue,
+                ScopeAction::Read,
                 cfg.project_id.as_deref(),
+                None,
+                Some(queue),
                 &format!("queue '{queue}'"),
             )?;
         }
+        Ok(cfg)
+    }
+
+    async fn require_queue_enqueue(&self, caller: &Caller, queue: &str) -> Result<QueueConfig> {
+        let cfg = self
+            .queue
+            .get_queue(queue)
+            .await?
+            .ok_or_else(|| FerroError::NotFound(format!("queue '{queue}'")))?;
+        Self::require_resource_action(
+            caller,
+            ResourceKind::Queue,
+            ScopeAction::Enqueue,
+            cfg.project_id.as_deref(),
+            None,
+            Some(queue),
+            &format!("queue '{queue}'"),
+        )?;
         Ok(cfg)
     }
 
@@ -35,9 +64,13 @@ impl PlatformService {
             .get_queue(queue)
             .await?
             .ok_or_else(|| FerroError::NotFound(format!("queue '{queue}'")))?;
-        Self::require_resource_write(
+        Self::require_resource_action(
             caller,
+            ResourceKind::Queue,
+            ScopeAction::Write,
             cfg.project_id.as_deref(),
+            None,
+            Some(queue),
             &format!("queue '{queue}'"),
         )?;
         Ok(cfg)
@@ -52,14 +85,27 @@ impl PlatformService {
             ));
         }
         let resolved_pid = self
-            .resolve_resource_owner(caller, cfg.project_id.as_deref(), "queues")
+            .resolve_resource_owner_for(
+                caller,
+                cfg.project_id.as_deref(),
+                ResourceKind::Queue,
+                "queues",
+            )
             .await?;
         cfg.project_id = resolved_pid.clone();
         cfg.consumer_project_id = self
             .resolve_optional_project_id(cfg.consumer_project_id.as_deref())
             .await?;
         if let Some(ref consumer_pid) = cfg.consumer_project_id {
-            Self::require_project_write(caller, consumer_pid)?;
+            Self::require_resource_action(
+                caller,
+                ResourceKind::Queue,
+                ScopeAction::Write,
+                Some(consumer_pid),
+                None,
+                None,
+                &format!("consumer project '{consumer_pid}'"),
+            )?;
         }
 
         self.queue.create_queue(cfg.clone()).await?;
@@ -74,13 +120,17 @@ impl PlatformService {
 
     pub async fn queue_list(&self, caller: &Caller) -> Result<Vec<QueueConfig>> {
         let all = self.queue.list_queues().await?;
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => Ok(all),
-            TokenScope::Project(pid) => Ok(all
-                .into_iter()
-                .filter(|q| q.project_id.as_deref() == Some(pid.as_str()))
-                .collect()),
-        }
+        Ok(all
+            .into_iter()
+            .filter(|q| {
+                caller.scope.allows_resource_list(
+                    ResourceKind::Queue,
+                    q.project_id.as_deref(),
+                    None,
+                    Some(&q.name),
+                )
+            })
+            .collect())
     }
 
     pub async fn queue_delete(&self, caller: &Caller, queue: &str) -> Result<()> {
@@ -162,7 +212,15 @@ impl PlatformService {
         if let Some(c_opt) = consumer_project_id {
             let resolved_c = self.resolve_optional_project_id(c_opt.as_deref()).await?;
             if let Some(ref c_pid) = resolved_c {
-                Self::require_project_write(caller, c_pid)?;
+                Self::require_resource_action(
+                    caller,
+                    ResourceKind::Queue,
+                    ScopeAction::Write,
+                    Some(c_pid),
+                    None,
+                    None,
+                    &format!("consumer project '{c_pid}'"),
+                )?;
             }
             cfg.consumer_project_id = resolved_c;
         }
@@ -216,7 +274,7 @@ impl PlatformService {
         payload: Bytes,
         opts: EnqueueOpts,
     ) -> Result<i64> {
-        self.require_queue_write(caller, queue).await?;
+        self.require_queue_enqueue(caller, queue).await?;
         if payload.len() > super::MAX_QUEUE_PAYLOAD_BYTES {
             return Err(FerroError::InvalidArgument(format!(
                 "queue '{queue}' payload size ({} bytes) exceeds maximum ({} bytes)",

@@ -36,8 +36,8 @@ use tracing::warn;
 use crate::config::{Config, Profile};
 use crate::core::crypto::Crypto;
 use crate::core::model::{
-    AutoBackupConfig, Caller, FerroError, LogEntry, PlatformSettingsOverrides, Project, Result,
-    TlsRuntimeState, TokenScope,
+    AutoBackupConfig, Caller, FerroError, LogEntry, PlatformSettingsOverrides, Project,
+    ResourceKind, Result, ScopeAction, TlsRuntimeState, TokenScope,
 };
 use crate::core::traits::{
     DbManager, KvStore, LogStore, ObjectStore, ProjectStore, QueueStore, RegistryStore,
@@ -1189,6 +1189,47 @@ impl PlatformService {
         }
     }
 
+    pub(super) fn require_project_deploy(caller: &Caller, project_id: &str) -> Result<()> {
+        if caller.scope.allows_project_deploy(project_id) {
+            Ok(())
+        } else {
+            Err(FerroError::Forbidden(format!(
+                "deploy access denied for project '{project_id}'"
+            )))
+        }
+    }
+
+    pub(super) fn require_route_write(caller: &Caller, project_id: &str) -> Result<()> {
+        if caller.scope.allows_route_write(project_id) {
+            Ok(())
+        } else {
+            Err(FerroError::Forbidden(format!(
+                "route write access denied for project '{project_id}'"
+            )))
+        }
+    }
+
+    pub(super) fn require_secrets_read(caller: &Caller, project_id: &str) -> Result<()> {
+        if caller.scope.allows_secrets_read(project_id) {
+            Ok(())
+        } else {
+            Err(FerroError::Forbidden(format!(
+                "secret read access denied for project '{project_id}'"
+            )))
+        }
+    }
+
+    pub(super) fn require_secrets_write(caller: &Caller, project_id: &str) -> Result<()> {
+        if caller.scope.allows_secrets_write(project_id) {
+            Ok(())
+        } else {
+            Err(FerroError::Forbidden(format!(
+                "secret write access denied for project '{project_id}'"
+            )))
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn require_resource_read(
         caller: &Caller,
         owner_project_id: Option<&str>,
@@ -1203,6 +1244,7 @@ impl PlatformService {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn require_resource_write(
         caller: &Caller,
         owner_project_id: Option<&str>,
@@ -1213,6 +1255,29 @@ impl PlatformService {
         } else {
             Err(FerroError::Forbidden(format!(
                 "write access denied for {resource_desc}"
+            )))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn require_resource_action(
+        caller: &Caller,
+        kind: ResourceKind,
+        action: ScopeAction,
+        owner_project_id: Option<&str>,
+        resource_id: Option<&str>,
+        resource_name: Option<&str>,
+        resource_desc: &str,
+    ) -> Result<()> {
+        if caller
+            .scope
+            .allows_resource(kind, action, owner_project_id, resource_id, resource_name)
+        {
+            Ok(())
+        } else {
+            Err(FerroError::Forbidden(format!(
+                "{} access denied for {resource_desc}",
+                action.as_str()
             )))
         }
     }
@@ -1237,6 +1302,7 @@ impl PlatformService {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn resolve_resource_owner(
         &self,
         caller: &Caller,
@@ -1254,7 +1320,58 @@ impl PlatformService {
             (TokenScope::Readonly, _) => Err(FerroError::Forbidden(format!(
                 "readonly token cannot create {resource_plural}"
             ))),
+            (TokenScope::Scoped(_), _) => Err(FerroError::Forbidden(format!(
+                "scoped token cannot create {resource_plural} without resource kind"
+            ))),
         }
+    }
+
+    pub(crate) async fn resolve_resource_owner_for(
+        &self,
+        caller: &Caller,
+        requested_project_id: Option<&str>,
+        kind: ResourceKind,
+        resource_plural: &str,
+    ) -> Result<Option<String>> {
+        if caller.is_admin() {
+            return self.resolve_optional_project_id(requested_project_id).await;
+        }
+        if matches!(caller.scope, TokenScope::Readonly) {
+            return Err(FerroError::Forbidden(format!(
+                "readonly token cannot create {resource_plural}"
+            )));
+        }
+        if let Some(req_pid) = requested_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let proj = self.get_project_internal(req_pid).await?;
+            Self::require_resource_action(
+                caller,
+                kind,
+                ScopeAction::Write,
+                Some(&proj.id),
+                None,
+                None,
+                resource_plural,
+            )?;
+            return Ok(Some(proj.id));
+        }
+        if let Some(scope_pid) = caller.project_id() {
+            Self::require_resource_action(
+                caller,
+                kind,
+                ScopeAction::Write,
+                Some(scope_pid),
+                None,
+                None,
+                resource_plural,
+            )?;
+            return Ok(Some(scope_pid.to_string()));
+        }
+        Err(FerroError::Forbidden(format!(
+            "token scope cannot create {resource_plural} without an authorized project_id"
+        )))
     }
     pub(super) async fn validate_outbound_request_url(
         &self,

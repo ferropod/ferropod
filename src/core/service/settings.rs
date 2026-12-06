@@ -14,7 +14,7 @@ use crate::core::crypto::Crypto;
 use crate::core::model::{
     AlertTestResult, Caller, DnsCheckResult, EffectivePlatformSettings, FerroError,
     PlatformRuntimeInfo, PlatformSettingsBundle, PlatformSettingsOverrides, PlatformSettingsPatch,
-    Result, TlsRuntimeState, TokenScope,
+    Result, TlsRuntimeState,
 };
 
 use super::{normalize_host, PlatformService};
@@ -334,13 +334,10 @@ impl PlatformService {
     }
 
     pub async fn get_platform_settings(&self, caller: &Caller) -> Result<PlatformSettingsBundle> {
-        match &caller.scope {
-            TokenScope::Admin | TokenScope::Readonly => {}
-            TokenScope::Project(_) => {
-                return Err(FerroError::Forbidden(
-                    "admin or readonly scope required to view platform settings".into(),
-                ));
-            }
+        if !caller.scope.allows_host_read() {
+            return Err(FerroError::Forbidden(
+                "admin or readonly scope required to view platform settings".into(),
+            ));
         }
 
         let mut overrides = self.settings_overrides();
@@ -361,7 +358,7 @@ impl PlatformService {
         let restart_required_for_tls =
             !rt.tls_active && effective.acme_enabled && self.config.tls.cert_path.is_none();
 
-        let is_readonly = matches!(caller.scope, TokenScope::Readonly);
+        let is_readonly = !caller.scope.allows_admin();
         if is_readonly {
             overrides.alert_webhook_url = None;
             effective.alert_webhook_url = None;
