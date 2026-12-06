@@ -618,6 +618,7 @@ fn validate_restore_rel_path(rel: &str) -> Result<()> {
                 || is_allowed_db_filename(file, "kv.db")
                 || is_allowed_db_filename(file, "queue.db")
                 || is_allowed_db_filename(file, "search.db")
+                || is_allowed_db_filename(file, "actors.db")
         }
         ["dbs", file] => {
             let db_name = file

@@ -1004,6 +1004,7 @@ async fn offsite_backup_encrypted_incremental_dedup_and_restore_fail_closed() {
     assert!(pending_dir.join("core.db").is_file());
     assert!(pending_dir.join("kv.db").is_file());
     assert!(pending_dir.join("queue.db").is_file());
+    assert!(pending_dir.join("actors.db").is_file());
     let restored_user_db = pending_dir.join("dbs").join(format!("app_db__{db_id}.db"));
     assert!(restored_user_db.is_file());
 

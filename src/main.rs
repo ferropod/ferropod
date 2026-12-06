@@ -335,7 +335,7 @@ enum PitrCommands {
         data_dir: PathBuf,
         #[arg(long, env = "FERROPOD_PITR_DIR")]
         pitr_dir: Option<PathBuf>,
-        /// Target database key (`core.db`, `kv.db`, `queue.db`, `search.db`, or `dbs/<id>.db`).
+        /// Target database key (`core.db`, `kv.db`, `queue.db`, `search.db`, `actors.db`, or `dbs/<id>.db`).
         #[arg(long)]
         db: String,
         /// Target recovery timestamp in Unix epoch milliseconds.
@@ -738,6 +738,7 @@ async fn apply_pending_restore(cfg: &Config) -> Result<()> {
         ("kv.db", cfg.kv_db_path()),
         ("queue.db", cfg.queue_db_path()),
         ("search.db", cfg.search_db_path()),
+        ("actors.db", cfg.actor_db_path()),
     ] {
         let src = stage_dir.join(name);
         if tokio::fs::symlink_metadata(&src).await.is_ok() {

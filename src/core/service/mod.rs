@@ -901,7 +901,7 @@ impl PlatformService {
             .await
     }
 
-    /// Export consistent database and Tantivy search snapshots (`core.db`, `kv.db`, `queue.db`, `search.db`, `search/`, and user DBs) for off-site backup.
+    /// Export consistent database and Tantivy search snapshots (`core.db`, `kv.db`, `queue.db`, `search.db`, `actors.db`, `search/`, and user DBs) for off-site backup.
     pub async fn create_snapshot(&self, caller: &Caller, out_dir: &Path) -> Result<usize> {
         Self::require_admin(caller)?;
         tokio::fs::create_dir_all(out_dir)
@@ -1185,6 +1185,7 @@ impl PlatformService {
             ("kv.db", self.config.kv_db_path()),
             ("queue.db", self.config.queue_db_path()),
             ("search.db", self.config.search_db_path()),
+            ("actors.db", self.config.actor_db_path()),
         ] {
             let src = backup_dir.join(name);
             if let Ok(meta) = tokio::fs::symlink_metadata(&src).await {

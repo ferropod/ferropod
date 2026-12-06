@@ -32,7 +32,7 @@ const MVCC_TX_HDR_SIZE: usize = 24;
 const MVCC_TX_EXT_HDR_SIZE: usize = 40;
 const MVCC_TX_TRAILER_SIZE: usize = 8;
 
-const SYSTEM_DBS: &[&str] = &["core.db", "kv.db", "queue.db", "search.db"];
+const SYSTEM_DBS: &[&str] = &["core.db", "kv.db", "queue.db", "search.db", "actors.db"];
 
 /// Castagnoli CRC32C lookup table (reflected polynomial `0x82F63B78`).
 const CRC32C_TABLE: [u32; 256] = {
@@ -269,7 +269,7 @@ pub struct ParsedMvccScan {
     pub frames: Vec<ParsedMvccFrame>,
 }
 
-/// Validate and normalize a database key (`core.db`, `kv.db`, `queue.db`, `search.db`, or `dbs/<id>.db`).
+/// Validate and normalize a database key (`core.db`, `kv.db`, `queue.db`, `search.db`, `actors.db`, or `dbs/<id>.db`).
 pub fn normalize_db_key(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     match trimmed {
@@ -277,6 +277,7 @@ pub fn normalize_db_key(raw: &str) -> Result<String> {
         "kv" | "kv.db" => Ok("kv.db".to_string()),
         "queue" | "queue.db" => Ok("queue.db".to_string()),
         "search" | "search.db" => Ok("search.db".to_string()),
+        "actors" | "actors.db" => Ok("actors.db".to_string()),
         _ => {
             let rest = trimmed.strip_prefix("dbs/").ok_or_else(|| {
                 FerroError::InvalidArgument(format!("invalid PITR db_key '{raw}'"))
@@ -771,7 +772,7 @@ impl PitrManager {
         }
     }
 
-    /// Discover all existing tracked databases (`core.db`, `kv.db`, `queue.db`, `search.db`, `dbs/<id>.db`).
+    /// Discover all existing tracked databases (`core.db`, `kv.db`, `queue.db`, `search.db`, `actors.db`, `dbs/<id>.db`).
     pub fn discover_source_dbs(&self) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         for name in SYSTEM_DBS {
@@ -2373,6 +2374,8 @@ mod tests {
         assert_eq!(normalize_db_key("kv.db").unwrap(), "kv.db");
         assert_eq!(normalize_db_key("queue.db").unwrap(), "queue.db");
         assert_eq!(normalize_db_key("search.db").unwrap(), "search.db");
+        assert_eq!(normalize_db_key("actors").unwrap(), "actors.db");
+        assert_eq!(normalize_db_key("actors.db").unwrap(), "actors.db");
         assert_eq!(normalize_db_key("dbs/app_1").unwrap(), "dbs/app_1.db");
         assert_eq!(normalize_db_key("dbs/app-2.db").unwrap(), "dbs/app-2.db");
 
