@@ -381,7 +381,9 @@ impl PlatformService {
             Profile::HighPerf => 16_384,
         };
         let ws_hub = Arc::new(crate::gateway::ws_hub::WsHub::new(max_ws_connections));
-        let offsite_backup = if config.offsite_backup.is_enabled() {
+        let offsite_backup = if config.offsite_backup.is_enabled()
+            && config.startup_features.offsite_enabled != Some(false)
+        {
             Some(OffsiteBackupManager::from_config(
                 &config.offsite_backup,
                 &config.master_key,

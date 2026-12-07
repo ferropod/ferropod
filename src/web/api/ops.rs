@@ -14,6 +14,7 @@ use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 
+use crate::config::StartupFeatures;
 use crate::core::model::{AutoBackupConfig, FerroError, LogQuery, PlatformSettingsPatch};
 use crate::core::service::PlatformService;
 use crate::gateway::guard::ApiError;
@@ -749,8 +750,7 @@ pub(super) async fn update_backup_schedule(
     Ok(Json(saved))
 }
 
-/// Effective startup options for the administration panel. Credentials and
-/// collector URLs/headers are intentionally excluded.
+/// Effective and staged startup settings. Collector URLs and credentials stay server-side.
 pub(super) async fn runtime_features(
     State(svc): State<PlatformService>,
     AuthCaller(caller): AuthCaller,
@@ -761,16 +761,77 @@ pub(super) async fn runtime_features(
         )));
     }
     let cfg = svc.config();
+    let pending = StartupFeatures::load(&cfg.data_dir)
+        .map_err(FerroError::Internal)
+        .map_err(ApiError)?;
     Ok(Json(serde_json::json!({
-        "otlp_enabled": cfg.otlp.endpoint.is_some(),
+        "development_mode": cfg.development_mode,
+        "pending": pending,
+        "restart_required": pending != cfg.startup_features,
+        "otlp_configured": cfg.otlp.endpoint.is_some(),
+        "otlp_enabled": cfg.otlp.endpoint.is_some() && cfg.startup_features.otlp_enabled != Some(false),
         "redis_bind": cfg.redis_bind,
         "redis_default_ns": cfg.redis_default_ns,
         "s3_bind": cfg.s3_bind,
         "blob_backend": cfg.blob_backend,
         "search_vector_quantization": cfg.search_vector_quantization,
         "pitr_enabled": cfg.pitr.enabled,
+        "pitr_interval_secs": cfg.pitr.interval_secs,
+        "pitr_retention_hours": cfg.pitr.retention_hours,
+        "offsite_configured": cfg.offsite_backup.is_enabled(),
         "offsite_enabled": svc.offsite_backup_manager().is_some(),
     })))
+}
+
+pub(super) async fn save_runtime_features(
+    State(svc): State<PlatformService>,
+    AuthCaller(caller): AuthCaller,
+    Json(pending): Json<StartupFeatures>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !caller.scope.allows_admin() {
+        return Err(ApiError(FerroError::Forbidden(
+            "admin scope required".into(),
+        )));
+    }
+    let cfg = svc.config();
+    let https_bind = svc
+        .tls_runtime_snapshot()
+        .https_bind
+        .and_then(|address| address.parse().ok())
+        .or(cfg.tls.https_bind);
+    let mut next = cfg.clone();
+    pending
+        .apply(&mut next)
+        .and_then(|()| StartupFeatures::validate_listeners(&next, https_bind))
+        .map_err(|error| ApiError(FerroError::InvalidArgument(format!("{error:#}"))))?;
+    for (name, old, new) in [
+        ("Redis RESP", cfg.redis_bind, next.redis_bind),
+        ("S3", cfg.s3_bind, next.s3_bind),
+    ] {
+        if let Some(address) = new.filter(|address| Some(*address) != old) {
+            std::net::TcpListener::bind(address).map_err(|error| {
+                ApiError(FerroError::InvalidArgument(format!(
+                    "{name} cannot listen on {address}: {error}"
+                )))
+            })?;
+        }
+    }
+
+    let restart_required = pending != cfg.startup_features;
+    let data_dir = cfg.data_dir.clone();
+    tokio::task::spawn_blocking(move || pending.save(&data_dir))
+        .await
+        .map_err(|error| ApiError(FerroError::Internal(error.into())))?
+        .map_err(|error| ApiError(FerroError::Internal(error)))?;
+    svc.audit(
+        None,
+        &caller.actor,
+        "settings.startup.update",
+        serde_json::json!({ "restart_required": restart_required }),
+    );
+    Ok(Json(
+        serde_json::json!({ "restart_required": restart_required }),
+    ))
 }
 
 #[derive(Debug, Serialize)]

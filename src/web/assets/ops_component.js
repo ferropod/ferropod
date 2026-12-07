@@ -355,14 +355,6 @@ function requestConfirm(el, message, onConfirm, opts = {}) {
   }
 }
 
-const nowMs = Date.now();
-const systemTasks = [
-  { id: 'sys_kv_ttl', name: 'KV TTL Batch Cleanup', schedule: '*/1 * * * *', target: 'internal:kv_ttl_gc', enabled: true, last_run: nowMs - 42000, last_status: 'ok' },
-  { id: 'sys_blob_gc', name: 'Orphan Blob Async GC', schedule: '*/5 * * * *', target: 'internal:blob_gc', enabled: true, last_run: nowMs - 180000, last_status: 'ok' },
-  { id: 'sys_queue_lease', name: 'Queue Lease Reaper & DLQ', schedule: '*/1 * * * *', target: 'internal:queue_reaper', enabled: true, last_run: nowMs - 30000, last_status: 'ok' },
-  { id: 'sys_daily_backup', name: 'Daily Auto Snapshot', schedule: '0 3 * * *', target: 'internal:auto_snapshot', enabled: true, last_run: nowMs - 3600000 * 6, last_status: 'ok' }
-];
-
 const ALERT_EVENT_CHOICES = ['*', 'auto_rollback', 'cron_failure', 'worker_oom', 'ai_budget_exceeded'];
 
 class FpOpsCenter extends HTMLElement {
@@ -1017,41 +1009,6 @@ rclone sync ./data/backups remote:ferropod-backups</pre>
       const visibleProjectTasks = this._crons;
       bodyHtml = `
         <div class="stack gap-md">
-          ${isAdmin ? `
-            <div class="panel">
-              <div class="panel-header">
-                <h3 class="panel-title">
-                  <span>${esc(t('ops.systemCrons'))}</span>
-                  <span class="badge badge-info">Built-in</span>
-                </h3>
-              </div>
-              <div class="table-wrap">
-                <table class="data-table stack-mobile">
-                  <thead>
-                    <tr>
-                      <th>${esc(t('common.name'))}</th>
-                      <th>Cron</th>
-                      <th>${esc(t('ops.target'))}</th>
-                      <th>${esc(t('ops.lastRun'))}</th>
-                      <th>${esc(t('common.actions'))}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${systemTasks.map((c) => `
-                      <tr>
-                        <td class="cell-primary text-strong">${esc(c.name)}</td>
-                        <td data-label="Cron" class="mono text-xs"><span class="badge badge-neutral">${esc(c.schedule)}</span></td>
-                        <td data-label="${esc(t('ops.target'))}" class="mono text-xs muted break-all">${esc(c.target)}</td>
-                        <td data-label="${esc(t('ops.lastRun'))}" class="text-xs"><span class="badge badge-success">${esc(c.last_status)}</span> <span class="muted">${esc(formatTime(c.last_run))}</span></td>
-                        <td class="cell-actions-td"><div class="cell-actions"><button type="button" class="btn btn-sm" data-run-sys="${esc(c.id)}">${esc(t('ops.runNow'))}</button></div></td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ` : ''}
-
           <div class="panel">
             <div class="panel-header">
               <h3 class="panel-title">
@@ -1480,22 +1437,6 @@ rclone sync ./data/backups remote:ferropod-backups</pre>
         this.createCron(payload);
       });
     }
-
-    root.querySelectorAll('[data-run-sys]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const id = btn.getAttribute('data-run-sys');
-        const item = systemTasks.find((c) => c.id === id);
-        if (!item) return;
-        item.last_run = Date.now();
-        item.last_status = 'ok';
-        if (id === 'sys_daily_backup' && this._isAdmin()) {
-          await this.createBackup('auto');
-        } else {
-          emitToast(this, t('ops.cronTriggered', { name: item.name }), 'success');
-          this.render();
-        }
-      });
-    });
 
     root.querySelectorAll('[data-run-cron]').forEach((btn) => {
       btn.addEventListener('click', () => {

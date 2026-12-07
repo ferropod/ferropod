@@ -158,7 +158,10 @@ pub fn router() -> Router<PlatformService> {
             "/realtime/channels",
             get(ai_realtime::realtime_list_channels),
         )
-        .route("/runtime/features", get(ops::runtime_features))
+        .route(
+            "/runtime/features",
+            get(ops::runtime_features).put(ops::save_runtime_features),
+        )
         .route("/ws/stats", get(crate::gateway::ws_api::ws_stats_handler))
         .route(
             "/ws/broadcast",

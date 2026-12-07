@@ -365,6 +365,7 @@ impl PlatformService {
         }
 
         let runtime = PlatformRuntimeInfo {
+            development_mode: self.config.development_mode,
             version: crate::update::CURRENT_VERSION.to_string(),
             profile: format!("{:?}", self.config.profile),
             bind_addr: self.config.bind_addr.to_string(),

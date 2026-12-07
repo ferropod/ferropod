@@ -1,3 +1,6 @@
+mod startup_features;
+pub use startup_features::StartupFeatures;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -447,6 +450,12 @@ impl OtlpConfig {
 /// Runtime configuration for the single-binary `ferropod` server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(skip)]
+    pub development_mode: bool,
+    #[serde(skip)]
+    pub startup_features: StartupFeatures,
+    #[serde(skip)]
+    pub startup_listener_defaults: Option<(Option<SocketAddr>, Option<SocketAddr>)>,
     pub profile: Profile,
     pub bind_addr: SocketAddr,
     pub data_dir: PathBuf,
@@ -582,6 +591,9 @@ impl Config {
                         wasm_compile_concurrency: 1,
                         wasm_epoch_timeout_ms: 10_000,
                         wasm_cache_max_compiled: if is_tiny { 8 } else { 12 },
+                        development_mode: false,
+                        startup_features: StartupFeatures::default(),
+                        startup_listener_defaults: None,
                         wasm_allow_private_outbound: false,
                         db_max_concurrency: 8,
                         db_max_batch_statements: 200,
@@ -640,6 +652,9 @@ impl Config {
                         wasm_compile_concurrency: (cores / 2).clamp(1, 4),
                         wasm_epoch_timeout_ms: 10_000,
                         wasm_cache_max_compiled: (mem_mib / 128).clamp(16, 64),
+                        development_mode: false,
+                        startup_features: StartupFeatures::default(),
+                        startup_listener_defaults: None,
                         wasm_allow_private_outbound: false,
                         db_max_concurrency: 16,
                         db_max_batch_statements: 500,
@@ -690,6 +705,9 @@ impl Config {
                         wasm_compile_concurrency: (cores / 2).clamp(2, 8),
                         wasm_epoch_timeout_ms: 10_000,
                         wasm_cache_max_compiled: (mem_mib / 64).clamp(64, 256),
+                        development_mode: false,
+                        startup_features: StartupFeatures::default(),
+                        startup_listener_defaults: None,
                         wasm_allow_private_outbound: false,
                         db_max_concurrency: (cores * 8).clamp(32, 128),
                         db_max_batch_statements: 2_000,
@@ -741,6 +759,9 @@ impl Config {
                 wasm_compile_concurrency: 1,
                 wasm_epoch_timeout_ms: 10_000,
                 wasm_cache_max_compiled: 8,
+                development_mode: false,
+                startup_features: StartupFeatures::default(),
+                startup_listener_defaults: None,
                 wasm_allow_private_outbound: false,
                 db_max_concurrency: 8,
                 db_max_batch_statements: 200,
@@ -790,6 +811,9 @@ impl Config {
                 wasm_compile_concurrency: 2,
                 wasm_epoch_timeout_ms: 10_000,
                 wasm_cache_max_compiled: 32,
+                development_mode: false,
+                startup_features: StartupFeatures::default(),
+                startup_listener_defaults: None,
                 wasm_allow_private_outbound: false,
                 db_max_concurrency: 16,
                 db_max_batch_statements: 500,
@@ -839,6 +863,9 @@ impl Config {
                 wasm_compile_concurrency: 4,
                 wasm_epoch_timeout_ms: 10_000,
                 wasm_cache_max_compiled: 128,
+                development_mode: false,
+                startup_features: StartupFeatures::default(),
+                startup_listener_defaults: None,
                 wasm_allow_private_outbound: false,
                 db_max_concurrency: 64,
                 db_max_batch_statements: 2_000,

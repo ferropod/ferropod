@@ -104,6 +104,7 @@ impl Default for TlsRuntimeState {
 /// Read-only bootstrap environment & hardware budget telemetry for the Settings UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformRuntimeInfo {
+    pub development_mode: bool,
     pub version: String,
     pub profile: String,
     pub bind_addr: String,

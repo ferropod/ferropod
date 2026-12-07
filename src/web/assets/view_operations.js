@@ -411,32 +411,85 @@
       if (ctx.isAdmin()) s3Credentials(root.querySelector('[data-s3]'));
     }
 
-    async function startupOptions(root) {
-      root.innerHTML = section('advanced.startup', '<p class="muted">' + label('advanced.startupHelp') +
-        '</p><div data-options aria-live="polite"></div>', refreshButton());
+    function startupOptions(root) {
+      root.innerHTML = section('advanced.startup', '<p class="muted">' + label('advanced.startupApply') +
+        '</p><div data-options></div><div data-feedback aria-live="polite"></div>', refreshButton());
+      var path = apiRoot + '/runtime/features';
       var output = root.querySelector('[data-options]');
+      var feedback = root.querySelector('[data-feedback]');
       var refresh = root.querySelector('[data-refresh]');
+
+      function toggle(name, key) {
+        return select(name, key, [['', t('advanced.inheritStartup')], ['true', t('advanced.enabled')], ['false', t('advanced.disabled')]]);
+      }
+
       async function load() {
         refresh.disabled = true;
         try {
-          var cfg = await api(apiRoot + '/runtime/features');
+          var cfg = await api(path);
+          if (!output.isConnected) return;
           var rows = [
-            ['OTLP', enabled(cfg.otlp_enabled), 'FERROPOD_OTLP_ENDPOINT · FERROPOD_OTLP_SERVICE_NAME'],
-            ['Redis RESP', cfg.redis_bind ? esc(cfg.redis_bind + ' · ' + cfg.redis_default_ns) : enabled(false), 'FERROPOD_REDIS_BIND · FERROPOD_REDIS_DEFAULT_NS'],
-            ['S3 / SigV4', cfg.s3_bind ? esc(cfg.s3_bind) : enabled(false), 'FERROPOD_S3_BIND'],
-            [t('nav.blobs'), esc(cfg.blob_backend), 'FERROPOD_BLOB_BACKEND=fs|s3 · FERROPOD_S3_BACKEND_*'],
-            [t('advanced.quantization'), esc(cfg.search_vector_quantization), 'FERROPOD_SEARCH_VECTOR_QUANTIZATION=int8|binary|float32'],
-            [t('advanced.offsite'), enabled(cfg.offsite_enabled), 'FERROPOD_OFFSITE_S3_*'],
-            [t('advanced.pitr'), enabled(cfg.pitr_enabled), 'FERROPOD_PITR_ENABLED · FERROPOD_PITR_INTERVAL_SECS · FERROPOD_PITR_RETENTION_HOURS']
+            ['OTLP', enabled(cfg.otlp_enabled)],
+            ['Redis RESP', cfg.redis_bind ? esc(cfg.redis_bind + ' · ' + cfg.redis_default_ns) : enabled(false)],
+            ['S3 / SigV4', cfg.s3_bind ? esc(cfg.s3_bind) : enabled(false)],
+            [t('nav.blobs'), esc(cfg.blob_backend)],
+            [t('advanced.quantization'), esc(cfg.search_vector_quantization)],
+            [t('advanced.offsite'), enabled(cfg.offsite_enabled)],
+            [t('advanced.pitr'), enabled(cfg.pitr_enabled) + ' · ' + label('advanced.pitrSchedule', {
+              interval: cfg.pitr_interval_secs, retention: cfg.pitr_retention_hours
+            })]
           ];
-          result(output, table(['advanced.feature', 'advanced.effectiveValue', 'advanced.environment'], rows.map(function (row) {
-            return [esc(row[0]), row[1], '<code class="break-all">' + esc(row[2]) + '</code>'];
-          })));
+          output.innerHTML = table(['advanced.feature', 'advanced.effectiveValue'], rows.map(function (row) {
+            return [esc(row[0]), row[1]];
+          })) + (cfg.restart_required ? '<p class="alert alert-info">' + label('advanced.restartToApply') + '</p>' : '');
+          if (!ctx.isAdmin()) return;
+
+          output.insertAdjacentHTML('beforeend', '<form data-startup class="form-grid">' +
+            select('search_vector_quantization', 'advanced.quantization', [
+              ['', t('advanced.inheritStartup')], ['int8', 'int8'], ['binary', 'binary'], ['float32', 'float32']
+            ]) +
+            toggle('pitr_enabled', 'advanced.pitr') +
+            input('pitr_interval_secs', 'advanced.pitrInterval', 'type="number" min="1" max="86400" placeholder="' + cfg.pitr_interval_secs + '"') +
+            input('pitr_retention_hours', 'advanced.pitrRetention', 'type="number" min="1" max="87600" placeholder="' + cfg.pitr_retention_hours + '"') +
+            input('redis_bind', 'advanced.redisBind', 'placeholder="127.0.0.1:6379"') +
+            input('redis_default_ns', 'advanced.redisNamespace', 'maxlength="128" placeholder="' + esc(cfg.redis_default_ns) + '"') +
+            input('s3_bind', 'advanced.s3Bind', 'placeholder="127.0.0.1:9000"') +
+            (cfg.otlp_configured ? toggle('otlp_enabled', 'advanced.otlp') : '') +
+            (cfg.offsite_configured ? toggle('offsite_enabled', 'advanced.offsite') : '') +
+            '<p class="muted span-2">' + label('advanced.listenerHelp') + '</p>' +
+            '<div>' + submit('common.save') + '</div></form>' +
+            '<p class="muted">' + label('advanced.operatorStorage') + '</p>');
+          var form = output.querySelector('[data-startup]');
+          Array.from(form.elements).forEach(function (control) {
+            if (control.name && cfg.pending[control.name] != null) {
+              control.value = String(cfg.pending[control.name]);
+            }
+          });
+          bindForm(output, '[data-startup]', async function (fields, _, form) {
+            var pending = Object.assign({}, cfg.pending);
+            Array.from(form.elements).forEach(function (control) {
+              if (!control.name) return;
+              var value = control.value.trim();
+              if (value === '') pending[control.name] = null;
+              else if (control.type === 'number') pending[control.name] = control.valueAsNumber;
+              else if (control.name.endsWith('_enabled')) pending[control.name] = value === 'true';
+              else pending[control.name] = value;
+            });
+            try {
+              await api(path, { method: 'PUT', json: pending });
+              if (!feedback.isConnected) return;
+              result(feedback, '<p role="status">' + label('settings.saved') + '</p>');
+              await load();
+            } catch (err) { error(feedback, err); }
+          });
         } catch (err) { error(output, err); }
         finally { refresh.disabled = false; }
       }
-      refresh.onclick = load;
-      await load();
+      refresh.onclick = function () {
+        feedback.replaceChildren();
+        load();
+      };
+      load();
     }
 
     function s3Credentials(root) {

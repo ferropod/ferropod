@@ -672,7 +672,7 @@ class FpPlatformSettings extends HTMLElement {
       trust_proxy_headers: d.trust_proxy_headers,
       acme_enabled: d.acme_enabled,
       acme_email: d.acme_email.trim() || null,
-      acme_staging: d.acme_staging,
+      acme_staging: this._bundle.runtime.development_mode ? d.acme_staging : undefined,
       http_redirect_https: d.http_redirect_https,
       extra_tls_domains: extraDomains.length ? extraDomains : null,
       confirm_lockout_risk: d.confirm_lockout_risk ? true : undefined
@@ -692,7 +692,7 @@ class FpPlatformSettings extends HTMLElement {
         blob_gc_grace_secs: this.parseOptionalInt(d.blob_gc_grace_secs),
         wasm_max_memory_mb: this.parseOptionalInt(d.wasm_max_memory_mb),
         wasm_epoch_timeout_ms: this.parseOptionalInt(d.wasm_epoch_timeout_ms),
-        wasm_allow_private_outbound: d.wasm_allow_private_outbound,
+        wasm_allow_private_outbound: this._bundle.runtime.development_mode ? d.wasm_allow_private_outbound : undefined,
         auto_rollback_enabled: d.auto_rollback_enabled,
         auto_rollback_window_secs: this.parseOptionalInt(d.auto_rollback_window_secs),
         auto_rollback_min_requests: this.parseOptionalInt(d.auto_rollback_min_requests),
@@ -951,10 +951,10 @@ class FpPlatformSettings extends HTMLElement {
               <input type="checkbox" id="f-acme_enabled" ${d.acme_enabled ? 'checked' : ''} ${dis}>
               <span>${esc(this.t('settings.acmeEnabled'))}</span>
             </label>
-            <label class="checkbox-row">
+            ${this._bundle.runtime.development_mode ? `<label class="checkbox-row">
               <input type="checkbox" id="f-acme_staging" ${d.acme_staging ? 'checked' : ''} ${dis}>
               <span>${esc(this.t('settings.acmeStaging'))}</span>
-            </label>
+            </label>` : ''}
             <label class="checkbox-row">
               <input type="checkbox" id="f-http_redirect_https" ${d.http_redirect_https ? 'checked' : ''} ${dis}>
               <span>${esc(this.t('settings.httpRedirectHttps'))}</span>
@@ -1028,10 +1028,10 @@ class FpPlatformSettings extends HTMLElement {
               <span class="field-hint">${esc(this.t('settings.defaultLabel', { value: def.wasm_epoch_timeout_ms + ' ms' }))}</span>
             </div>
           </div>
-          <label class="checkbox-row">
+          ${this._bundle.runtime.development_mode ? `<label class="checkbox-row">
             <input type="checkbox" id="f-wasm_allow_private_outbound" ${d.wasm_allow_private_outbound ? 'checked' : ''} ${dis}>
             <span>${esc(this.t('settings.wasmAllowPrivateOutbound'))}</span>
-          </label>
+          </label>` : ''}
         </div>
       </div>
 

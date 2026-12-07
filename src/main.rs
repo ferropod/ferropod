@@ -13,7 +13,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use ferropod::config::{
     BlobBackend, Config, LocalApiConfig, OtlpConfig, PitrConfig, Profile, S3StorageConfig,
-    SearchVectorQuantization, TlsConfig,
+    SearchVectorQuantization, StartupFeatures, TlsConfig,
 };
 use ferropod::core::model::{Caller, TokenScope};
 use ferropod::core::service::{PlatformDeps, PlatformService};
@@ -865,7 +865,18 @@ fn main() -> Result<()> {
         )?,
         _ => OtlpConfig::default(),
     };
-    let (otlp_layer, otlp_exporter) = telemetry::init_otlp(&otlp_cfg)?;
+    let startup_features = match &cli.command {
+        Commands::Serve { data_dir, .. } | Commands::Dev { data_dir, .. } => {
+            StartupFeatures::load(data_dir)?
+        }
+        _ => StartupFeatures::default(),
+    };
+    let exporter_config = if startup_features.otlp_enabled == Some(false) {
+        OtlpConfig::default()
+    } else {
+        otlp_cfg.clone()
+    };
+    let (otlp_layer, otlp_exporter) = telemetry::init_otlp(&exporter_config)?;
 
     let is_mcp_stdio = matches!(cli.command, Commands::Mcp { .. });
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -902,7 +913,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async_main(cli, otlp_cfg, otlp_exporter))
+    rt.block_on(async_main(cli, otlp_cfg, otlp_exporter, startup_features))
 }
 
 async fn init_service(cfg: &Config) -> Result<PlatformService> {
@@ -961,6 +972,7 @@ async fn async_main(
     cli: Cli,
     otlp_cfg: OtlpConfig,
     otlp_exporter: Option<OtlpExporter>,
+    startup_features: StartupFeatures,
 ) -> Result<()> {
     match cli.command {
         Commands::Serve {
@@ -1076,6 +1088,8 @@ async fn async_main(
                 acme_staging,
                 http_redirect_https,
             };
+            startup_features.apply(&mut cfg)?;
+            StartupFeatures::validate_listeners(&cfg, effective_https_bind)?;
             if let Some((host, upstream)) = local_api_host.zip(local_api_upstream) {
                 let mut listeners = vec![bind];
                 if let Some(https_listener) = effective_https_bind {
@@ -1099,7 +1113,10 @@ async fn async_main(
                 Err(_) => "dev-insecure-master-key-change-me".to_string(),
             };
             let mut cfg = Config::for_profile(Profile::Auto, bind, data_dir, resolved_key);
+            cfg.development_mode = true;
             cfg.wasm_allow_private_outbound = true;
+            startup_features.apply(&mut cfg)?;
+            StartupFeatures::validate_listeners(&cfg, None)?;
             run_server(cfg, true, None).await?;
         }
         Commands::Token { action } => match action {
